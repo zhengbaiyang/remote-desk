@@ -40,7 +40,7 @@ internal static class EngineChecks
         ("EngineCatalog.SelectBestAsset picks portable x64 assets for Sunshine and EasyTier", () =>
         {
             var sunshinePrimary = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.Sunshine),
+                EngineCatalog.GetForPlatform(EngineKind.Sunshine, isLinux: false),
                 [
                     ("sunshine-windows-installer.exe", "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-installer.exe"),
                     ("sunshine-windows-portable-arm64.zip", "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-portable-arm64.zip"),
@@ -50,7 +50,7 @@ internal static class EngineChecks
             Equal("sunshine-windows-portable.zip", sunshinePrimary?.Name);
 
             var sunshineFallback = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.Sunshine),
+                EngineCatalog.GetForPlatform(EngineKind.Sunshine, isLinux: false),
                 [
                     ("sunshine-windows-installer.exe", "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-installer.exe"),
                     ("Sunshine-Windows-2025-Portable.zip", "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/Sunshine-Windows-2025-Portable.zip"),
@@ -59,7 +59,7 @@ internal static class EngineChecks
 
             // Real 2026 Sunshine assets: prefer Windows AMD64 lite zip over MSI, skip ARM64 & debuginfo.7z
             var sunshine2026Zip = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.Sunshine),
+                EngineCatalog.GetForPlatform(EngineKind.Sunshine, isLinux: false),
                 [
                     ("Sunshine-Windows-ARM64-lite.zip", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-ARM64-lite.zip"),
                     ("Sunshine-Windows-AMD64-debuginfo.7z", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-debuginfo.7z"),
@@ -70,7 +70,7 @@ internal static class EngineChecks
 
             // MSI-only Sunshine release fallback selects AMD64 .msi
             var sunshineMsiFallback = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.Sunshine),
+                EngineCatalog.GetForPlatform(EngineKind.Sunshine, isLinux: false),
                 [
                     ("Sunshine-Windows-ARM64-installer.msi", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-ARM64-installer.msi"),
                     ("Sunshine-Windows-AMD64-debuginfo.7z", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-debuginfo.7z"),
@@ -78,13 +78,15 @@ internal static class EngineChecks
                 ]);
             Equal("Sunshine-Windows-AMD64-installer.msi", sunshineMsiFallback?.Name);
 
-            var args = EngineManager.BuildMsiExtractArguments(@"C:\tmp\sunshine.msi", @"C:\tmp\out\");
-            Equal("/a \"C:\\tmp\\sunshine.msi\" /qn TARGETDIR=\"C:\\tmp\\out\"", args);
-            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments("C:\\tmp\\\"bad.msi", @"C:\tmp\out"));
-            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments(@"C:\tmp\ok.msi", "C:\\tmp\\bad\nout"));
+            var msiPath = Path.Combine(tempRoot, "sunshine.msi");
+            var msiOutDir = Path.Combine(tempRoot, "out");
+            var args = EngineManager.BuildMsiExtractArguments(msiPath, msiOutDir + Path.DirectorySeparatorChar);
+            Equal($"/a \"{msiPath}\" /qn TARGETDIR=\"{msiOutDir}\"", args);
+            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments(Path.Combine(tempRoot, "\"bad.msi"), msiOutDir));
+            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments(msiPath, Path.Combine(tempRoot, "bad\nout")));
 
             var easyTier = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.EasyTier),
+                EngineCatalog.GetForPlatform(EngineKind.EasyTier, isLinux: false),
                 [
                     ("easytier-gui-windows-x86_64.zip", "https://github.com/EasyTier/EasyTier/releases/download/v2.2.0/easytier-gui-windows-x86_64.zip"),
                     ("easytier-linux-x86_64.zip", "https://github.com/EasyTier/EasyTier/releases/download/v2.2.0/easytier-linux-x86_64.zip"),
@@ -93,7 +95,7 @@ internal static class EngineChecks
             Equal("easytier-windows-x86_64-v2.2.0.zip", easyTier?.Name);
 
             var none = EngineCatalog.SelectBestAsset(
-                EngineCatalog.Get(EngineKind.Sunshine),
+                EngineCatalog.GetForPlatform(EngineKind.Sunshine, isLinux: false),
                 [("sunshine-windows-portable.zip", "http://github.com/insecure.zip")]);
             Equal(true, none is null);
         }),
@@ -102,11 +104,13 @@ internal static class EngineChecks
         {
             var root = Path.Combine(tempRoot, "engine-local-" + Guid.NewGuid().ToString("N"));
             var manager = new EngineManager(Path.Combine(root, "engines"));
+            var sunshineExeName = EngineCatalog.Get(EngineKind.Sunshine).ExecutableName;
+            var easyTierExeName = EngineCatalog.Get(EngineKind.EasyTier).ExecutableName;
 
             // Nested zip (depth 2) for Sunshine
-            var zipPath = Path.Combine(root, "sunshine-windows-portable.zip");
+            var zipPath = Path.Combine(root, "sunshine-portable.zip");
             CreateZip(zipPath,
-                ("Sunshine/bin/sunshine.exe", "MZ-SUNSHINE"u8.ToArray()),
+                ($"Sunshine/bin/{sunshineExeName}", "MZ-SUNSHINE"u8.ToArray()),
                 ("Sunshine/README.txt", "ok"u8.ToArray()));
 
             var reported = new List<EngineInstallProgress>();
@@ -117,21 +121,24 @@ internal static class EngineChecks
 
             Equal(EngineInstallState.ManagedInstalled, status.State);
             Equal(true, status.ExecutablePath is not null && File.Exists(status.ExecutablePath));
-            Equal("sunshine.exe", Path.GetFileName(status.ExecutablePath));
+            Equal(sunshineExeName, Path.GetFileName(status.ExecutablePath));
             Equal("local", status.InstalledVersion);
             Equal(true, reported.Count > 0 && reported[^1].Percentage == 100);
             Equal(true, File.Exists(Path.Combine(manager.GetEngineDirectory(EngineKind.Sunshine), "engine-meta.json")));
 
-            // Direct exe for EasyTier
-            var exePath = Path.Combine(root, "easytier-core.exe");
-            File.WriteAllBytes(exePath, "MZ-EASYTIER"u8.ToArray());
+            // Direct executable for EasyTier
+            var exePath = Path.Combine(root, easyTierExeName);
+            byte[] directPayload = OperatingSystem.IsLinux()
+                ? [0x7F, (byte)'E', (byte)'L', (byte)'F', (byte)'-', (byte)'E', (byte)'T']
+                : "MZ-EASYTIER"u8.ToArray();
+            File.WriteAllBytes(exePath, directPayload);
 
             var etStatus = manager.InstallFromLocalFileAsync(EngineKind.EasyTier, exePath, null, CancellationToken.None)
                 .GetAwaiter().GetResult();
 
             Equal(EngineInstallState.ManagedInstalled, etStatus.State);
             Equal(true, etStatus.ExecutablePath is not null && File.Exists(etStatus.ExecutablePath));
-            Equal("easytier-core.exe", Path.GetFileName(etStatus.ExecutablePath));
+            Equal(easyTierExeName, Path.GetFileName(etStatus.ExecutablePath));
 
             // Zip missing expected executable must fail without corrupting state
             var badZip = Path.Combine(root, "no-exe.zip");
@@ -143,7 +150,7 @@ internal static class EngineChecks
 
             // Atomic replacement updates existing managed Sunshine cleanly
             var upgradedZip = Path.Combine(root, "sunshine-v2.zip");
-            CreateZip(upgradedZip, ("sunshine.exe", "MZ-SUNSHINE-V2"u8.ToArray()));
+            CreateZip(upgradedZip, (sunshineExeName, "MZ-SUNSHINE-V2"u8.ToArray()));
             var upgraded = manager.InstallFromLocalFileAsync(EngineKind.Sunshine, upgradedZip, null, CancellationToken.None)
                 .GetAwaiter().GetResult();
             Equal(EngineInstallState.ManagedInstalled, upgraded.State);
@@ -184,6 +191,7 @@ internal static class EngineChecks
         {
             var root = Path.Combine(tempRoot, "engine-states-" + Guid.NewGuid().ToString("N"));
             var manager = new EngineManager(Path.Combine(root, "engines"));
+            var sunshineExeName = EngineCatalog.Get(EngineKind.Sunshine).ExecutableName;
 
             // 1. NotInstalled
             var s0 = manager.Inspect(EngineKind.Sunshine);
@@ -191,7 +199,7 @@ internal static class EngineChecks
             Equal<string?>(null, s0.ExecutablePath);
 
             // 2. SystemInstalled when fallback path exists
-            var systemExe = Path.Combine(root, "ProgramFiles", "Sunshine", "sunshine.exe");
+            var systemExe = Path.Combine(root, "ProgramFiles", "Sunshine", sunshineExeName);
             Directory.CreateDirectory(Path.GetDirectoryName(systemExe)!);
             File.WriteAllBytes(systemExe, "MZ-SYS"u8.ToArray());
 
@@ -201,7 +209,7 @@ internal static class EngineChecks
 
             // 3. ManagedInstalled takes precedence over fallback system path
             var zipPath = Path.Combine(root, "sunshine-portable.zip");
-            CreateZip(zipPath, ("sunshine/sunshine.exe", "MZ-MGD"u8.ToArray()));
+            CreateZip(zipPath, ($"sunshine/{sunshineExeName}", "MZ-MGD"u8.ToArray()));
             manager.InstallFromLocalFileAsync(EngineKind.Sunshine, zipPath, null, CancellationToken.None)
                 .GetAwaiter().GetResult();
 
@@ -221,10 +229,14 @@ internal static class EngineChecks
         {
             var root = Path.Combine(tempRoot, "engine-phase2-" + Guid.NewGuid().ToString("N"));
             var manager = new EngineManager(Path.Combine(root, "engines"));
+            var easyTierExeName = EngineCatalog.Get(EngineKind.EasyTier).ExecutableName;
 
-            var dummyExe = Path.Combine(root, "easytier-core.exe");
+            var dummyExe = Path.Combine(root, easyTierExeName);
             Directory.CreateDirectory(root);
-            File.WriteAllBytes(dummyExe, "MZ"u8.ToArray());
+            byte[] dummyPayload = OperatingSystem.IsLinux()
+                ? [0x7F, (byte)'E', (byte)'L', (byte)'F', 0x02, 0x01]
+                : "MZ"u8.ToArray();
+            File.WriteAllBytes(dummyExe, dummyPayload);
 
             var systemStatus = manager.Inspect(EngineKind.EasyTier, dummyExe);
             Equal(EngineInstallState.SystemInstalled, systemStatus.State);
@@ -234,7 +246,7 @@ internal static class EngineChecks
             var managedStatus = manager.InstallFromLocalFileAsync(EngineKind.EasyTier, dummyExe, null, CancellationToken.None)
                 .GetAwaiter().GetResult();
             Equal(EngineInstallState.ManagedInstalled, managedStatus.State);
-            Equal("easytier-core.exe", Path.GetFileName(managedStatus.ExecutablePath));
+            Equal(easyTierExeName, Path.GetFileName(managedStatus.ExecutablePath));
         }),
 
         ("EngineManager.InstallFromGitHubAsync uses User-Agent, mirror fallback, and writes engine-meta.json", () =>
@@ -242,13 +254,26 @@ internal static class EngineChecks
             var root = Path.Combine(tempRoot, "engine-gh-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
 
-            var payloadZipPath = Path.Combine(root, "payload.zip");
-            CreateZip(payloadZipPath, ("Sunshine/sunshine.exe", "MZ-GH"u8.ToArray()));
-            var payloadBytes = File.ReadAllBytes(payloadZipPath);
+            byte[] payloadBytes;
+            string assetName;
+            string directAssetUrl;
+            if (OperatingSystem.IsLinux())
+            {
+                assetName = "sunshine.AppImage";
+                directAssetUrl = "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine.AppImage";
+                payloadBytes = [0x7F, (byte)'E', (byte)'L', (byte)'F', (byte)'-', (byte)'G', (byte)'H'];
+            }
+            else
+            {
+                assetName = "sunshine-windows-portable.zip";
+                directAssetUrl = "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-portable.zip";
+                var payloadZipPath = Path.Combine(root, "payload.zip");
+                CreateZip(payloadZipPath, ("Sunshine/sunshine.exe", "MZ-GH"u8.ToArray()));
+                payloadBytes = File.ReadAllBytes(payloadZipPath);
+            }
 
-            const string directAssetUrl = "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-portable.zip";
             const string mirrorPrefix = "https://mirror.example.test";
-            const string mirroredAssetUrl = mirrorPrefix + "/" + directAssetUrl;
+            var mirroredAssetUrl = mirrorPrefix + "/" + directAssetUrl;
 
             var requestedUrls = new List<string>();
             string? capturedUserAgent = null;
@@ -267,7 +292,7 @@ internal static class EngineChecks
                         assets = new[]
                         {
                             new { name = "sunshine-windows-installer.exe", browser_download_url = "https://github.com/LizardByte/Sunshine/releases/download/v0.23.1/sunshine-windows-installer.exe" },
-                            new { name = "sunshine-windows-portable.zip", browser_download_url = directAssetUrl },
+                            new { name = assetName, browser_download_url = directAssetUrl },
                         },
                     });
                     return new HttpResponseMessage(HttpStatusCode.OK)

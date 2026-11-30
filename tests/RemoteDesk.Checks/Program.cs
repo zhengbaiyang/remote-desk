@@ -334,7 +334,8 @@ try
         .Concat(UpdateChecks.CreateTests(location))
         .Concat(Milestone1Checks.CreateTests(location))
         .Concat(Milestone2Checks.CreateTests(location))
-        .Concat(Milestone3Checks.CreateTests(location));
+        .Concat(Milestone3Checks.CreateTests(location))
+        .Concat(LinuxSupportChecks.CreateTests(location));
 
     var failed = 0;
     foreach (var (name, run) in allTests)

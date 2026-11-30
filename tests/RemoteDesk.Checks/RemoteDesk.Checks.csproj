@@ -4,8 +4,16 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/RemoteDesk/Core/*.cs" Link="Core/%(Filename)%(Extension)" />
+    <ProjectReference Include="../../src/RemoteDesk.Core/RemoteDesk.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.2.5" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../src/RemoteDesk.Agent.Linux/LinuxXrandrParser.cs" Link="LinuxAgent/LinuxXrandrParser.cs" />
+    <Compile Include="../../src/RemoteDesk.Linux/Streaming/LinuxKeyMapper.cs" Link="LinuxUi/LinuxKeyMapper.cs" />
   </ItemGroup>
 </Project>

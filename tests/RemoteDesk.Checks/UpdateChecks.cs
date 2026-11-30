@@ -135,7 +135,7 @@ internal static class UpdateChecks
                 },
             });
 
-            var result = AppUpdateService.ParseLatestReleaseJson(releaseJson, "0.5.0", AppUpdateService.DefaultRepository);
+            var result = AppUpdateService.ParseLatestReleaseJson(releaseJson, "0.5.0", AppUpdateService.DefaultRepository, isLinux: false);
             Equal(true, result.IsUpdateAvailable);
             Equal("0.5.0", result.CurrentVersion);
             Equal("0.6.0", result.LatestVersion);
@@ -146,7 +146,7 @@ internal static class UpdateChecks
             Equal(true, result.SupportsInPlaceVelopack);
             Equal(new ReleaseAssetInfo("RemoteDesk.Windows-win-Setup.exe", setupUrl, 25_000_000L), result.SetupAsset);
 
-            var upToDate = AppUpdateService.ParseLatestReleaseJson(releaseJson, "0.6.0", AppUpdateService.DefaultRepository);
+            var upToDate = AppUpdateService.ParseLatestReleaseJson(releaseJson, "0.6.0", AppUpdateService.DefaultRepository, isLinux: false);
             Equal(false, upToDate.IsUpdateAvailable);
 
             // Fallback to *Setup*.exe, reject http:// asset, and SupportsInPlaceVelopack = false when missing nupkg.
@@ -167,7 +167,7 @@ internal static class UpdateChecks
                 },
             });
 
-            var fallback = AppUpdateService.ParseLatestReleaseJson(fallbackJson, "0.6.0", "myorg/myfork");
+            var fallback = AppUpdateService.ParseLatestReleaseJson(fallbackJson, "0.6.0", "myorg/myfork", isLinux: false);
             Equal(true, fallback.IsUpdateAvailable);
             Equal("v0.7.0", fallback.ReleaseName);
             Equal("https://github.com/myorg/myfork/releases/latest", fallback.ReleasePageUrl);
@@ -201,9 +201,12 @@ internal static class UpdateChecks
         ("AppUpdateService checks latest release and downloads installer with mirror fallback, sanitization, and atomic move", () =>
         {
             var downloadDir = Path.Combine(tempRoot, "update-download-" + Guid.NewGuid().ToString("N"));
-            const string directAssetUrl = "https://github.com/zhengbaiyang/remote-desk/releases/download/v0.6.0/RemoteDesk.Windows-win-Setup.exe";
+            var expectedAssetFileName = OperatingSystem.IsLinux()
+                ? "remotedesk_0.6.0_amd64.deb"
+                : "RemoteDesk.Windows-win-Setup.exe";
+            var directAssetUrl = $"https://github.com/zhengbaiyang/remote-desk/releases/download/v0.6.0/{expectedAssetFileName}";
             const string mirrorPrefix = "https://mirror.example.test";
-            const string mirroredAssetUrl = mirrorPrefix + "/" + directAssetUrl;
+            var mirroredAssetUrl = mirrorPrefix + "/" + directAssetUrl;
             var payload = "MZ-REMOTEDESK-INSTALLER-PAYLOAD"u8.ToArray();
 
             var requestedUrls = new List<string>();
@@ -227,7 +230,7 @@ internal static class UpdateChecks
                         html_url = "https://github.com/zhengbaiyang/remote-desk/releases/tag/v0.6.0",
                         assets = new[]
                         {
-                            new { name = "../../RemoteDesk.Windows-win-Setup.exe", browser_download_url = directAssetUrl, size = (long)payload.Length },
+                            new { name = "../../" + expectedAssetFileName, browser_download_url = directAssetUrl, size = (long)payload.Length },
                         },
                     });
                     return new HttpResponseMessage(HttpStatusCode.OK)
@@ -271,7 +274,7 @@ internal static class UpdateChecks
             Equal(3, requestedUrls.Count);
             Equal(mirroredAssetUrl, requestedUrls[1]);
             Equal(directAssetUrl, requestedUrls[2]);
-            Equal(Path.Combine(downloadDir, "RemoteDesk.Windows-win-Setup.exe"), downloadedPath);
+            Equal(Path.Combine(downloadDir, expectedAssetFileName), downloadedPath);
             Equal(true, File.Exists(downloadedPath));
             Equal(true, File.ReadAllBytes(downloadedPath).SequenceEqual(payload));
             Equal(0, Directory.GetFiles(downloadDir, "*.part").Length);

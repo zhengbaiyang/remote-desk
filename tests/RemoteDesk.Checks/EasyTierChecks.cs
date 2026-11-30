@@ -227,9 +227,11 @@ internal static class EasyTierChecks
             Directory.CreateDirectory(selectedDir);
             Directory.CreateDirectory(managedDir);
 
-            var selectedCore = Path.Combine(selectedDir, "easytier-core.exe");
-            var selectedCli = Path.Combine(selectedDir, "easytier-cli.exe");
-            var managedCore = Path.Combine(managedDir, "easytier-core.exe");
+            var coreName = OperatingSystem.IsLinux() ? "easytier-core" : "easytier-core.exe";
+            var cliName = OperatingSystem.IsLinux() ? "easytier-cli" : "easytier-cli.exe";
+            var selectedCore = Path.Combine(selectedDir, coreName);
+            var selectedCli = Path.Combine(selectedDir, cliName);
+            var managedCore = Path.Combine(managedDir, coreName);
             File.WriteAllBytes(selectedCore, []);
             File.WriteAllBytes(selectedCli, []);
             File.WriteAllBytes(managedCore, []);
@@ -336,7 +338,7 @@ internal static class EasyTierChecks
 
         ("EngineCatalog promotes EasyTier out of Phase 2 placeholder and selects Windows x86_64 zip", () =>
         {
-            var descriptor = EngineCatalog.Get(EngineKind.EasyTier);
+            var descriptor = EngineCatalog.GetForPlatform(EngineKind.EasyTier, isLinux: false);
             Equal(false, descriptor.IsPhase2Placeholder);
             Equal("跨网 P2P 组网", descriptor.RoleTag);
             Equal("easytier-core.exe", descriptor.ExecutableName);
@@ -471,7 +473,7 @@ internal static class EasyTierChecks
 
             var root = Path.Combine(tempRoot, "easytier-fallback-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
-            var coreExe = Path.Combine(root, "easytier-core.exe");
+            var coreExe = Path.Combine(root, OperatingSystem.IsLinux() ? "easytier-core" : "easytier-core.exe");
             File.WriteAllBytes(coreExe, []);
             var expectedHost = EasyTierManager.SanitizeHostname(Environment.MachineName);
 
@@ -481,7 +483,16 @@ internal static class EasyTierChecks
                 string.Join('|', startInfo.ArgumentList));
 
             var elevatedStart = EasyTierManager.CreateElevatedCoreStartInfo(coreExe, withFallback);
-            Equal(true, elevatedStart.Arguments.Contains("-p tcp://8.137.208.131:11010 -p ws://8.137.208.131:11011", StringComparison.Ordinal));
+            if (OperatingSystem.IsLinux())
+            {
+                Equal(false, elevatedStart.UseShellExecute);
+                Equal(true, elevatedStart.FileName is "pkexec" or "sudo");
+                Equal(true, string.Join(' ', elevatedStart.ArgumentList).Contains("-p tcp://8.137.208.131:11010 -p ws://8.137.208.131:11011", StringComparison.Ordinal));
+            }
+            else
+            {
+                Equal(true, elevatedStart.Arguments.Contains("-p tcp://8.137.208.131:11010 -p ws://8.137.208.131:11011", StringComparison.Ordinal));
+            }
         }),
 
         ("TargetHostResolver.BuildCandidates orders VirtualIpv4 vs LanIpv4 and filters loopback/APIPA", () =>

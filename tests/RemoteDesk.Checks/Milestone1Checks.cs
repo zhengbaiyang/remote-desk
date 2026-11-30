@@ -49,7 +49,7 @@ internal static class Milestone1Checks
 
             var root = Path.Combine(tempRoot, "et-elev-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
-            var coreExe = Path.Combine(root, "easytier-core.exe");
+            var coreExe = Path.Combine(root, OperatingSystem.IsLinux() ? "easytier-core" : "easytier-core.exe");
             File.WriteAllBytes(coreExe, []);
 
             var cfg = new EasyTierConfig
@@ -62,12 +62,24 @@ internal static class Milestone1Checks
                 PeerUrl = "tcp://203.0.113.10:11010",
             };
             var elevated = EasyTierManager.CreateElevatedCoreStartInfo(coreExe, cfg);
-            Equal(true, elevated.UseShellExecute);
-            Equal("runas", elevated.Verb);
-            Equal(System.Diagnostics.ProcessWindowStyle.Hidden, elevated.WindowStyle);
-            Equal(true, elevated.Arguments.Contains("--network-name rd-test-net", StringComparison.Ordinal));
-            Equal(true, elevated.Arguments.Contains("-i 10.126.126.2/24", StringComparison.Ordinal));
-            Equal(true, elevated.Arguments.Contains("-p tcp://203.0.113.10:11010", StringComparison.Ordinal));
+            if (OperatingSystem.IsLinux())
+            {
+                Equal(false, elevated.UseShellExecute);
+                Equal(true, elevated.FileName is "pkexec" or "sudo");
+                var joined = string.Join(' ', elevated.ArgumentList);
+                Equal(true, joined.Contains("--network-name rd-test-net", StringComparison.Ordinal));
+                Equal(true, joined.Contains("-i 10.126.126.2/24", StringComparison.Ordinal));
+                Equal(true, joined.Contains("-p tcp://203.0.113.10:11010", StringComparison.Ordinal));
+            }
+            else
+            {
+                Equal(true, elevated.UseShellExecute);
+                Equal("runas", elevated.Verb);
+                Equal(System.Diagnostics.ProcessWindowStyle.Hidden, elevated.WindowStyle);
+                Equal(true, elevated.Arguments.Contains("--network-name rd-test-net", StringComparison.Ordinal));
+                Equal(true, elevated.Arguments.Contains("-i 10.126.126.2/24", StringComparison.Ordinal));
+                Equal(true, elevated.Arguments.Contains("-p tcp://203.0.113.10:11010", StringComparison.Ordinal));
+            }
         }),
 
         ("SecretProtector round-trips secrets and rejects corrupted DPAPI blobs", () =>
@@ -118,8 +130,9 @@ internal static class Milestone1Checks
             var dir = Path.Combine(tempRoot, "sunshine-" + Guid.NewGuid().ToString("N"));
             var configDir = Path.Combine(dir, "config");
             Directory.CreateDirectory(configDir);
-            var exe = Path.Combine(dir, "sunshine.exe");
+            var exe = Path.Combine(dir, OperatingSystem.IsLinux() ? "sunshine" : "sunshine.exe");
             File.WriteAllBytes(exe, []);
+            File.WriteAllText(Path.Combine(configDir, "sunshine.conf"), "");
 
             var resolved = SunshineManager.ResolveConfigPath(exe);
             Equal(Path.Combine(configDir, "sunshine.conf"), resolved);
