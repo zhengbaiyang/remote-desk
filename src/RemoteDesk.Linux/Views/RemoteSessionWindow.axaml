@@ -1,0 +1,306 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:streaming="clr-namespace:RemoteDesk.Linux.Streaming"
+        x:Class="RemoteDesk.Linux.Views.RemoteSessionWindow"
+        Title="RemoteDesk · 远控会话"
+        Width="1280"
+        Height="760"
+        MinWidth="800"
+        MinHeight="520"
+        Background="#000000"
+        DragDrop.AllowDrop="True"
+        WindowStartupLocation="CenterScreen"
+        Icon="avares://remotedesk/Assets/remotedesk.png">
+    <Grid x:Name="SessionRootGrid">
+        <!-- Native Pull-Frame Video Canvas -->
+        <streaming:StreamVideoSurface x:Name="VideoSurface" />
+
+        <!-- Top Screen-Edge Hover Zone for Fullscreen Auto-Hide Dynamic Capsule -->
+        <Border x:Name="FullscreenTopHoverZone"
+                IsVisible="False"
+                VerticalAlignment="Top"
+                HorizontalAlignment="Center"
+                Background="#01000000"
+                Padding="48,6,48,8"
+                PointerEntered="TopHoverZonePointerEntered">
+            <Border Background="#E01C1C1E"
+                    BorderBrush="#26FFFFFF"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="14,5">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse x:Name="PullTabDot" Width="7" Height="7" Fill="#30D158" VerticalAlignment="Center" />
+                    <Border Width="26" Height="3" CornerRadius="1.5" Background="#88D1D1D6" VerticalAlignment="Center" />
+                    <TextBlock Text="展开控制栏" Foreground="#98989D" FontSize="11" VerticalAlignment="Center" />
+                </StackPanel>
+            </Border>
+        </Border>
+
+        <!-- Floating Dynamic Capsule Top Control Bar -->
+        <Border x:Name="DynamicCapsuleBar"
+                VerticalAlignment="Top"
+                HorizontalAlignment="Center"
+                Margin="12,10,12,0"
+                Background="#EB1C1C1E"
+                BorderBrush="#28FFFFFF"
+                BorderThickness="1"
+                CornerRadius="16"
+                Padding="12,6"
+                PointerEntered="CapsuleBarPointerEntered"
+                PointerExited="CapsuleBarPointerExited">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Ellipse x:Name="ToolbarStatusDot" Width="8" Height="8" Fill="#FF9F0A" VerticalAlignment="Center" Margin="2,0,2,0" />
+                <TextBlock x:Name="ToolbarDeviceName" Text="远程主机" Foreground="#F5F5F7" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Border Background="#20FFFFFF" CornerRadius="6" Padding="6,2" VerticalAlignment="Center" Margin="0,0,4,0">
+                    <TextBlock x:Name="ToolbarLinkBadge" Text="直连" Foreground="#D1D1D6" FontSize="10.5" FontWeight="Medium" />
+                </Border>
+
+                <!-- Mode Pill -->
+                <Border Background="#1CFFFFFF" BorderBrush="#20FFFFFF" BorderThickness="1" CornerRadius="9" Padding="2">
+                    <StackPanel Orientation="Horizontal" Spacing="2">
+                        <Button x:Name="OfficeModeBtn" Classes="capsule-btn" Padding="9,4" Tag="Selected" Content="办公自由"
+                                ToolTip.Tip="默认不锁鼠，光标可自由移出画面 (Ctrl+Alt+G)" Click="OfficeModeClicked" />
+                        <Button x:Name="GameModeBtn" Classes="capsule-btn" Padding="9,4" Content="游戏锁定"
+                                ToolTip.Tip="点击画面后锁定光标；按 Ctrl+Alt 释放 (Ctrl+Alt+G)" Click="GameModeClicked" />
+                    </StackPanel>
+                </Border>
+
+                <Button x:Name="QualityBtn" Classes="capsule-btn" Content="画质 · 1080p 60" Click="QualityBtnClicked" />
+                <Button x:Name="UploadFilesBtn" Classes="capsule-btn" Content="传文件" Click="UploadFilesBtnClicked" />
+                <Button x:Name="ClipboardSyncBtn" Classes="capsule-btn" Tag="Selected" Content="剪贴板" Click="ClipboardSyncBtnClicked" />
+                <Button x:Name="PrivacyBtn" Classes="capsule-btn" Content="防窥" Click="PrivacyBtnClicked" />
+                <Button x:Name="HotkeysBtn" Classes="capsule-btn" Content="热键/电源" Click="HotkeysBtnClicked" />
+                <Button x:Name="MuteBtn" Classes="capsule-btn" Content="声音" Click="MuteBtnClicked" />
+                <Button x:Name="HudBtn" Classes="capsule-btn" Content="仪表盘" Click="ToggleHudClicked" />
+                <Button x:Name="FullscreenBtn" Classes="capsule-btn" Content="全屏" ToolTip.Tip="F11 / Ctrl+Alt+F" Click="FullscreenBtnClicked" />
+                <Button x:Name="HelpBtn" Classes="capsule-btn" Content="提示" ToolTip.Tip="Ctrl+Alt+H" Click="HelpBtnClicked" />
+                <Button x:Name="DisconnectBtn" Classes="capsule-btn" Tag="Danger" Content="断开" ToolTip.Tip="Ctrl+Alt+Shift+Q" Click="DisconnectBtnClicked" />
+            </StackPanel>
+        </Border>
+
+        <!-- Pointer Lock Hint Banner -->
+        <Border x:Name="LockHintBanner"
+                IsVisible="False"
+                IsHitTestVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,58,0,0"
+                Background="#DC1C1C1E"
+                BorderBrush="#26FFFFFF"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="12,5">
+            <StackPanel Orientation="Horizontal" Spacing="7">
+                <Ellipse Width="7" Height="7" Fill="#0A84FF" VerticalAlignment="Center" />
+                <TextBlock Text="已锁定鼠标 · 按 Ctrl+Alt 释放 · Ctrl+Alt+Shift+Q 断开" Foreground="#F5F5F7" FontSize="11.5" FontWeight="Medium" />
+            </StackPanel>
+        </Border>
+
+        <!-- Top-Right Click-Through Telemetry Performance HUD -->
+        <Border x:Name="TelemetryHudCard"
+                IsVisible="False"
+                IsHitTestVisible="False"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,62,16,0"
+                Background="#E01C1C1E"
+                BorderBrush="#28FFFFFF"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="14,10"
+                MinWidth="220">
+            <StackPanel Spacing="4">
+                <TextBlock x:Name="HudHeaderText" Text="性能仪表盘 · --" Foreground="#F5F5F7" FontSize="12" FontWeight="Bold" />
+                <TextBlock x:Name="HudFpsText" Text="FPS: -- / --" Foreground="#30D158" FontSize="12" FontWeight="SemiBold" />
+                <TextBlock x:Name="HudDecodeText" Text="Decode: -- ms" Foreground="#D1D1D6" FontSize="11.5" />
+                <TextBlock x:Name="HudNetworkText" Text="RTT: -- ms · Bitrate: -- Mbps" Foreground="#D1D1D6" FontSize="11.5" />
+                <TextBlock x:Name="HudCodecText" Text="Codec: -- · HW/SW: --" Foreground="#98989D" FontSize="11" />
+            </StackPanel>
+        </Border>
+
+        <!-- Quality Hot-Switch Popover Card -->
+        <Border x:Name="QualityPopoverCard"
+                IsVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,60,0,0"
+                Width="440"
+                Background="#F21C1C1E"
+                BorderBrush="#30FFFFFF"
+                BorderThickness="1"
+                CornerRadius="16"
+                Padding="18">
+            <StackPanel Spacing="12">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="实时画质与编码热切换" Foreground="#F5F5F7" FontSize="14.5" FontWeight="Bold" />
+                    <Button Grid.Column="1" Classes="capsule-btn" Padding="8,3" Content="关闭" Click="ClosePopoversClicked" />
+                </Grid>
+
+                <TextBlock x:Name="PopupCodecCapabilityHint" Text="本机解码支持：检测中…" Foreground="#98989D" FontSize="11" />
+
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="Preset1080_120Btn" Classes="capsule-btn" Content="1080p 120" Click="PresetQuickClicked" />
+                    <Button x:Name="Preset2K60Btn" Classes="capsule-btn" Content="2K 60" Click="PresetQuickClicked" />
+                    <Button x:Name="Preset4K60Btn" Classes="capsule-btn" Content="4K 60" Click="PresetQuickClicked" />
+                    <Button x:Name="PresetSaverBtn" Classes="capsule-btn" Content="省流" Click="PresetQuickClicked" />
+                </StackPanel>
+
+                <Grid ColumnDefinitions="*,*,*">
+                    <StackPanel Grid.Column="0" Spacing="3" Margin="0,0,4,0">
+                        <TextBlock Text="分辨率" Foreground="#98989D" FontSize="11" />
+                        <ComboBox x:Name="PopupResolutionCombo" HorizontalAlignment="Stretch" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Spacing="3" Margin="4,0,4,0">
+                        <TextBlock Text="帧率" Foreground="#98989D" FontSize="11" />
+                        <ComboBox x:Name="PopupFpsCombo" HorizontalAlignment="Stretch">
+                            <ComboBoxItem Content="30 FPS" Tag="30" />
+                            <ComboBoxItem Content="60 FPS" Tag="60" />
+                            <ComboBoxItem Content="90 FPS" Tag="90" />
+                            <ComboBoxItem Content="120 FPS" Tag="120" />
+                            <ComboBoxItem Content="144 FPS" Tag="144" />
+                            <ComboBoxItem Content="240 FPS" Tag="240" />
+                        </ComboBox>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" Spacing="3" Margin="4,0,0,0">
+                        <TextBlock Text="编码" Foreground="#98989D" FontSize="11" />
+                        <ComboBox x:Name="PopupCodecCombo" HorizontalAlignment="Stretch">
+                            <ComboBoxItem Content="自动" Tag="Auto" />
+                            <ComboBoxItem Content="HEVC" Tag="H265" />
+                            <ComboBoxItem Content="H.264" Tag="H264" />
+                            <ComboBoxItem Content="AV1" Tag="Av1" />
+                        </ComboBox>
+                    </StackPanel>
+                </Grid>
+
+                <StackPanel Spacing="3">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0" Text="码率" Foreground="#98989D" FontSize="11.5" />
+                        <TextBlock Grid.Column="1" x:Name="PopupBitrateValueText" Text="35 Mbps" Foreground="#F5F5F7" FontSize="11.5" FontWeight="SemiBold" />
+                    </Grid>
+                    <Slider x:Name="PopupBitrateSlider" Minimum="2" Maximum="150" Value="35" ValueChanged="PopupBitrateSliderChanged" />
+                </StackPanel>
+
+                <StackPanel Spacing="3">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock Grid.Column="0" Text="CAS 锐化" Foreground="#98989D" FontSize="11.5" />
+                        <TextBlock Grid.Column="1" x:Name="PopupSharpeningValueText" Text="30%" Foreground="#F5F5F7" FontSize="11.5" FontWeight="SemiBold" />
+                    </Grid>
+                    <Slider x:Name="PopupSharpeningSlider" Minimum="0" Maximum="100" Value="30" ValueChanged="PopupSharpeningSliderChanged" />
+                </StackPanel>
+
+                <WrapPanel Orientation="Horizontal">
+                    <CheckBox x:Name="PopupHwDecodeCheck" Content="硬件解码" Foreground="#F5F5F7" Margin="0,0,14,4" IsChecked="True" />
+                    <CheckBox x:Name="PopupFullRangeCheck" Content="Full Range" Foreground="#F5F5F7" Margin="0,0,14,4" IsChecked="True" />
+                    <CheckBox x:Name="Popup10BitCheck" Content="10-bit" Foreground="#F5F5F7" Margin="0,0,14,4" />
+                    <CheckBox x:Name="PopupYuv444Check" Content="YUV 4:4:4" Foreground="#F5F5F7" Margin="0,0,14,4" />
+                    <CheckBox x:Name="PopupAutoMatchResCheck" Content="自动匹配远程分辨率" Foreground="#F5F5F7" Margin="0,0,0,4" IsCheckedChanged="AutoMatchResCheckChanged" />
+                </WrapPanel>
+
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                    <Button Grid.Column="0" x:Name="PopupRestoreResBtn" Classes="capsule-btn" Content="恢复远程原分辨率" Click="RestoreResolutionClicked" />
+                    <Button Grid.Column="2" Classes="primary" Padding="14,7" Content="应用并重连" Click="ApplyQualityClicked" />
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Hotkeys & Remote Power Popover Card -->
+        <Border x:Name="HotkeysPopoverCard"
+                IsVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,60,0,0"
+                Width="340"
+                Background="#F21C1C1E"
+                BorderBrush="#30FFFFFF"
+                BorderThickness="1"
+                CornerRadius="16"
+                Padding="16">
+            <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="远程组合键与电源控制" Foreground="#F5F5F7" FontSize="14" FontWeight="Bold" />
+                    <Button Grid.Column="1" Classes="capsule-btn" Padding="8,3" Content="关闭" Click="ClosePopoversClicked" />
+                </Grid>
+
+                <TextBlock Text="发送系统组合键" Foreground="#98989D" FontSize="11.5" />
+                <WrapPanel Orientation="Horizontal">
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="Ctrl+Alt+Del" Tag="1" Click="SendHotkeyBtnClicked" />
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="Win" Tag="2" Click="SendHotkeyBtnClicked" />
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="Win+D (桌面)" Tag="3" Click="SendHotkeyBtnClicked" />
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="Alt+Tab" Tag="4" Click="SendHotkeyBtnClicked" />
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="任务管理器" Tag="5" Click="SendHotkeyBtnClicked" />
+                    <Button Classes="capsule-btn" Margin="0,0,6,6" Content="Win+L (锁屏)" Tag="6" Click="SendHotkeyBtnClicked" />
+                </WrapPanel>
+
+                <Border Height="1" Background="#20FFFFFF" Margin="0,2" />
+                <TextBlock Text="远程电源控制（需同账号守护服务）" Foreground="#98989D" FontSize="11.5" />
+                <StackPanel Spacing="6">
+                    <Button x:Name="PowerLockBtn" Classes="capsule-btn" HorizontalAlignment="Stretch" Content="锁定远程屏幕" Click="PowerLockClicked" />
+                    <Button x:Name="PowerRestartBtn" Classes="capsule-btn" HorizontalAlignment="Stretch" Tag="MutedActive" Content="重启远程电脑" Click="PowerRestartClicked" />
+                    <Button x:Name="PowerShutdownBtn" Classes="capsule-btn" HorizontalAlignment="Stretch" Tag="Danger" Content="关闭远程电脑" Click="PowerShutdownClicked" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Help Overlay Card -->
+        <Border x:Name="HelpPopoverCard"
+                IsVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,60,0,0"
+                Width="380"
+                Background="#F21C1C1E"
+                BorderBrush="#30FFFFFF"
+                BorderThickness="1"
+                CornerRadius="16"
+                Padding="16">
+            <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0" Text="快捷键与操作指南" Foreground="#F5F5F7" FontSize="14" FontWeight="Bold" />
+                    <Button Grid.Column="1" Classes="capsule-btn" Padding="8,3" Content="关闭" Click="ClosePopoversClicked" />
+                </Grid>
+                <TextBlock Text="• F11 / Ctrl+Alt+F：进入或退出无边框全屏" Foreground="#D1D1D6" FontSize="12" />
+                <TextBlock Text="• Ctrl+Alt+G：切换「办公自由 / 游戏锁定」控制模式" Foreground="#D1D1D6" FontSize="12" />
+                <TextBlock Text="• Ctrl+Alt：游戏锁定模式下立即释放鼠标光标" Foreground="#D1D1D6" FontSize="12" />
+                <TextBlock Text="• Ctrl+Alt+H：显示或隐藏本操作提示卡片" Foreground="#D1D1D6" FontSize="12" />
+                <TextBlock Text="• Ctrl+Alt+Shift+Q：立即断开并关闭远控窗口" Foreground="#D1D1D6" FontSize="12" />
+                <TextBlock Text="• 直接将本地文件拖入画面可快传至远程下载目录" Foreground="#D1D1D6" FontSize="12" />
+            </StackPanel>
+        </Border>
+
+        <!-- Center Connecting / Error Status Card -->
+        <Border x:Name="StatusCard"
+                IsVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                MaxWidth="460"
+                Background="#EB1C1C1E"
+                BorderBrush="#30FFFFFF"
+                BorderThickness="1"
+                CornerRadius="18"
+                Padding="26,22">
+            <StackPanel Spacing="12" HorizontalAlignment="Center">
+                <TextBlock x:Name="StatusCardTitle" Text="正在连接…" Foreground="#F5F5F7" FontSize="17" FontWeight="Bold" HorizontalAlignment="Center" TextWrapping="Wrap" />
+                <TextBlock x:Name="StatusCardDetail" Text="" Foreground="#98989D" FontSize="12.5" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+                <StackPanel x:Name="StatusCardActions" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" IsVisible="False">
+                    <Button Classes="primary" Content="重试连接" Click="RetryConnectClicked" />
+                    <Button Classes="capsule-btn" Content="关闭窗口" Click="DisconnectBtnClicked" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <!-- Bottom Floating Toast Banner -->
+        <Border x:Name="ToastBanner"
+                IsVisible="False"
+                IsHitTestVisible="False"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="20,0,20,24"
+                Background="#EB1C1C1E"
+                BorderBrush="#2CFFFFFF"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="16,8">
+            <TextBlock x:Name="ToastText" Text="" Foreground="#F5F5F7" FontSize="12.5" FontWeight="Medium" TextWrapping="Wrap" />
+        </Border>
+    </Grid>
+</Window>
