@@ -44,18 +44,32 @@ internal static class SunshineManager
         if (string.IsNullOrWhiteSpace(sunshineExecutable))
             return false;
 
-        var normalized = sunshineExecutable.Replace('/', Path.DirectorySeparatorChar);
-        var marker = $"{Path.DirectorySeparatorChar}RemoteDesk{Path.DirectorySeparatorChar}engines{Path.DirectorySeparatorChar}";
-        return normalized.Contains(marker, StringComparison.OrdinalIgnoreCase);
+        var normalized = sunshineExecutable.Replace('\\', '/');
+        return normalized.Contains("/remotedesk/engines/", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static string ResolveConfigPath(string sunshineExecutable)
+    public static string ResolveConfigPath(string sunshineExecutable, string? configPathOverride = null)
     {
+        if (!string.IsNullOrWhiteSpace(configPathOverride))
+            return Path.GetFullPath(configPathOverride.Trim());
+
         if (string.IsNullOrWhiteSpace(sunshineExecutable))
             throw new ArgumentException("Sunshine 路径不能为空。", nameof(sunshineExecutable));
 
         var dir = Path.GetDirectoryName(Path.GetFullPath(sunshineExecutable))
             ?? throw new ArgumentException("无法解析 Sunshine 安装目录。", nameof(sunshineExecutable));
+
+        if (OperatingSystem.IsLinux())
+        {
+            if (IsManagedSunshinePath(sunshineExecutable) || File.Exists(Path.Combine(dir, "config", "sunshine.conf")))
+                return Path.Combine(dir, "config", "sunshine.conf");
+
+            var xdgConfigHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+            var configBase = !string.IsNullOrWhiteSpace(xdgConfigHome)
+                ? xdgConfigHome.Trim()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
+            return Path.Combine(configBase, "sunshine", "sunshine.conf");
+        }
 
         var nested = Path.Combine(dir, "config", "sunshine.conf");
         if (File.Exists(nested))
@@ -861,9 +875,12 @@ internal static class SunshineManager
         lines.Add($"{key} = {value}");
     }
 
-    private static bool IsExecutable(string? path) =>
-        path is not null &&
-        Path.IsPathFullyQualified(path) &&
-        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
-        File.Exists(path);
+    private static bool IsExecutable(string? path)
+    {
+        if (path is null || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            return false;
+
+        return !OperatingSystem.IsWindows() ||
+               string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
+    }
 }

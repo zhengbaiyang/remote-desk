@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -16,14 +17,120 @@ internal static class AgentIpcConstants
     public const int DefaultAgentPort = 47999;
     public const string ErrorSunshineReprovisionedRetry = "SUNSHINE_REPROVISIONED_RETRY";
 
-    public static string GetProgramDataDirectory() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "RemoteDesk");
+    public static string GetLinuxSystemDataDirectory() => "/var/lib/remotedesk";
+
+    public static string GetLinuxUserDataDirectory()
+    {
+        var xdgDataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        if (!string.IsNullOrWhiteSpace(xdgDataHome))
+            return Path.Combine(xdgDataHome.Trim(), "remotedesk");
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+            return Path.Combine(userProfile, ".local", "share", "remotedesk");
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "remotedesk");
+    }
+
+    public static string GetLinuxUserConfigDirectory()
+    {
+        var xdgConfigHome = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        if (!string.IsNullOrWhiteSpace(xdgConfigHome))
+            return Path.Combine(xdgConfigHome.Trim(), "remotedesk");
+
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+            return Path.Combine(userProfile, ".config", "remotedesk");
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "remotedesk");
+    }
+
+    public static string GetAgentSocketPath(bool isSystemService)
+    {
+        if (isSystemService)
+            return "/run/remotedesk/agent.sock";
+
+        return Path.Combine(GetLinuxRuntimeDirectory(), "agent.sock");
+    }
+
+    public static string GetSessionBridgeSocketPath() =>
+        Path.Combine(GetLinuxRuntimeDirectory(), "session-bridge.sock");
+
+    public static string GetOsVersionDisplay()
+    {
+        if (!OperatingSystem.IsLinux())
+            return Environment.OSVersion.VersionString;
+
+        try
+        {
+            if (File.Exists("/etc/os-release"))
+            {
+                var pretty = ParseOsReleasePrettyName(File.ReadAllText("/etc/os-release"));
+                if (!string.IsNullOrWhiteSpace(pretty))
+                    return pretty;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return Environment.OSVersion.VersionString;
+    }
+
+    internal static string? ParseOsReleasePrettyName(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content))
+            return null;
+
+        foreach (var rawLine in content.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (!line.StartsWith("PRETTY_NAME=", StringComparison.Ordinal))
+                continue;
+
+            var value = line["PRETTY_NAME=".Length..].Trim();
+            if (value.Length >= 2 &&
+                ((value[0] == '"' && value[^1] == '"') ||
+                 (value[0] == '\'' && value[^1] == '\'')))
+            {
+                value = value[1..^1];
+            }
+
+            return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        }
+
+        return null;
+    }
+
+    internal static bool IsLinuxRoot() =>
+        OperatingSystem.IsLinux() && geteuid() == 0;
+
+    public static string GetProgramDataDirectory()
+    {
+        if (OperatingSystem.IsLinux())
+            return IsLinuxRoot() ? GetLinuxSystemDataDirectory() : GetLinuxUserDataDirectory();
+
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "RemoteDesk");
+    }
 
     public static string GetAgentConfigPath() =>
         Path.Combine(GetProgramDataDirectory(), "agent-config.json");
 
     public static string GetAgentLogPath() =>
         Path.Combine(GetProgramDataDirectory(), "logs", "agent.log");
+
+    private static string GetLinuxRuntimeDirectory()
+    {
+        var xdgRuntimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        if (!string.IsNullOrWhiteSpace(xdgRuntimeDir))
+            return Path.Combine(xdgRuntimeDir.Trim(), "remotedesk");
+
+        var uid = OperatingSystem.IsLinux() ? geteuid() : 0u;
+        return $"/tmp/remotedesk-{uid}";
+    }
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 }
 
 internal sealed record AgentConfigDocument

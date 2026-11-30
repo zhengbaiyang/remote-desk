@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
@@ -26,12 +27,24 @@ internal sealed class EngineManager
 
     public EngineManager(string? rootDirectory = null, HttpClient? httpClient = null)
     {
-        var resolvedRoot = string.IsNullOrWhiteSpace(rootDirectory)
-            ? Path.Combine(
+        string resolvedRoot;
+        if (!string.IsNullOrWhiteSpace(rootDirectory))
+        {
+            resolvedRoot = rootDirectory;
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            resolvedRoot = AgentIpcConstants.IsLinuxRoot()
+                ? "/opt/remotedesk/engines"
+                : Path.Combine(AgentIpcConstants.GetLinuxUserDataDirectory(), "engines");
+        }
+        else
+        {
+            resolvedRoot = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "RemoteDesk",
-                "engines")
-            : rootDirectory;
+                "engines");
+        }
 
         RootDirectory = Path.GetFullPath(resolvedRoot);
         _httpClient = httpClient ?? SharedHttpClient;
@@ -53,7 +66,14 @@ internal sealed class EngineManager
     {
         var descriptor = EngineCatalog.Get(kind);
         var engineDir = GetEngineDirectory(kind);
-        return FindExecutableInDirectory(engineDir, descriptor.ExecutableName, MaxExecutableSearchDepth);
+        var found = FindExecutableInDirectory(engineDir, descriptor.ExecutableName, MaxExecutableSearchDepth);
+        if (found is not null)
+            return found;
+
+        if (OperatingSystem.IsLinux() && kind == EngineKind.Sunshine)
+            return FindAppImageInDirectory(engineDir, MaxExecutableSearchDepth);
+
+        return null;
     }
 
     public EngineStatus Inspect(EngineKind kind, string? fallbackSystemPath = null)
@@ -116,14 +136,15 @@ internal sealed class EngineManager
         progress?.Report(new EngineInstallProgress(kind, "正在获取最新发行版信息...", null));
 
         var release = await FetchLatestReleaseAsync(descriptor, ct).ConfigureAwait(false);
+        var platformLabel = OperatingSystem.IsLinux() ? "Linux x64" : "Windows x64";
         var asset = EngineCatalog.SelectBestAsset(descriptor, release.Assets)
             ?? throw new InvalidOperationException(
-                $"在 {descriptor.DisplayName} 最新版本中未找到适配 Windows x64 的安装包。");
+                $"在 {descriptor.DisplayName} 最新版本中未找到适配 {platformLabel} 的安装包。");
 
         var stagingRoot = CreateStagingDirectory(descriptor.Id);
         try
         {
-            var extension = Path.GetExtension(asset.Name);
+            var extension = GetPackageExtension(asset.Name);
             var downloadedFilePath = Path.Combine(stagingRoot, "download" + extension);
             var effectiveUrl = await DownloadAssetWithFallbackAsync(
                 kind,
@@ -162,12 +183,10 @@ internal sealed class EngineManager
         if (!File.Exists(fullLocalPath))
             throw new FileNotFoundException("找不到指定的本地引擎安装包。", fullLocalPath);
 
-        var extension = Path.GetExtension(fullLocalPath);
-        if (!string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase))
+        var extension = GetPackageExtension(fullLocalPath);
+        if (!IsSupportedLocalPackageExtension(extension) && !IsElfBinary(fullLocalPath))
         {
-            throw new NotSupportedException("仅支持导入 .zip 便携压缩包、.msi 安装包或 .exe 可执行文件。");
+            throw new NotSupportedException("仅支持导入 .zip/.tar.gz/.tgz 压缩包、.msi/.deb 安装包、.AppImage 或可执行二进制文件。");
         }
 
         var stagingRoot = CreateStagingDirectory(descriptor.Id);
@@ -286,18 +305,31 @@ internal sealed class EngineManager
         var contentDir = Path.Combine(stagingRoot, "content");
         Directory.CreateDirectory(contentDir);
 
-        var extension = Path.GetExtension(packagePath);
+        var extension = GetPackageExtension(packagePath);
         if (string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase))
         {
             progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在安全解压安装包...", 85));
             await Task.Run(() => ExtractZipSafely(packagePath, contentDir, ct), ct).ConfigureAwait(false);
+        }
+        else if (string.Equals(extension, ".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(extension, ".tgz", StringComparison.OrdinalIgnoreCase))
+        {
+            progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在安全解压 tar.gz 安装包...", 85));
+            await Task.Run(() => ExtractTarGzSafely(packagePath, contentDir, ct), ct).ConfigureAwait(false);
         }
         else if (string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase))
         {
             progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在解包 MSI 安装包（无需管理员安装）...", 85));
             await ExtractMsiSafelyAsync(packagePath, contentDir, ct).ConfigureAwait(false);
         }
-        else if (string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase))
+        else if (string.Equals(extension, ".deb", StringComparison.OrdinalIgnoreCase))
+        {
+            progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在解包 DEB 安装包...", 85));
+            await ExtractDebSafelyAsync(packagePath, contentDir, ct).ConfigureAwait(false);
+        }
+        else if (string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(extension, ".AppImage", StringComparison.OrdinalIgnoreCase) ||
+                 IsElfBinary(packagePath))
         {
             progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在复制引擎可执行文件...", 85));
             var targetExePath = Path.Combine(contentDir, descriptor.ExecutableName);
@@ -308,8 +340,14 @@ internal sealed class EngineManager
             throw new NotSupportedException($"不支持的安装包格式：{extension}");
         }
 
+        if (OperatingSystem.IsLinux())
+            ChmodLinuxExecutables(contentDir, descriptor.ExecutableName);
+
         progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在校验引擎文件...", 92));
-        var verifiedExe = FindExecutableInDirectory(contentDir, descriptor.ExecutableName, MaxExecutableSearchDepth);
+        var verifiedExe = FindExecutableInDirectory(contentDir, descriptor.ExecutableName, MaxExecutableSearchDepth)
+            ?? (OperatingSystem.IsLinux() && descriptor.Kind == EngineKind.Sunshine
+                ? FindAppImageInDirectory(contentDir, MaxExecutableSearchDepth)
+                : null);
         if (verifiedExe is null)
             throw new InvalidDataException($"安装包中未找到预期的可执行文件 {descriptor.ExecutableName}。");
 
@@ -609,6 +647,119 @@ internal sealed class EngineManager
         return unixMode == 0xA000;
     }
 
+    internal static void ExtractTarGzSafely(string tarGzPath, string destinationDirectory, CancellationToken ct = default)
+    {
+        var fullDestRoot = Path.GetFullPath(destinationDirectory);
+        Directory.CreateDirectory(fullDestRoot);
+        var normalizedRoot = EnsureTrailingSeparator(fullDestRoot);
+
+        using var fileStream = new FileStream(tarGzPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var gzipStream = new GZipStream(fileStream, CompressionMode.Decompress);
+        using var tarReader = new TarReader(gzipStream);
+
+        int entryCount = 0;
+        long totalExtractedBytes = 0;
+        var buffer = new byte[81920];
+
+        TarEntry? entry;
+        while ((entry = tarReader.GetNextEntry()) is not null)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (entry.EntryType is TarEntryType.GlobalExtendedAttributes or TarEntryType.ExtendedAttributes)
+                continue;
+
+            entryCount++;
+            if (entryCount > MaxZipEntries)
+                throw new InvalidDataException($"压缩包条目数过多（超过 {MaxZipEntries} 个），已拒绝解压。");
+
+            var rawEntryName = entry.Name;
+            if (string.IsNullOrWhiteSpace(rawEntryName))
+                continue;
+
+            var normalizedEntryName = TrimLeadingTarDotSlash(rawEntryName);
+            if (string.IsNullOrEmpty(normalizedEntryName) || normalizedEntryName == ".")
+                continue;
+
+            ValidateZipEntryPath(normalizedEntryName);
+
+            if (entry.EntryType is TarEntryType.SymbolicLink or
+                TarEntryType.HardLink or
+                TarEntryType.BlockDevice or
+                TarEntryType.CharacterDevice or
+                TarEntryType.Fifo)
+            {
+                throw new InvalidDataException($"压缩包包含不安全的符号链接或特殊条目：{rawEntryName}");
+            }
+
+            var isDirectoryEntry = entry.EntryType == TarEntryType.Directory ||
+                                   normalizedEntryName.EndsWith('/') ||
+                                   normalizedEntryName.EndsWith('\\');
+            var relativePath = normalizedEntryName
+                .Replace('/', Path.DirectorySeparatorChar)
+                .Replace('\\', Path.DirectorySeparatorChar)
+                .TrimEnd(Path.DirectorySeparatorChar);
+
+            if (string.IsNullOrEmpty(relativePath))
+                continue;
+
+            var destinationPath = Path.GetFullPath(Path.Combine(fullDestRoot, relativePath));
+
+            if (isDirectoryEntry)
+            {
+                if (!destinationPath.Equals(fullDestRoot, PathComparison) &&
+                    !destinationPath.StartsWith(normalizedRoot, PathComparison))
+                {
+                    throw new InvalidDataException($"压缩包包含路径穿越目录条目：{rawEntryName}");
+                }
+
+                Directory.CreateDirectory(destinationPath);
+                continue;
+            }
+
+            if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
+                continue;
+
+            if (!destinationPath.StartsWith(normalizedRoot, PathComparison))
+                throw new InvalidDataException($"压缩包包含路径穿越文件条目：{rawEntryName}");
+
+            var parentDir = Path.GetDirectoryName(destinationPath);
+            if (string.IsNullOrEmpty(parentDir) ||
+                (!parentDir.Equals(fullDestRoot, PathComparison) &&
+                 !parentDir.StartsWith(normalizedRoot, PathComparison)))
+            {
+                throw new InvalidDataException($"压缩包目标父目录越界：{rawEntryName}");
+            }
+
+            Directory.CreateDirectory(parentDir);
+
+            using var targetStream = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            if (entry.DataStream is not null)
+            {
+                int bytesRead;
+                while ((bytesRead = entry.DataStream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    totalExtractedBytes += bytesRead;
+                    if (totalExtractedBytes > MaxExtractedBytes)
+                        throw new InvalidDataException("压缩包解压后体积超出安全上限，已中止解压。");
+                    targetStream.Write(buffer, 0, bytesRead);
+                }
+            }
+
+            if (OperatingSystem.IsLinux() && (entry.Mode & UnixFileMode.UserExecute) != 0)
+                SetExecutableMode0755(destinationPath);
+        }
+    }
+
+    private static string TrimLeadingTarDotSlash(string rawName)
+    {
+        var current = rawName;
+        while (current.StartsWith("./", StringComparison.Ordinal) || current.StartsWith(".\\", StringComparison.Ordinal))
+            current = current[2..];
+        return current;
+    }
+
     private static bool IsReparsePoint(string path)
     {
         try
@@ -621,11 +772,234 @@ internal sealed class EngineManager
         }
     }
 
-    private static bool IsExecutableFile(string? path) =>
-        !string.IsNullOrWhiteSpace(path) &&
-        Path.IsPathFullyQualified(path) &&
-        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
-        File.Exists(path);
+    private static bool IsExecutableFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            return false;
+
+        if (OperatingSystem.IsWindows())
+            return string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
+
+        return true;
+    }
+
+    private static string GetPackageExtension(string fileName)
+    {
+        if (fileName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
+            return ".tar.gz";
+
+        return Path.GetExtension(fileName);
+    }
+
+    private static bool IsSupportedLocalPackageExtension(string extension) =>
+        string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".tgz", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".AppImage", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(extension, ".deb", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsElfBinary(string filePath)
+    {
+        try
+        {
+            Span<byte> header = stackalloc byte[4];
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (fs.Read(header) < 4)
+                return false;
+            return header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F';
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string? FindAppImageInDirectory(string rootDir, int maxDepth)
+    {
+        if (!Directory.Exists(rootDir))
+            return null;
+
+        var fullRoot = Path.GetFullPath(rootDir);
+        var normalizedRoot = EnsureTrailingSeparator(fullRoot);
+        var queue = new Queue<(string Dir, int Depth)>();
+        queue.Enqueue((fullRoot, 0));
+
+        while (queue.Count > 0)
+        {
+            var (currentDir, depth) = queue.Dequeue();
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(currentDir, "*.AppImage");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
+            {
+                var fullFile = Path.GetFullPath(file);
+                if (!fullFile.StartsWith(normalizedRoot, PathComparison) || IsReparsePoint(fullFile))
+                    continue;
+                return fullFile;
+            }
+
+            if (depth >= maxDepth)
+                continue;
+
+            string[] subDirs;
+            try
+            {
+                subDirs = Directory.GetDirectories(currentDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            Array.Sort(subDirs, StringComparer.OrdinalIgnoreCase);
+            foreach (var subDir in subDirs)
+            {
+                var fullSubDir = Path.GetFullPath(subDir);
+                if (!fullSubDir.StartsWith(normalizedRoot, PathComparison) || IsReparsePoint(fullSubDir))
+                    continue;
+                queue.Enqueue((fullSubDir, depth + 1));
+            }
+        }
+
+        return null;
+    }
+
+    private static void ChmodLinuxExecutables(string rootDir, string descriptorExecutableName)
+    {
+        if (!OperatingSystem.IsLinux() || !Directory.Exists(rootDir))
+            return;
+
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
+            {
+                if (IsReparsePoint(file))
+                    continue;
+
+                var name = Path.GetFileName(file);
+                if (string.Equals(name, descriptorExecutableName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "easytier-core", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "easytier-cli", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "sunshine", StringComparison.OrdinalIgnoreCase) ||
+                    name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+                {
+                    SetExecutableMode0755(file);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void SetExecutableMode0755(string filePath)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        try
+        {
+            File.SetUnixFileMode(
+                filePath,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+        }
+    }
+
+    private static async Task ExtractDebSafelyAsync(string debPath, string destinationDirectory, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsLinux())
+            throw new NotSupportedException("仅支持在 Linux 上解包 .deb 安装包。");
+
+        if (debPath.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            throw new ArgumentException("DEB 安装包路径包含非法字符。", nameof(debPath));
+        if (destinationDirectory.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            throw new ArgumentException("目标解压目录路径包含非法字符。", nameof(destinationDirectory));
+
+        var fullDeb = Path.GetFullPath(debPath);
+        var fullDestRoot = Path.GetFullPath(destinationDirectory);
+        Directory.CreateDirectory(fullDestRoot);
+
+        var startInfo = new ProcessStartInfo("dpkg-deb")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        startInfo.ArgumentList.Add("-x");
+        startInfo.ArgumentList.Add(fullDeb);
+        startInfo.ArgumentList.Add(fullDestRoot);
+
+        using var proc = Process.Start(startInfo)
+            ?? throw new IOException("无法启动 dpkg-deb 解包 DEB 安装包。");
+
+        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(2));
+
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw new IOException("DEB 安装包解包超时。");
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+
+        _ = await stdoutTask.ConfigureAwait(false);
+        var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+
+        if (proc.ExitCode != 0)
+        {
+            var detail = string.IsNullOrEmpty(stderr) ? "" : $"：{stderr}";
+            throw new InvalidDataException($"DEB 安装包解包失败（dpkg-deb 退出码 {proc.ExitCode}）{detail}");
+        }
+
+        ValidateExtractedTreeContainment(fullDestRoot);
+    }
+
+    private static void ValidateExtractedTreeContainment(string fullDestRoot)
+    {
+        var normalizedRoot = EnsureTrailingSeparator(fullDestRoot);
+        foreach (var entry in Directory.EnumerateFileSystemEntries(fullDestRoot, "*", SearchOption.AllDirectories))
+        {
+            var fullEntry = Path.GetFullPath(entry);
+            if (!fullEntry.StartsWith(normalizedRoot, PathComparison))
+                throw new InvalidDataException($"解包条目路径越界：{entry}");
+
+            var info = new FileInfo(fullEntry);
+            if (info.LinkTarget is not null)
+            {
+                var targetFull = Path.GetFullPath(info.LinkTarget, Path.GetDirectoryName(fullEntry)!);
+                if (!targetFull.StartsWith(normalizedRoot, PathComparison))
+                    throw new InvalidDataException($"解包符号链接指向目录外：{entry} -> {info.LinkTarget}");
+            }
+        }
+    }
 
     private static EngineMetadata? TryReadMetadata(string engineDir)
     {

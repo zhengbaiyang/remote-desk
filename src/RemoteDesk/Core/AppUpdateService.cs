@@ -201,7 +201,14 @@ internal sealed class AppUpdateService
         return NormalizeForComparison(latest) > NormalizeForComparison(current);
     }
 
-    public static ReleaseCheckResult ParseLatestReleaseJson(string json, string currentVersion, string? repository = null)
+    public static ReleaseCheckResult ParseLatestReleaseJson(string json, string currentVersion, string? repository = null) =>
+        ParseLatestReleaseJson(json, currentVersion, repository, OperatingSystem.IsLinux());
+
+    public static ReleaseCheckResult ParseLatestReleaseJson(
+        string json,
+        string currentVersion,
+        string? repository,
+        bool isLinux)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
         var normalizedRepo = NormalizeRepository(repository);
@@ -229,12 +236,12 @@ internal sealed class AppUpdateService
         var isUpdateAvailable = IsNewerVersion(normalizedCurrent, versionSource);
 
         var assets = ParseAssets(root);
-        var setupAsset = SelectBestSetupAsset(assets);
+        var setupAsset = SelectSetupAsset(assets, isLinux);
         var hasReleasesJson = assets.Any(a =>
             string.Equals(a.Name, ReleasesManifestAssetName, StringComparison.OrdinalIgnoreCase));
         var hasNupkg = assets.Any(a =>
             a.Name.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase));
-        var supportsInPlaceVelopack = hasReleasesJson && hasNupkg;
+        var supportsInPlaceVelopack = !isLinux && hasReleasesJson && hasNupkg;
 
         return new ReleaseCheckResult(
             IsUpdateAvailable: isUpdateAvailable,
@@ -269,7 +276,7 @@ internal sealed class AppUpdateService
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-        return ParseLatestReleaseJson(json, currentVersion, normalizedRepo);
+        return ParseLatestReleaseJson(json, currentVersion, normalizedRepo, OperatingSystem.IsLinux());
     }
 
     public async Task<string> DownloadInstallerAsync(
@@ -500,6 +507,90 @@ internal sealed class AppUpdateService
         return result;
     }
 
+    public static string BuildLinuxDebInstallHint(string debPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(debPath);
+        return $"sudo apt install \"{debPath.Trim()}\"";
+    }
+
+    public static ReleaseAssetInfo? SelectSetupAsset(IEnumerable<ReleaseAssetInfo> assets, bool isLinux)
+    {
+        ArgumentNullException.ThrowIfNull(assets);
+        var assetList = assets as IReadOnlyList<ReleaseAssetInfo> ?? assets.ToList();
+        return isLinux
+            ? SelectBestLinuxSetupAsset(assetList)
+            : SelectBestSetupAsset(assetList);
+    }
+
+    private static ReleaseAssetInfo? SelectBestLinuxSetupAsset(IReadOnlyList<ReleaseAssetInfo> assets)
+    {
+        ReleaseAssetInfo? best = null;
+        int bestTier = int.MaxValue;
+        int bestScore = int.MinValue;
+
+        foreach (var asset in assets)
+        {
+            var name = asset.Name;
+            if (name.Contains(".sha256", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains(".sig", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("arm64", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("aarch64", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("armv7", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("windows", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("macos", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var isDeb = name.EndsWith(".deb", StringComparison.OrdinalIgnoreCase);
+            var isTarGz = name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase);
+            if (!isDeb && !isTarGz)
+                continue;
+
+            var hasRemoteDesk = name.Contains("RemoteDesk", StringComparison.OrdinalIgnoreCase);
+            var hasAmd64 = name.Contains("amd64", StringComparison.OrdinalIgnoreCase) ||
+                           name.Contains("x86_64", StringComparison.OrdinalIgnoreCase) ||
+                           name.Contains("x64", StringComparison.OrdinalIgnoreCase);
+            var hasLinux = name.Contains("linux", StringComparison.OrdinalIgnoreCase);
+
+            int tier;
+            if (isDeb && hasRemoteDesk && hasAmd64)
+                tier = 0;
+            else if (isDeb && hasAmd64)
+                tier = 1;
+            else if (isDeb)
+                tier = 2;
+            else if (isTarGz && hasRemoteDesk && (hasLinux || hasAmd64))
+                tier = 3;
+            else if (isTarGz && (hasLinux || hasAmd64))
+                tier = 4;
+            else
+                continue;
+
+            var score = 0;
+            if (hasRemoteDesk)
+                score += 20;
+            if (hasAmd64)
+                score += 10;
+            if (hasLinux)
+                score += 5;
+
+            if (best is null ||
+                tier < bestTier ||
+                (tier == bestTier && score > bestScore) ||
+                (tier == bestTier && score == bestScore && name.Length < best.Name.Length) ||
+                (tier == bestTier && score == bestScore && name.Length == best.Name.Length &&
+                 StringComparer.OrdinalIgnoreCase.Compare(name, best.Name) < 0))
+            {
+                best = asset;
+                bestTier = tier;
+                bestScore = score;
+            }
+        }
+
+        return best;
+    }
+
     private static ReleaseAssetInfo? SelectBestSetupAsset(IReadOnlyList<ReleaseAssetInfo> assets)
     {
         ReleaseAssetInfo? best = null;
@@ -573,15 +664,36 @@ internal sealed class AppUpdateService
         while (sanitized.Contains("..", StringComparison.Ordinal))
             sanitized = sanitized.Replace("..", "_", StringComparison.Ordinal);
 
-        if (!sanitized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            sanitized += ".exe";
+        string preservedExt;
+        string stem;
+        if (sanitized.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase))
+        {
+            preservedExt = ".tar.gz";
+            stem = sanitized[..^7].Trim('.', ' ');
+        }
+        else if (sanitized.EndsWith(".deb", StringComparison.OrdinalIgnoreCase))
+        {
+            preservedExt = ".deb";
+            stem = sanitized[..^4].Trim('.', ' ');
+        }
+        else if (sanitized.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+        {
+            preservedExt = ".AppImage";
+            stem = sanitized[..^9].Trim('.', ' ');
+        }
+        else
+        {
+            if (!sanitized.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                sanitized += ".exe";
+            preservedExt = ".exe";
+            stem = Path.GetFileNameWithoutExtension(sanitized).Trim('.', ' ');
+        }
 
-        var stem = Path.GetFileNameWithoutExtension(sanitized).Trim('.', ' ');
         var firstSegment = stem.Split('.')[0];
         if (string.IsNullOrEmpty(stem) || WindowsReservedNames.Contains(firstSegment))
             return PreferredSetupAssetName;
 
-        return stem + ".exe";
+        return stem + preservedExt;
     }
 
     private static string TruncateReleaseNotes(string rawNotes)
