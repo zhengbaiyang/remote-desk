@@ -3,6 +3,8 @@
 /artifacts/
 /third_party/
 src/RemoteDesk.StreamCore/build/
+src/RemoteDesk.StreamCore/build-linux/
+src/RemoteDesk.Linux/Native/*.so
 server/.env
 server/data/
 **/__pycache__/

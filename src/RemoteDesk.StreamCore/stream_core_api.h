@@ -2,10 +2,20 @@
 
 #include <stdint.h>
 
-#ifdef RD_STREAMCORE_EXPORTS
-#define RD_API __declspec(dllexport)
+#ifdef _WIN32
+  #ifdef RD_STREAMCORE_EXPORTS
+    #define RD_API __declspec(dllexport)
+  #else
+    #define RD_API __declspec(dllimport)
+  #endif
+  #define RD_CALL __cdecl
 #else
-#define RD_API __declspec(dllimport)
+  #if defined(__GNUC__) && __GNUC__ >= 4
+    #define RD_API __attribute__((visibility("default")))
+  #else
+    #define RD_API
+  #endif
+  #define RD_CALL
 #endif
 
 #ifdef __cplusplus
@@ -96,11 +106,11 @@ typedef struct _RdStreamStats {
     int renderer_shader;    // 1 if HLSL pixel shader renderer active, 0 if VideoProcessor fallback
 } RdStreamStats;
 
-typedef void(__cdecl* RdStageCallback)(int stage, const char* stage_name);
-typedef void(__cdecl* RdConnectedCallback)(void);
-typedef void(__cdecl* RdDisconnectedCallback)(int error_code, const char* message);
-typedef void(__cdecl* RdConnectionStatusCallback)(int is_poor);
-typedef void(__cdecl* RdStatsCallback)(const RdStreamStats* stats);
+typedef void(RD_CALL* RdStageCallback)(int stage, const char* stage_name);
+typedef void(RD_CALL* RdConnectedCallback)(void);
+typedef void(RD_CALL* RdDisconnectedCallback)(int error_code, const char* message);
+typedef void(RD_CALL* RdConnectionStatusCallback)(int is_poor);
+typedef void(RD_CALL* RdStatsCallback)(const RdStreamStats* stats);
 
 typedef struct _RdStreamCallbacks {
     RdStageCallback on_stage;
@@ -110,21 +120,33 @@ typedef struct _RdStreamCallbacks {
     RdStatsCallback on_stats;
 } RdStreamCallbacks;
 
-RD_API uint32_t __cdecl rd_stream_query_supported_codecs(void);
-RD_API int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks);
-RD_API void __cdecl rd_stream_stop(void);
-RD_API void __cdecl rd_stream_resize(int width, int height);
-RD_API void __cdecl rd_stream_set_audio_muted(int muted);
-RD_API void __cdecl rd_stream_set_sharpening(int sharpening_percent);
+RD_API uint32_t RD_CALL rd_stream_query_supported_codecs(void);
+RD_API int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks);
+RD_API void RD_CALL rd_stream_stop(void);
+RD_API void RD_CALL rd_stream_resize(int width, int height);
+RD_API void RD_CALL rd_stream_set_audio_muted(int muted);
+RD_API void RD_CALL rd_stream_set_sharpening(int sharpening_percent);
 
-RD_API int __cdecl rd_input_mouse_position(short x, short y, short ref_width, short ref_height);
-RD_API int __cdecl rd_input_mouse_move(short dx, short dy);
-RD_API int __cdecl rd_input_mouse_button(unsigned char action, int button);
-RD_API int __cdecl rd_input_scroll_v(short high_res_delta);
-RD_API int __cdecl rd_input_scroll_h(short high_res_delta);
-RD_API int __cdecl rd_input_key_event(short vk_code, char key_action, char modifiers);
-RD_API int __cdecl rd_input_utf8_text(const char* text, unsigned int length);
-RD_API int __cdecl rd_input_send_hotkey(int hotkey_id);
+RD_API int RD_CALL rd_input_mouse_position(short x, short y, short ref_width, short ref_height);
+RD_API int RD_CALL rd_input_mouse_move(short dx, short dy);
+RD_API int RD_CALL rd_input_mouse_button(unsigned char action, int button);
+RD_API int RD_CALL rd_input_scroll_v(short high_res_delta);
+RD_API int RD_CALL rd_input_scroll_h(short high_res_delta);
+RD_API int RD_CALL rd_input_key_event(short vk_code, char key_action, char modifiers);
+RD_API int RD_CALL rd_input_utf8_text(const char* text, unsigned int length);
+RD_API int RD_CALL rd_input_send_hotkey(int hotkey_id);
+
+typedef struct _RdVideoFrameInfo {
+    int width;
+    int height;
+    int stride;
+    uint64_t frame_index;
+} RdVideoFrameInfo;
+
+typedef void (RD_CALL *RdFrameReadyCallback)(const RdVideoFrameInfo* info);
+
+RD_API void RD_CALL rd_stream_set_frame_callback(RdFrameReadyCallback callback);
+RD_API int RD_CALL rd_stream_copy_latest_frame(uint64_t last_seen_frame_index, uint8_t* dst_bgra, int dst_capacity_bytes, RdVideoFrameInfo* out_info);
 
 #ifdef __cplusplus
 }
