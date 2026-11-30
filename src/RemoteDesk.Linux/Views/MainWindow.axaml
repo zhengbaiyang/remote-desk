@@ -1,0 +1,955 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="RemoteDesk.Linux.Views.MainWindow"
+        Title="RemoteDesk"
+        Width="1180"
+        Height="780"
+        MinWidth="960"
+        MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        Icon="avares://remotedesk/Assets/remotedesk.png">
+    <Grid ColumnDefinitions="236,*">
+        <!-- Left Sidebar Rail -->
+        <Border Grid.Column="0"
+                Background="{DynamicResource Rail}"
+                BorderBrush="{DynamicResource Line}"
+                BorderThickness="0,0,1,0"
+                Padding="14,16,14,14">
+            <Grid RowDefinitions="Auto,*,Auto">
+                <!-- Brand Header -->
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="4,0,2,18">
+                    <Image Grid.Column="0"
+                           Source="avares://remotedesk/Assets/remotedesk.png"
+                           Width="30" Height="30"
+                           Margin="0,0,10,0"
+                           VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="RemoteDesk" FontSize="15" FontWeight="Bold" />
+                        <TextBlock Text="v2.1.10 · Linux" FontSize="11" Classes="muted" />
+                    </StackPanel>
+                    <Button Grid.Column="2"
+                            x:Name="ThemeButton"
+                            Classes="quiet"
+                            Padding="8,6"
+                            FontSize="13"
+                            Content="☾"
+                            ToolTip.Tip="切换浅色/深色主题"
+                            Click="ToggleThemeClicked" />
+                </Grid>
+
+                <!-- 4-Tab Navigation Pills -->
+                <StackPanel Grid.Row="1" Spacing="4">
+                    <Button x:Name="RemoteNav" Classes="nav-pill" Tag="Selected" Click="ShowRemotePageClicked">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0" Text="远程控制" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{DynamicResource SurfaceSubtle}" CornerRadius="8" Padding="7,2">
+                                <TextBlock x:Name="DeviceCount" Text="0 台" FontSize="11" Classes="muted" />
+                            </Border>
+                        </Grid>
+                    </Button>
+
+                    <Button x:Name="NetworkNav" Classes="nav-pill" Click="ShowNetworkPageClicked">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0" Text="网络节点" VerticalAlignment="Center" />
+                            <Ellipse Grid.Column="1" x:Name="RailAccountDot" Width="8" Height="8"
+                                     Fill="{DynamicResource Muted}" Opacity="0.5" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+
+                    <Button x:Name="HostNav" Classes="nav-pill" Click="ShowHostPageClicked">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0" Text="本机被控" VerticalAlignment="Center" />
+                            <Ellipse Grid.Column="1" x:Name="HostNavDot" Width="8" Height="8"
+                                     Fill="{DynamicResource Muted}" Opacity="0.4" VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+
+                    <Button x:Name="EnginesNav" Classes="nav-pill" Click="ShowEnginesPageClicked">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Grid.Column="0" Text="引擎与设置" VerticalAlignment="Center" />
+                            <Border Grid.Column="1" Background="{DynamicResource SurfaceSubtle}" CornerRadius="8" Padding="7,2">
+                                <TextBlock x:Name="RailEngineCount" Text="0/3" FontSize="11" Classes="muted" />
+                            </Border>
+                        </Grid>
+                    </Button>
+                </StackPanel>
+
+                <!-- Bottom Status Cards -->
+                <StackPanel Grid.Row="2" Spacing="8">
+                    <Button x:Name="SidebarLocalIdentityCard"
+                            Classes="quiet"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Padding="10,8"
+                            Click="SidebarLocalIdentityClicked">
+                        <StackPanel Spacing="2">
+                            <TextBlock Text="本机设备" FontSize="10.5" Classes="muted" />
+                            <TextBlock x:Name="SidebarLocalDeviceNameText" Text="本机" FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="SidebarLocalDeviceIpText" Text="检测中…" FontSize="11" Classes="muted" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Button>
+
+                    <Border Classes="card-subtle" Padding="10,8">
+                        <StackPanel Spacing="3">
+                            <TextBlock x:Name="RailAccountTitle" Text="登录同步账号" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="RailAccountSubtitle" Text="免配置自动组网" FontSize="11" Classes="muted" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Classes="card-subtle" Padding="10,8">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Ellipse x:Name="TitleStatusDot" Width="8" Height="8" Fill="{DynamicResource Warning}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="TitleStatusText" Text="核心就绪 0/3" FontSize="11.5" FontWeight="Medium" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <Ellipse x:Name="RailNativeCoreDot" Width="6" Height="6" Fill="{DynamicResource Danger}" VerticalAlignment="Center" />
+                                    <TextBlock Text="Core" FontSize="10.5" Classes="muted" />
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <Ellipse x:Name="RailSunshineDot" Width="6" Height="6" Fill="{DynamicResource Warning}" VerticalAlignment="Center" />
+                                    <TextBlock Text="Sunshine" FontSize="10.5" Classes="muted" />
+                                </StackPanel>
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <Ellipse x:Name="RailEasyTierDot" Width="6" Height="6" Fill="{DynamicResource Warning}" VerticalAlignment="Center" />
+                                    <TextBlock Text="EasyTier" FontSize="10.5" Classes="muted" />
+                                </StackPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Content Area -->
+        <Grid Grid.Column="1" RowDefinitions="Auto,*" Background="{DynamicResource WindowSurface}">
+            <!-- Global Status Banner -->
+            <Border x:Name="StatusBanner"
+                    Grid.Row="0"
+                    IsVisible="False"
+                    Margin="20,14,20,0"
+                    Padding="12,9"
+                    CornerRadius="10"
+                    Background="{DynamicResource Card}"
+                    BorderBrush="{DynamicResource CardBorder}"
+                    BorderThickness="1">
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock x:Name="StatusMessage" Grid.Column="0" FontSize="12.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" Classes="quiet" Padding="8,4" FontSize="11.5" Content="关闭" Margin="10,0,0,0" Click="DismissStatusClicked" />
+                </Grid>
+            </Border>
+
+            <!-- PAGE 1: 远程控制 (我的设备) -->
+            <Grid x:Name="RemoteControlPage" Grid.Row="1" ColumnDefinitions="306,*" Margin="20,16,20,20">
+                <!-- Device List Pane -->
+                <Border Grid.Column="0" Classes="card" Padding="12" Margin="0,0,16,0">
+                    <Grid RowDefinitions="Auto,*,Auto">
+                        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="4,2,2,10">
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock Text="我的设备" FontSize="15" FontWeight="SemiBold" />
+                                <TextBlock Text="云同步设备 + 手动主机" FontSize="11" Classes="muted" />
+                            </StackPanel>
+                            <Button Grid.Column="1" x:Name="AddFromListButton" Classes="quiet" Padding="10,6" FontSize="12" Content="+ 新增" Click="AddDeviceClicked" />
+                        </Grid>
+
+                        <ListBox Grid.Row="1"
+                                 x:Name="DeviceList"
+                                 Classes="device-list"
+                                 SelectionChanged="DeviceSelectionChanged">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto">
+                                        <Ellipse Grid.Row="0" Grid.Column="0" Grid.RowSpan="2"
+                                                 Width="8" Height="8"
+                                                 Margin="0,0,10,0"
+                                                 VerticalAlignment="Center"
+                                                 Fill="{Binding OnlineDotBrush}" />
+                                        <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                                            <TextBlock Text="{Binding Name}" FontSize="13.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <Border Background="{DynamicResource SurfaceSubtle}" CornerRadius="5" Padding="5,1" IsVisible="{Binding HasOsBadge}">
+                                                <TextBlock Text="{Binding OsBadgeText}" FontSize="10" Classes="muted" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Grid.Row="1" Grid.Column="1"
+                                                   Text="{Binding TargetSubtitle}"
+                                                   FontSize="11"
+                                                   Classes="muted"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <Border Grid.Row="0" Grid.Column="2" Grid.RowSpan="2"
+                                                Background="{Binding BadgeBackground}"
+                                                CornerRadius="7"
+                                                Padding="7,2"
+                                                Margin="6,0,0,0"
+                                                VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding ModeBadgeText}" Foreground="{Binding BadgeForeground}" FontSize="10.5" FontWeight="SemiBold" />
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                        <TextBlock Grid.Row="2"
+                                   x:Name="DeviceListEmpty"
+                                   IsVisible="False"
+                                   Text="暂无设备，点击「+ 新增」添加局域网/公网主机，或在「网络节点」登录账号云同步。"
+                                   FontSize="12"
+                                   Classes="muted"
+                                   TextWrapping="Wrap"
+                                   Margin="6,8" />
+                    </Grid>
+                </Border>
+
+                <!-- Device Detail / Editor / Removal Pane -->
+                <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Spacing="14">
+                        <!-- Empty View -->
+                        <Border x:Name="EmptyView" Classes="card" Padding="32" IsVisible="False">
+                            <StackPanel Spacing="10" HorizontalAlignment="Center">
+                                <TextBlock Text="选择或添加一台远程设备" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                                <TextBlock Text="支持同账号 EasyTier 跨网自动发现、自动配对与高刷低延迟远控。" FontSize="13" Classes="muted" HorizontalAlignment="Center" />
+                                <Button x:Name="AddDeviceButton" Classes="primary" Content="+ 添加远程设备" HorizontalAlignment="Center" Margin="0,8,0,0" Click="AddDeviceClicked" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Selected Device View -->
+                        <StackPanel x:Name="DeviceView" Spacing="14" IsVisible="False">
+                            <!-- Header Card -->
+                            <Border Classes="card">
+                                <StackPanel Spacing="12">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Grid.Column="0" Spacing="4">
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <TextBlock x:Name="DeviceNameText" Text="设备名称" FontSize="20" FontWeight="Bold" />
+                                                <Border x:Name="DeviceActiveModeBadge" Classes="badge" Background="{DynamicResource ReadySoft}" VerticalAlignment="Center">
+                                                    <TextBlock x:Name="DeviceActiveModeText" Text="在线" Foreground="{DynamicResource Ready}" FontSize="11.5" FontWeight="SemiBold" />
+                                                </Border>
+                                                <Border x:Name="DeviceOsBadge" Classes="badge" Background="{DynamicResource SurfaceSubtle}" VerticalAlignment="Center" IsVisible="False">
+                                                    <TextBlock x:Name="DeviceOsBadgeText" Text="Linux" FontSize="11" Classes="muted" />
+                                                </Border>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                                <TextBlock x:Name="DeviceHostText" Text="10.0.0.1" FontSize="12.5" Classes="muted" />
+                                                <TextBlock x:Name="DeviceSecondaryText" Text="自动选路" FontSize="12.5" Classes="muted" />
+                                            </StackPanel>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
+                                            <Button x:Name="RenameDeviceButton" Classes="quiet" Padding="10,6" FontSize="12" Content="重命名" Click="BeginRenameDeviceClicked" />
+                                            <Button x:Name="EditDeviceButton" Classes="quiet" Padding="10,6" FontSize="12" Content="编辑" Click="EditDeviceClicked" />
+                                            <Button x:Name="DeleteDeviceButton" Classes="danger" Padding="10,6" FontSize="12" Content="移除" Click="DeleteDeviceClicked" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- Inline Rename Row -->
+                                    <Border x:Name="InlineRenamePanel" Classes="card-subtle" IsVisible="False">
+                                        <StackPanel Spacing="6">
+                                            <Grid ColumnDefinitions="*,Auto,Auto">
+                                                <TextBox Grid.Column="0" x:Name="RenameDeviceInput" Watermark="输入新的设备名称（1~40字符）" KeyDown="RenameDeviceInputKeyDown" />
+                                                <Button Grid.Column="1" x:Name="ConfirmRenameDeviceButton" Classes="primary" Margin="8,0,0,0" Padding="12,7" Content="保存" Click="ConfirmRenameDeviceClicked" />
+                                                <Button Grid.Column="2" Classes="quiet" Margin="8,0,0,0" Padding="12,7" Content="取消" Click="CancelRenameDeviceClicked" />
+                                            </Grid>
+                                            <TextBlock x:Name="RenameDeviceFeedback" IsVisible="False" FontSize="12" Foreground="{DynamicResource Warning}" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Security PIN Prompt Card -->
+                                    <Border x:Name="SecurityPinPromptCard" Classes="card-subtle" IsVisible="False">
+                                        <StackPanel Spacing="8">
+                                            <TextBlock x:Name="SecurityPinPromptHint" Text="目标设备已启用独立安全密码，请输入安全密码后继续连接：" FontSize="12.5" TextWrapping="Wrap" />
+                                            <Grid ColumnDefinitions="*,Auto,Auto">
+                                                <TextBox Grid.Column="0" x:Name="ConnectSecurityPinBox" PasswordChar="•" Watermark="输入目标电脑安全密码" />
+                                                <Button Grid.Column="1" Classes="primary" Margin="8,0,0,0" Padding="14,7" Content="验证并连接" Click="ConfirmSecurityPinAndConnectClicked" />
+                                                <Button Grid.Column="2" Classes="quiet" Margin="8,0,0,0" Padding="12,7" Content="取消" Click="CancelSecurityPinPromptClicked" />
+                                            </Grid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Manual PIN Pair Display -->
+                                    <Border x:Name="ManualPairPinCard" Classes="card-subtle" IsVisible="False">
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="手动配对进行中" FontSize="12.5" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="ManualPairPinText" Text="PIN: 0000" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource Accent}" />
+                                            <TextBlock Text="请在目标电脑 RemoteDesk「本机被控」或 Sunshine 面板中输入上述 4 位 PIN 码。" FontSize="11.5" Classes="muted" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Primary Action Bar -->
+                                    <Grid ColumnDefinitions="Auto,Auto,*">
+                                        <Button Grid.Column="0" x:Name="ConnectButton" Classes="primary" Padding="20,10" Content="一键高刷连接" Click="ConnectDeviceClicked" />
+                                        <Button Grid.Column="1" x:Name="PairButton" Classes="quiet" Margin="10,0,0,0" Padding="16,10" Content="配对设备" Click="PairDeviceClicked" />
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="12,0,0,0">
+                                            <Ellipse x:Name="ActionEngineDot" Width="8" Height="8" Fill="{DynamicResource Ready}" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="ActionEngineHint" Text="内置原生串流引擎" FontSize="12" Classes="muted" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Stream Quality Card -->
+                            <Border x:Name="StreamOptionsCard" Classes="card">
+                                <StackPanel Spacing="14">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Grid.Column="0" Spacing="2">
+                                            <TextBlock Text="串流画质与编码" FontSize="15" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="CodecCapabilityHint" Text="本机解码支持：检测中…" FontSize="11.5" Classes="muted" />
+                                        </StackPanel>
+                                        <!-- Preset Segmented Buttons -->
+                                        <Border Grid.Column="1" Background="{DynamicResource SurfaceSubtle}" CornerRadius="10" Padding="3">
+                                            <StackPanel Orientation="Horizontal" Spacing="2">
+                                                <Button x:Name="PresetUltra120Btn" Classes="seg-btn" Content="1080p120" Click="SelectPresetUltra120Clicked" />
+                                                <Button x:Name="PresetHigh2KBtn" Classes="seg-btn" Content="2K60" Click="SelectPresetHigh2KClicked" />
+                                                <Button x:Name="PresetSaverBtn" Classes="seg-btn" Content="省流" Click="SelectPresetSaverClicked" />
+                                                <Button x:Name="PresetCustomBtn" Classes="seg-btn" Content="自定义" Click="SelectPresetCustomClicked" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+
+                                    <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto">
+                                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4" Margin="0,0,6,10">
+                                            <TextBlock Text="目标分辨率" FontSize="12" Classes="muted" />
+                                            <ComboBox x:Name="ResolutionCombo" HorizontalAlignment="Stretch" SelectionChanged="StreamParamChanged">
+                                                <ComboBoxItem Content="1280 × 720" Tag="1280x720" />
+                                                <ComboBoxItem Content="1920 × 1080" Tag="1920x1080" />
+                                                <ComboBoxItem Content="2560 × 1440" Tag="2560x1440" />
+                                                <ComboBoxItem Content="2560 × 1600" Tag="2560x1600" />
+                                                <ComboBoxItem Content="3840 × 2160" Tag="3840x2160" />
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4" Margin="6,0,6,10">
+                                            <TextBlock Text="目标帧率" FontSize="12" Classes="muted" />
+                                            <ComboBox x:Name="FpsCombo" HorizontalAlignment="Stretch" SelectionChanged="StreamParamChanged">
+                                                <ComboBoxItem Content="30 FPS" Tag="30" />
+                                                <ComboBoxItem Content="60 FPS" Tag="60" />
+                                                <ComboBoxItem Content="90 FPS" Tag="90" />
+                                                <ComboBoxItem Content="120 FPS" Tag="120" />
+                                                <ComboBoxItem Content="144 FPS" Tag="144" />
+                                                <ComboBoxItem Content="240 FPS" Tag="240" />
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Row="0" Grid.Column="2" Spacing="4" Margin="6,0,0,10">
+                                            <TextBlock Text="视频编码" FontSize="12" Classes="muted" />
+                                            <ComboBox x:Name="CodecCombo" HorizontalAlignment="Stretch" SelectionChanged="StreamParamChanged">
+                                                <ComboBoxItem Content="自动协商" Tag="Auto" />
+                                                <ComboBoxItem Content="HEVC (H.265)" Tag="H265" />
+                                                <ComboBoxItem Content="H.264" Tag="H264" />
+                                                <ComboBoxItem Content="AV1" Tag="Av1" />
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Spacing="4" Margin="0,0,6,0">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <TextBlock Grid.Column="0" Text="视频码率" FontSize="12" Classes="muted" />
+                                                <TextBlock Grid.Column="1" x:Name="BitrateValueText" Text="35 Mbps" FontSize="12" FontWeight="SemiBold" />
+                                            </Grid>
+                                            <Slider x:Name="BitrateSlider" Minimum="2" Maximum="150" Value="35" ValueChanged="BitrateSliderValueChanged" />
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Row="1" Grid.Column="2" Spacing="4" Margin="6,0,0,0">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <TextBlock Grid.Column="0" Text="CAS 锐化" FontSize="12" Classes="muted" />
+                                                <TextBlock Grid.Column="1" x:Name="SharpeningValueText" Text="30%" FontSize="12" FontWeight="SemiBold" />
+                                            </Grid>
+                                            <Slider x:Name="SharpeningSlider" Minimum="0" Maximum="100" Value="30" ValueChanged="SharpeningSliderValueChanged" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <WrapPanel Orientation="Horizontal">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,16,0">
+                                            <TextBlock Text="硬件解码 (VAAPI/CUDA)" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="HardwareDecodeToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="StreamToggleChanged" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,16,0">
+                                            <TextBlock Text="Full Range (0-255)" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="FullColorRangeToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="StreamToggleChanged" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,16,0">
+                                            <TextBlock Text="10-bit 色彩" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="Enable10BitToggle" OnContent="开启" OffContent="关闭" IsChecked="False" IsCheckedChanged="StreamToggleChanged" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                            <TextBlock Text="YUV 4:4:4" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="EnableYuv444Toggle" OnContent="开启" OffContent="关闭" IsChecked="False" IsCheckedChanged="StreamToggleChanged" />
+                                        </StackPanel>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <!-- Add / Edit Device Form -->
+                        <Border x:Name="EditorView" Classes="card" IsVisible="False">
+                            <StackPanel Spacing="12">
+                                <TextBlock x:Name="EditorTitle" Text="新增远程设备" FontSize="18" FontWeight="Bold" />
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="电脑名称" FontSize="12" Classes="muted" />
+                                    <TextBox x:Name="NameInput" Watermark="例如：实验室工作站" />
+                                </StackPanel>
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="主机 IP / 域名" FontSize="12" Classes="muted" />
+                                    <TextBox x:Name="HostAddressInput" Watermark="例如：192.168.1.100 或 10.126.126.2" />
+                                </StackPanel>
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="串流应用名称（默认 Desktop）" FontSize="12" Classes="muted" />
+                                    <TextBox x:Name="StreamAppNameInput" Watermark="Desktop" />
+                                </StackPanel>
+                                <TextBlock x:Name="EditorMessage" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button Classes="primary" Content="保存设备" Click="SaveDeviceClicked" />
+                                    <Button Classes="quiet" Content="取消" Click="CancelEditorClicked" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Confirm Removal View -->
+                        <Border x:Name="RemovalView" Classes="card" IsVisible="False">
+                            <StackPanel Spacing="14">
+                                <TextBlock Text="确认移除设备" FontSize="18" FontWeight="Bold" />
+                                <TextBlock x:Name="RemovalPromptText" Text="确定要从本地设备列表中移除该电脑吗？" FontSize="13" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="ConfirmDeleteButton" Classes="danger" Content="确认移除" Click="ConfirmDeleteClicked" />
+                                    <Button x:Name="KeepDeviceButton" Classes="quiet" Content="保留设备" Click="KeepDeviceClicked" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- PAGE 2: 网络节点 (账号云同步 + EasyTier) -->
+            <ScrollViewer x:Name="NetworkNodesPage" Grid.Row="1" IsVisible="False" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="16" Margin="20,16,20,24">
+                    <!-- Account Cloud Sync Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="账号云同步与自动组网" FontSize="16" FontWeight="Bold" />
+                                    <TextBlock Text="登录同账号后自动分配固定虚拟 IP、同步设备状态并支持零 PIN 静默配对" FontSize="12" Classes="muted" />
+                                </StackPanel>
+                                <Border Grid.Column="1" x:Name="AccountStatusBadge" Classes="badge" Background="{DynamicResource SurfaceSubtle}" VerticalAlignment="Center">
+                                    <TextBlock x:Name="AccountStatusBadgeText" Text="未登录" FontSize="11.5" FontWeight="SemiBold" Classes="muted" />
+                                </Border>
+                            </Grid>
+
+                            <!-- Logged Out Panel -->
+                            <StackPanel x:Name="AccountLoggedOutPanel" Spacing="10">
+                                <Border Background="{DynamicResource SurfaceSubtle}" CornerRadius="10" Padding="3" HorizontalAlignment="Left">
+                                    <StackPanel Orientation="Horizontal" Spacing="2">
+                                        <Button x:Name="AccountModeLoginBtn" Classes="seg-btn" Tag="Selected" Content="账号登录" Click="SelectAccountLoginModeClicked" />
+                                        <Button x:Name="AccountModeRegisterBtn" Classes="seg-btn" Content="邀请码注册" Click="SelectAccountRegisterModeClicked" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
+                                    <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4" Margin="0,0,6,10">
+                                        <TextBlock Text="同步服务器地址" FontSize="12" Classes="muted" />
+                                        <TextBox x:Name="SyncServerUrlInput" Watermark="https://your-server:11020" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4" Margin="6,0,0,10">
+                                        <TextBlock Text="用户名" FontSize="12" Classes="muted" />
+                                        <TextBox x:Name="SyncUsernameInput" Watermark="输入账号用户名" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Grid.Column="0" Spacing="4" Margin="0,0,6,0">
+                                        <TextBlock Text="密码" FontSize="12" Classes="muted" />
+                                        <TextBox x:Name="SyncPasswordBox" PasswordChar="•" Watermark="输入账号密码" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Grid.Column="1" x:Name="SyncInviteCodePanel" Spacing="4" Margin="6,0,0,0" IsVisible="False">
+                                        <TextBlock Text="服务器邀请码" FontSize="12" Classes="muted" />
+                                        <TextBox x:Name="SyncInviteCodeInput" Watermark="填写管理员发放的邀请码" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="SyncAuthSubmitButton" Classes="primary" Content="登录并自动组网" Click="SyncAuthSubmitClicked" />
+                                    <Button x:Name="ResetTlsTrustButton" Classes="quiet" IsVisible="False" Content="重置 TLS 指纹信任" Click="ResetTlsTrustClicked" />
+                                </StackPanel>
+                                <TextBlock x:Name="SyncAccountFeedback" IsVisible="False" FontSize="12" TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <!-- Logged In Panel -->
+                            <StackPanel x:Name="AccountLoggedInPanel" Spacing="10" IsVisible="False">
+                                <Grid ColumnDefinitions="*,*,*">
+                                    <Border Grid.Column="0" Classes="card-subtle" Margin="0,0,6,0">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="当前账号" FontSize="11" Classes="muted" />
+                                            <TextBlock x:Name="AccountProfileNameText" Text="--" FontSize="14" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="1" Classes="card-subtle" Margin="6,0,6,0">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="分配虚拟 IP" FontSize="11" Classes="muted" />
+                                            <TextBlock x:Name="AccountVirtualIpText" Text="--" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource Accent}" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Grid.Column="2" Classes="card-subtle" Margin="6,0,0,0">
+                                        <StackPanel Spacing="2">
+                                            <TextBlock Text="虚拟网络 / 服务器" FontSize="11" Classes="muted" />
+                                            <TextBlock x:Name="AccountNetworkNameText" Text="--" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock x:Name="AccountServerText" Text="--" FontSize="11" Classes="muted" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="SyncNowButton" Classes="primary" Content="立即同步设备" Click="SyncNowClicked" />
+                                    <Button x:Name="LogoutAccountButton" Classes="danger" Content="退出登录" Click="LogoutAccountClicked" />
+                                </StackPanel>
+                                <TextBlock x:Name="SyncAccountFeedbackLoggedIn" IsVisible="False" FontSize="12" TextWrapping="Wrap" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- EasyTier Mesh Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="EasyTier 虚拟内网组网" FontSize="16" FontWeight="Bold" />
+                                    <TextBlock x:Name="EasyTierDetailText" Text="正在检测 EasyTier 状态…" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <Border Grid.Column="1" x:Name="EasyTierStatusBadge" Classes="badge" Background="{DynamicResource SurfaceSubtle}" VerticalAlignment="Center">
+                                    <TextBlock x:Name="EasyTierStatusBadgeText" Text="未启动" FontSize="11.5" FontWeight="SemiBold" Classes="muted" />
+                                </Border>
+                            </Grid>
+
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="本机虚拟 IPv4：" FontSize="12.5" Classes="muted" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="EasyTierVirtualIpText" Text="未分配" FontSize="14" FontWeight="Bold" Foreground="{DynamicResource Accent}" VerticalAlignment="Center" />
+                                    <Button x:Name="CopyEasyTierIpButton" Classes="quiet" Padding="8,4" FontSize="11.5" Content="复制" IsEnabled="False" Click="CopyEasyTierIpClicked" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="10,0,0,0">
+                                    <Button x:Name="StartEasyTierButton" Classes="primary" Content="启动组网" Click="StartEasyTierClicked" />
+                                    <Button x:Name="StopEasyTierButton" Classes="quiet" Content="停止组网" Click="StopEasyTierClicked" />
+                                    <Button x:Name="RefreshEasyTierButton" Classes="quiet" Content="刷新节点" Click="RefreshEasyTierClicked" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Expander x:Name="ManualEasyTierExpander" Header="手动组网参数配置" IsExpanded="False">
+                                <StackPanel Spacing="10" Margin="0,10,0,0">
+                                    <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
+                                        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="4" Margin="0,0,6,10">
+                                            <TextBlock Text="中继 / Peer URL" FontSize="12" Classes="muted" />
+                                            <TextBox x:Name="EasyTierPeerUrlInput" Watermark="tcp://your-server:11010" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="0" Grid.Column="1" Spacing="4" Margin="6,0,0,10">
+                                            <TextBlock Text="网络名称" FontSize="12" Classes="muted" />
+                                            <TextBox x:Name="EasyTierNetworkNameInput" Watermark="remotedesk-mesh" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="1" Grid.Column="0" Spacing="4" Margin="0,0,6,0">
+                                            <TextBlock Text="网络密钥" FontSize="12" Classes="muted" />
+                                            <TextBox x:Name="EasyTierSecretBox" PasswordChar="•" Watermark="输入组网密钥" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="1" Grid.Column="1" Spacing="4" Margin="6,0,0,0">
+                                            <TextBlock Text="静态虚拟 IPv4（关闭自动分配时填写）" FontSize="12" Classes="muted" />
+                                            <TextBox x:Name="EasyTierVirtualIpv4Input" Watermark="例如：10.126.126.2/24" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <StackPanel Orientation="Horizontal" Spacing="20">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="自动分配虚拟 IP (-d)" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="EasyTierAutoAssignToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="EasyTierAutoAssignToggled" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="随应用自启组网" FontSize="12.5" VerticalAlignment="Center" />
+                                            <ToggleSwitch x:Name="EasyTierAutoStartToggle" OnContent="开启" OffContent="关闭" IsChecked="True" />
+                                        </StackPanel>
+                                        <Button Classes="quiet" Content="保存组网配置" Click="SaveEasyTierConfigClicked" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="EasyTierConfigFeedback" IsVisible="False" FontSize="12" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Expander>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Live Peer Topology List -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Grid.Column="0" Text="虚拟内网在线节点拓扑" FontSize="15" FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1" x:Name="EasyTierPeersCountText" Text="0 个节点" FontSize="12" Classes="muted" />
+                            </Grid>
+
+                            <ItemsControl x:Name="EasyTierPeersList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Classes="card-subtle" Margin="0,0,0,6" Padding="12,10">
+                                            <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <TextBlock Text="{Binding DisplayHostname}" FontSize="13.5" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding DisplayVirtualIpv4}" FontSize="11.5" Classes="muted" />
+                                                </StackPanel>
+                                                <Border Grid.Column="1" Background="{Binding ToneBackground}" CornerRadius="7" Padding="8,3" Margin="12,0,0,0" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding ConnectionType}" Foreground="{Binding ToneForeground}" FontSize="11" FontWeight="SemiBold" />
+                                                </Border>
+                                                <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="12,0,0,0">
+                                                    <TextBlock Text="{Binding LatencyText}" FontSize="12" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                                                    <TextBlock Text="{Binding ProtocolText}" FontSize="10.5" Classes="muted" HorizontalAlignment="Right" />
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                                                    <Button Classes="quiet" Padding="10,5" FontSize="11.5" Content="+ 添加设备"
+                                                            IsVisible="{Binding CanAddAsDevice}"
+                                                            Tag="{Binding}"
+                                                            Click="AddPeerAsDeviceClicked" />
+                                                    <Button Classes="quiet" Padding="10,5" FontSize="11.5" Content="定位设备"
+                                                            IsVisible="{Binding IsAlreadyAdded}"
+                                                            Tag="{Binding}"
+                                                            Click="ViewExistingPeerDeviceClicked" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock x:Name="EasyTierPeersEmpty"
+                                       Text="尚未检测到 EasyTier 在线节点，请先登录同步或启动虚拟组网。"
+                                       FontSize="12"
+                                       Classes="muted" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE 3: 本机被控 (守护服务 + Sunshine) -->
+            <ScrollViewer x:Name="LocalHostPage" Grid.Row="1" IsVisible="False" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="16" Margin="20,16,20,24">
+                    <!-- Ubuntu Display Server Session Banner -->
+                    <Border Classes="card">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <StackPanel Grid.Column="0" Spacing="3">
+                                <TextBlock Text="Ubuntu 桌面会话环境" FontSize="15" FontWeight="Bold" />
+                                <TextBlock x:Name="SessionTypeDetailText" Text="正在检测 X11 / Wayland 会话与剪贴板工具…" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Border Grid.Column="1" x:Name="SessionTypeBadge" Classes="badge" Background="{DynamicResource AccentSoft}" VerticalAlignment="Center">
+                                <TextBlock x:Name="SessionTypeBadgeText" Text="X11" Foreground="{DynamicResource Accent}" FontSize="12" FontWeight="Bold" />
+                            </Border>
+                        </Grid>
+                    </Border>
+
+                    <!-- Systemd Daemon Service Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="3">
+                                    <TextBlock Text="remotedesk-agent 系统守护服务" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="HostDaemonDetailText" Text="正在检测后台守护服务连接…" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <Border Grid.Column="1" x:Name="HostDaemonBadge" Classes="badge" Background="{DynamicResource SurfaceSubtle}" VerticalAlignment="Center">
+                                    <TextBlock x:Name="HostDaemonBadgeText" Text="未运行" FontSize="11.5" FontWeight="SemiBold" Classes="muted" />
+                                </Border>
+                            </Grid>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <Button x:Name="ToggleDaemonServiceButton" Classes="primary" Content="启用系统守护服务" Click="ToggleDaemonServiceClicked" />
+                                <Button x:Name="RefreshHostStatusButton" Classes="quiet" Content="刷新状态" Click="RefreshHostStatusClicked" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Host Mode & Sunshine Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="允许本机被控（Sunshine 高刷宿主）" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="HostSunshinePathText" Text="检测 Sunshine 安装路径…" FontSize="12" Classes="muted" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <Border x:Name="HostSunshineBadge" Classes="badge" Background="{DynamicResource SurfaceSubtle}">
+                                        <TextBlock x:Name="HostSunshineBadgeText" Text="未安装" FontSize="11.5" FontWeight="SemiBold" Classes="muted" />
+                                    </Border>
+                                    <ToggleSwitch x:Name="HostModeToggle" OnContent="已开启" OffContent="已关闭" IsCheckedChanged="HostModeToggled" />
+                                </StackPanel>
+                            </Grid>
+
+                            <WrapPanel Orientation="Horizontal">
+                                <Button x:Name="StartSunshineButton" Classes="primary" Margin="0,0,8,6" Content="启动 Sunshine" Click="StartSunshineClicked" />
+                                <Button x:Name="StopSunshineButton" Classes="quiet" Margin="0,0,8,6" Content="停止 Sunshine" Click="StopSunshineClicked" />
+                                <Button x:Name="OpenSunshineUiButton" Classes="quiet" Margin="0,0,8,6" Content="打开 Sunshine 面板" Click="OpenSunshineWebUiClicked" />
+                                <Button x:Name="CopySunshineCredsButton" Classes="quiet" Margin="0,0,0,6" Content="复制面板密码" Click="CopySunshineCredsClicked" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Security PIN & Local Manual Pairing Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="独立安全密码与手动 PIN 配对" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock Text="开启独立安全密码后，同账号新设备首次免 PIN 自动配对需输入此密码校验" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" x:Name="HostSecurityPinToggle" OnContent="已开启" OffContent="已关闭" IsCheckedChanged="HostSecurityPinToggled" />
+                            </Grid>
+
+                            <Grid x:Name="HostSecurityPinEditRow" ColumnDefinitions="*,Auto" IsVisible="False">
+                                <TextBox Grid.Column="0" x:Name="HostSecurityPinInput" PasswordChar="•" Watermark="输入 4 位及以上独立安全密码" />
+                                <Button Grid.Column="1" Classes="primary" Margin="10,0,0,0" Content="保存安全密码" Click="SaveHostSecurityPinClicked" />
+                            </Grid>
+
+                            <Border Classes="card-subtle">
+                                <Grid ColumnDefinitions="*,200,Auto">
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <TextBlock Text="本地快速配对（局域网非同账号客户端）" FontSize="12.5" FontWeight="SemiBold" />
+                                        <TextBlock Text="输入控制端显示的 4 位配对 PIN 码即可直接授权" FontSize="11.5" Classes="muted" />
+                                    </StackPanel>
+                                    <TextBox Grid.Column="1" x:Name="HostQuickPinInput" Margin="10,0,0,0" MaxLength="4" Watermark="4 位数字 PIN" />
+                                    <Button Grid.Column="2" x:Name="SubmitHostQuickPinButton" Classes="quiet" Margin="10,0,0,0" Content="提交配对 PIN" Click="SubmitHostQuickPinClicked" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Local Network & GPU Encoders Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock x:Name="LocalDisplayNameText" Text="本机名称" FontSize="15" FontWeight="Bold" />
+                                    <TextBlock x:Name="LocalHostNameText" Text="系统主机名：--" FontSize="12" Classes="muted" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                    <Button Classes="quiet" Padding="10,6" FontSize="12" Content="修改显示名称" Click="BeginLocalHostRenameClicked" />
+                                    <Button Classes="quiet" Padding="10,6" FontSize="12" Content="复制主机名" Click="CopyHostNameClicked" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid x:Name="LocalHostRenameRow" ColumnDefinitions="*,Auto,Auto" IsVisible="False">
+                                <TextBox Grid.Column="0" x:Name="LocalHostRenameInput" Watermark="输入新的本机显示名称" KeyDown="LocalHostRenameInputKeyDown" />
+                                <Button Grid.Column="1" x:Name="ConfirmLocalHostRenameButton" Classes="primary" Margin="8,0,0,0" Content="保存" Click="ConfirmLocalHostRenameClicked" />
+                                <Button Grid.Column="2" Classes="quiet" Margin="8,0,0,0" Content="取消" Click="CancelLocalHostRenameClicked" />
+                            </Grid>
+
+                            <Grid ColumnDefinitions="*,*,*">
+                                <Border Grid.Column="0" Classes="card-subtle" Margin="0,0,6,0">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="局域网 IPv4" FontSize="12" FontWeight="SemiBold" />
+                                        <ItemsControl x:Name="LocalIpv4List">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid ColumnDefinitions="*,Auto" Margin="0,2">
+                                                        <TextBlock Grid.Column="0" Text="{Binding}" FontSize="12" VerticalAlignment="Center" />
+                                                        <Button Grid.Column="1" Classes="quiet" Padding="6,2" FontSize="11" Content="复制" Tag="{Binding}" Click="CopyAddressClicked" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock x:Name="LocalIpv4Empty" Text="未检测到局域网 IPv4" FontSize="11.5" Classes="muted" IsVisible="False" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Grid.Column="1" Classes="card-subtle" Margin="6,0,6,0">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="IPv6 地址" FontSize="12" FontWeight="SemiBold" />
+                                        <ItemsControl x:Name="LocalIpv6List">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Grid ColumnDefinitions="*,Auto" Margin="0,2">
+                                                        <TextBlock Grid.Column="0" Text="{Binding}" FontSize="11.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                        <Button Grid.Column="1" Classes="quiet" Padding="6,2" FontSize="11" Content="复制" Tag="{Binding}" Click="CopyAddressClicked" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock x:Name="LocalIpv6Empty" Text="未分配公网 IPv6" FontSize="11.5" Classes="muted" IsVisible="False" />
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Grid.Column="2" Classes="card-subtle" Margin="6,0,0,0">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="Linux GPU 硬件编码器" FontSize="12" FontWeight="SemiBold" />
+                                        <ItemsControl x:Name="GpuEncodersList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Margin="0,2">
+                                                        <TextBlock Text="{Binding EncoderName}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Accent}" />
+                                                        <TextBlock Text="{Binding AdapterName}" FontSize="11" Classes="muted" TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock x:Name="GpuEncodersEmpty" Text="未检测到 VA-API/NVENC GPU" FontSize="11.5" Classes="muted" IsVisible="False" />
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- PAGE 4: 引擎与设置 -->
+            <ScrollViewer x:Name="EnginesSettingsPage" Grid.Row="1" IsVisible="False" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="16" Margin="20,16,20,24">
+                    <!-- Engine Hub Header & Cards -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="核心运行引擎管理" FontSize="16" FontWeight="Bold" />
+                                    <TextBlock Text="一键从 GitHub 拉取或导入本地压缩包 / AppImage / deb 部署 Sunshine 与 EasyTier" FontSize="12" Classes="muted" />
+                                </StackPanel>
+                                <Button Grid.Column="1" Classes="quiet" Content="重新检测" Click="RescanAllEnginesClicked" />
+                            </Grid>
+
+                            <ItemsControl x:Name="EngineCardsList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Classes="card-subtle" Margin="0,0,0,10" Padding="14">
+                                            <StackPanel Spacing="8">
+                                                <Grid ColumnDefinitions="*,Auto">
+                                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                                                        <TextBlock Text="{Binding DisplayName}" FontSize="14.5" FontWeight="Bold" VerticalAlignment="Center" />
+                                                        <Border Background="{DynamicResource AccentSoft}" CornerRadius="6" Padding="7,2" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding RoleTag}" Foreground="{DynamicResource Accent}" FontSize="11" FontWeight="SemiBold" />
+                                                        </Border>
+                                                        <TextBlock Text="{Binding VersionLabel}" FontSize="11.5" Classes="muted" IsVisible="{Binding HasVersion}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                    <Border Grid.Column="1" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="7" Padding="8,3">
+                                                        <TextBlock Text="{Binding StateLabel}" FontSize="11.5" FontWeight="SemiBold" />
+                                                    </Border>
+                                                </Grid>
+
+                                                <TextBlock Text="{Binding Description}" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                                <TextBlock Text="{Binding DetailPathText}" FontSize="11.5" Classes="muted" TextTrimming="CharacterEllipsis" />
+
+                                                <StackPanel Spacing="4" IsVisible="{Binding IsInstalling}">
+                                                    <Grid ColumnDefinitions="*,Auto">
+                                                        <TextBlock Grid.Column="0" Text="{Binding ProgressStageText}" FontSize="11.5" />
+                                                        <TextBlock Grid.Column="1" Text="{Binding ProgressPercentText}" FontSize="11.5" FontWeight="SemiBold" />
+                                                    </Grid>
+                                                    <ProgressBar Minimum="0" Maximum="100" Value="{Binding ProgressValue}" IsIndeterminate="{Binding IsProgressIndeterminate}" Height="6" />
+                                                </StackPanel>
+
+                                                <WrapPanel Orientation="Horizontal">
+                                                    <Button Classes="primary" Padding="12,6" FontSize="12" Margin="0,0,8,4"
+                                                            Content="一键安装 (GitHub)"
+                                                            IsEnabled="{Binding CanStartInstall}"
+                                                            Tag="{Binding Kind}"
+                                                            Click="InstallEngineFromGitHubClicked" />
+                                                    <Button Classes="quiet" Padding="12,6" FontSize="12" Margin="0,0,8,4"
+                                                            Content="导入本地包"
+                                                            IsEnabled="{Binding CanStartInstall}"
+                                                            Tag="{Binding Kind}"
+                                                            Click="ImportEngineLocalClicked" />
+                                                    <Button Classes="quiet" Padding="12,6" FontSize="12" Margin="0,0,8,4"
+                                                            Content="指定可执行文件"
+                                                            Tag="{Binding Kind}"
+                                                            Click="SelectEnginePathClicked" />
+                                                    <Button Classes="danger" Padding="12,6" FontSize="12" Margin="0,0,8,4"
+                                                            Content="卸载托管版"
+                                                            IsVisible="{Binding CanUninstall}"
+                                                            Tag="{Binding Kind}"
+                                                            Click="UninstallEngineClicked" />
+                                                    <Button Classes="quiet" Padding="12,6" FontSize="12" Margin="0,0,0,4"
+                                                            Content="打开发布页"
+                                                            Tag="{Binding Kind}"
+                                                            Click="OpenEngineReleasesClicked" />
+                                                </WrapPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Mirror & Preferences Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="外观、远控偏好与下载镜像" FontSize="16" FontWeight="Bold" />
+
+                            <Grid ColumnDefinitions="*,*,*">
+                                <Border Grid.Column="0" Classes="card-subtle" Margin="0,0,7,0">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Grid.Column="0" Spacing="2">
+                                            <TextBlock Text="深色外观主题" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="实时切换浅色 / Graphite 深色" FontSize="11.5" Classes="muted" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" x:Name="SettingsThemeToggle" OnContent="深色" OffContent="浅色" IsCheckedChanged="SettingsThemeToggled" />
+                                    </Grid>
+                                </Border>
+
+                                <Border Grid.Column="1" Classes="card-subtle" Margin="7,0,7,0">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Grid.Column="0" Spacing="2">
+                                            <TextBlock Text="自动匹配远程分辨率" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="连接前自动调整被控端分辨率" FontSize="11.5" Classes="muted" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" x:Name="AutoMatchResToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="SessionPrefsToggled" />
+                                    </Grid>
+                                </Border>
+
+                                <Border Grid.Column="2" Classes="card-subtle" Margin="7,0,0,0">
+                                    <Grid ColumnDefinitions="*,Auto">
+                                        <StackPanel Grid.Column="0" Spacing="2">
+                                            <TextBlock Text="双向剪贴板同步" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="自动同步远控文本与截图" FontSize="11.5" Classes="muted" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" x:Name="AutoSyncClipboardToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="SessionPrefsToggled" />
+                                    </Grid>
+                                </Border>
+                            </Grid>
+
+                            <Grid ColumnDefinitions="*,Auto,Auto">
+                                <TextBox Grid.Column="0" x:Name="MirrorPrefixInput" Watermark="GitHub 加速镜像前缀（可选，例如 https://gh-proxy.com/）" />
+                                <Button Grid.Column="1" Classes="primary" Margin="8,0,0,0" Content="保存镜像" Click="SaveMirrorClicked" />
+                                <Button Grid.Column="2" Classes="quiet" Margin="8,0,0,0" Content="清空" Click="ClearMirrorClicked" />
+                            </Grid>
+                            <TextBlock x:Name="MirrorFeedbackText" IsVisible="False" FontSize="12" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- App Update Card -->
+                    <Border Classes="card">
+                        <StackPanel Spacing="10">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10">
+                                    <TextBlock x:Name="AppVersionText" Text="RemoteDesk 2.1.10" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                                    <Border x:Name="UpdateModeBadge" Classes="badge" Background="{DynamicResource AccentSoft}" VerticalAlignment="Center">
+                                        <TextBlock x:Name="UpdateModeBadgeText" Text="GitHub Release (.deb)" Foreground="{DynamicResource Accent}" FontSize="11" FontWeight="SemiBold" />
+                                    </Border>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="UpdateButton" Classes="primary" Content="检查更新" Click="UpdateClicked" />
+                                    <Button Classes="quiet" Content="打开发布页" Click="OpenUpdateReleasePageClicked" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid ColumnDefinitions="*,Auto,Auto">
+                                <TextBox Grid.Column="0" x:Name="UpdateRepoInput" Watermark="zhengbaiyang/remote-desk" />
+                                <Button Grid.Column="1" Classes="quiet" Margin="8,0,0,0" Content="保存仓库" Click="SaveUpdateRepoClicked" />
+                                <Button Grid.Column="2" Classes="quiet" Margin="8,0,0,0" Content="默认" Click="ResetUpdateRepoClicked" />
+                            </Grid>
+                            <TextBlock x:Name="UpdateRepoFeedback" IsVisible="False" FontSize="12" />
+                            <TextBlock x:Name="UpdateStatusText" Text="点击「检查更新」检测 GitHub 最新 Linux (.deb) 发行版。" FontSize="12.5" Classes="muted" TextWrapping="Wrap" />
+
+                            <StackPanel x:Name="UpdateProgressPanel" Spacing="4" IsVisible="False">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBlock Grid.Column="0" x:Name="UpdateProgressStageText" Text="正在下载…" FontSize="12" />
+                                    <TextBlock Grid.Column="1" x:Name="UpdateProgressPercentText" Text="" FontSize="12" FontWeight="SemiBold" />
+                                </Grid>
+                                <ProgressBar x:Name="UpdateProgressBar" Minimum="0" Maximum="100" Height="6" />
+                            </StackPanel>
+
+                            <Border x:Name="UpdateDebHintBox" Classes="card-subtle" IsVisible="False">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <TextBox Grid.Column="0" x:Name="UpdateDebCommandBox" IsReadOnly="True" />
+                                    <Button Grid.Column="1" Classes="quiet" Margin="10,0,0,0" Content="复制安装命令" Click="CopyDebInstallHintClicked" />
+                                </Grid>
+                            </Border>
+
+                            <Border x:Name="UpdateReleaseNotesBorder" Classes="card-subtle" IsVisible="False">
+                                <StackPanel Spacing="4">
+                                    <TextBlock x:Name="UpdateReleaseTitle" Text="更新说明" FontSize="13" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="UpdateReleaseNotesText" FontSize="12" Classes="muted" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</Window>
