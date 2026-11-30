@@ -1081,7 +1081,7 @@ public partial class MainWindow
                     }
                 }
             }
-            catch (Exception error) when (error is HttpRequestException or TaskCanceledException or OperationCanceledException or InvalidOperationException or InvalidDataException or IOException)
+            catch (Exception error) when (error is HttpRequestException or TaskCanceledException or OperationCanceledException or TimeoutException or InvalidOperationException or InvalidDataException or IOException)
             {
                 ShowStatus($"自动配对失败：{error.Message}", warning: true);
                 return;

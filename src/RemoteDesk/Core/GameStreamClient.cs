@@ -37,11 +37,13 @@ internal sealed class GameStreamClient
 
     private readonly GameStreamIdentity _identity;
     private readonly HttpMessageHandler? _customHandler;
+    private readonly TimeSpan _httpTimeout;
 
-    public GameStreamClient(GameStreamIdentity identity, HttpMessageHandler? customHandler = null)
+    public GameStreamClient(GameStreamIdentity identity, HttpMessageHandler? customHandler = null, TimeSpan? httpTimeout = null)
     {
         _identity = identity ?? throw new ArgumentNullException(nameof(identity));
         _customHandler = customHandler;
+        _httpTimeout = httpTimeout is { TotalMilliseconds: > 0 } custom ? custom : HttpTimeout;
     }
 
     public async Task<GameStreamServerInfo> GetServerInfoAsync(string host, CancellationToken ct = default)
@@ -51,17 +53,26 @@ internal sealed class GameStreamClient
         {
             var httpsXml = await SendHttpsGetAsync(
                 $"https://{validatedHost}:{HttpsPort}/serverinfo?uniqueid={_identity.UniqueId}&uuid={Guid.NewGuid():N}",
-                HttpTimeout,
+                _httpTimeout,
                 ct).ConfigureAwait(false);
             return ParseServerInfoXml(httpsXml);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidDataException)
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or TimeoutException or InvalidDataException)
         {
-            var httpXml = await SendHttpGetAsync(
-                $"http://{validatedHost}:{HttpPort}/serverinfo?uniqueid={_identity.UniqueId}&uuid={Guid.NewGuid():N}",
-                HttpTimeout,
-                ct).ConfigureAwait(false);
-            return ParseServerInfoXml(httpXml);
+            try
+            {
+                var httpXml = await SendHttpGetAsync(
+                    $"http://{validatedHost}:{HttpPort}/serverinfo?uniqueid={_identity.UniqueId}&uuid={Guid.NewGuid():N}",
+                    _httpTimeout,
+                    ct).ConfigureAwait(false);
+                return ParseServerInfoXml(httpXml);
+            }
+            catch (TimeoutException timeoutEx) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"探测目标主机 {host} ({HttpsPort}/{HttpPort}) 超时，未收到被控端响应。请检查：① 目标电脑已开启「允许本机被控」且 Sunshine 正在运行；② 目标电脑已启用「后台守护服务」或在 Windows 防火墙放行 47984/47989 端口（公用网络默认拦截）；③ 两台电脑在同一网段且可互相 ping 通（排除无线隔离或代理 TUN 干扰）。",
+                    timeoutEx);
+            }
         }
     }
 
@@ -252,7 +263,7 @@ internal sealed class GameStreamClient
         var uriHost = FormatHostForUri(host);
         var xml = await SendHttpsGetAsync(
             $"https://{uriHost}:{HttpsPort}/applist?uniqueid={_identity.UniqueId}&uuid={Guid.NewGuid():N}",
-            HttpTimeout,
+            _httpTimeout,
             ct).ConfigureAwait(false);
         return ParseAppListXml(xml);
     }
@@ -374,9 +385,16 @@ internal sealed class GameStreamClient
     {
         using var handler = _customHandler is null ? new HttpClientHandler { UseProxy = false } : null;
         using var client = new HttpClient(_customHandler ?? handler!, disposeHandler: false) { Timeout = timeout };
-        using var resp = await client.GetAsync(url, ct).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var resp = await client.GetAsync(url, ct).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"请求超时（{Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))} 秒无响应）。", ex);
+        }
     }
 
     internal static SocketsHttpHandler CreateDefaultHttpsHandler(X509Certificate2 clientCertificate) =>
@@ -403,6 +421,10 @@ internal sealed class GameStreamClient
             using var resp = await client.GetAsync(url, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
             return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"请求超时（{Math.Max(1, (int)Math.Ceiling(timeout.TotalSeconds))} 秒无响应）。", ex);
         }
         finally
         {

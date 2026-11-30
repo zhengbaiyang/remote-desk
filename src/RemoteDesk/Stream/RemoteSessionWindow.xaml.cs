@@ -519,8 +519,20 @@ public partial class RemoteSessionWindow : Window
 
             session.SetAudioMuted(_isMuted);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
+        {
+        }
+        catch (TimeoutException ex)
+        {
+            if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+                SetErrorStatus("连接目标主机超时", ex.Message);
+        }
         catch (OperationCanceledException)
         {
+            if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+                SetErrorStatus(
+                    "连接目标主机超时",
+                    $"探测目标主机 {_targetHost} (47984/47989) 超时，未收到响应。请检查目标电脑是否已开启「允许本机被控」且 Sunshine 正在运行、Windows 防火墙是否放行 47984/47989 端口（或启用后台守护服务），以及两台设备网络是否互通。");
         }
         catch (Exception ex)
         {
@@ -1539,7 +1551,7 @@ public partial class RemoteSessionWindow : Window
 
             return (true, null);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }

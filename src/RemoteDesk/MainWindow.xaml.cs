@@ -974,7 +974,7 @@ public partial class MainWindow : Window
             var (ok, message) = await gsClient.PairWithPinAsync(item.HostAddress, pin);
             ShowStatus(ok ? $"配对成功：{item.HostAddress}，可直接发起高刷连接。" : $"配对失败：{message}", warning: !ok);
         }
-        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or InvalidDataException or IOException or InvalidOperationException)
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or TimeoutException or InvalidDataException or IOException or InvalidOperationException)
         {
             ShowStatus($"原生配对失败：{error.Message}", warning: true);
         }

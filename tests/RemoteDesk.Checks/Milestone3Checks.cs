@@ -889,6 +889,79 @@ internal static class Milestone3Checks
             }
         }),
 
+        ("GameStreamClient.GetServerInfoAsync throws TimeoutException (not OperationCanceledException) when HTTPS and HTTP both time out", () =>
+        {
+            var idDir = Path.Combine(tempRoot, "gs-timeout-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using var id = GameStreamIdentity.LoadOrCreate(idDir);
+                var calls = 0;
+                using var handler = new DelegateHttpHandler(async (_, ct) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                });
+
+                var client = new GameStreamClient(id, handler, httpTimeout: TimeSpan.FromMilliseconds(120));
+                TimeoutException? caught = null;
+                try
+                {
+                    client.GetServerInfoAsync("192.168.0.2").GetAwaiter().GetResult();
+                }
+                catch (TimeoutException ex)
+                {
+                    caught = ex;
+                }
+
+                Equal(2, calls);
+                Equal(true, caught is not null);
+                Equal(true, caught!.Message.Contains("47984/47989", StringComparison.Ordinal));
+                Equal(true, caught.Message.Contains("防火墙", StringComparison.Ordinal));
+            }
+            finally
+            {
+                if (Directory.Exists(idDir))
+                    Directory.Delete(idDir, recursive: true);
+            }
+        }),
+
+        ("GameStreamClient.GetServerInfoAsync aborts immediately without HTTP fallback when caller token is cancelled", () =>
+        {
+            var idDir = Path.Combine(tempRoot, "gs-caller-cancel-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using var id = GameStreamIdentity.LoadOrCreate(idDir);
+                var calls = 0;
+                using var handler = new DelegateHttpHandler(async (_, ct) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                });
+
+                var client = new GameStreamClient(id, handler, httpTimeout: TimeSpan.FromSeconds(5));
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(60));
+                OperationCanceledException? caught = null;
+                try
+                {
+                    client.GetServerInfoAsync("192.168.0.2", cts.Token).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException ex)
+                {
+                    caught = ex;
+                }
+
+                Equal(1, calls);
+                Equal(true, caught is not null);
+            }
+            finally
+            {
+                if (Directory.Exists(idDir))
+                    Directory.Delete(idDir, recursive: true);
+            }
+        }),
+
         ("SunshineManager does not misclassify post-reachability TaskCanceledException as IsUnreachable", () =>
         {
             const string targetId = "dddddddddddddddddddddddddddddddd";
