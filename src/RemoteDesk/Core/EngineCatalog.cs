@@ -31,18 +31,79 @@ internal static class EngineCatalog
         ExcludedAssetKeywords: ["arm64", "aarch64", "linux", "macos", "android", "sha256", "gui"],
         IsPhase2Placeholder: false);
 
-    public static IReadOnlyList<EngineDescriptor> All { get; } =
+    private static readonly EngineDescriptor LinuxEasyTierDescriptor = new(
+        Kind: EngineKind.EasyTier,
+        Id: "easytier",
+        DisplayName: "EasyTier",
+        RoleTag: "跨网 P2P 组网",
+        Description: "轻量开源 P2P 虚拟组网引擎，同校园网自动直连，跨外网打洞与阿里云中继兜底。",
+        License: "Apache-2.0",
+        HomepageUrl: "https://github.com/EasyTier/EasyTier",
+        ReleasesApiUrl: "https://api.github.com/repos/EasyTier/EasyTier/releases/latest",
+        ReleasesPageUrl: "https://github.com/EasyTier/EasyTier/releases/latest",
+        ExecutableName: "easytier-core",
+        PreferredAssetKeywords: ["easytier-linux-x86_64", ".zip"],
+        ExcludedAssetKeywords: ["arm64", "aarch64", "armv7", "windows", "macos", "android", "sha256", "gui", "musl"],
+        IsPhase2Placeholder: false);
+
+    public static IReadOnlyList<EngineDescriptor> All =>
     [
-        SunshineDescriptor,
-        EasyTierDescriptor,
+        Get(EngineKind.Sunshine),
+        Get(EngineKind.EasyTier),
     ];
 
-    public static EngineDescriptor Get(EngineKind kind) => kind switch
+    public static EngineDescriptor Get(EngineKind kind) =>
+        GetForPlatform(kind, OperatingSystem.IsLinux());
+
+    public static EngineDescriptor GetForPlatform(EngineKind kind, bool isLinux, string? linuxDistroVersion = null)
     {
-        EngineKind.Sunshine => SunshineDescriptor,
-        EngineKind.EasyTier => EasyTierDescriptor,
-        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "未知的引擎类型。"),
-    };
+        if (!isLinux)
+        {
+            return kind switch
+            {
+                EngineKind.Sunshine => SunshineDescriptor,
+                EngineKind.EasyTier => EasyTierDescriptor,
+                _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "未知的引擎类型。"),
+            };
+        }
+
+        return kind switch
+        {
+            EngineKind.Sunshine => CreateLinuxSunshineDescriptor(linuxDistroVersion),
+            EngineKind.EasyTier => LinuxEasyTierDescriptor,
+            _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, "未知的引擎类型。"),
+        };
+    }
+
+    private static EngineDescriptor CreateLinuxSunshineDescriptor(string? linuxDistroVersion)
+    {
+        string[] preferredKeywords;
+        if (!string.IsNullOrWhiteSpace(linuxDistroVersion))
+        {
+            var ver = linuxDistroVersion.Trim();
+            preferredKeywords = ver.Contains("ubuntu", StringComparison.OrdinalIgnoreCase)
+                ? [ver, "amd64", ".deb"]
+                : ["ubuntu", ver, "amd64", ".deb"];
+        }
+        else
+        {
+            preferredKeywords = [".AppImage"];
+        }
+
+        return new EngineDescriptor(
+            Kind: EngineKind.Sunshine,
+            Id: "sunshine",
+            DisplayName: "Sunshine",
+            RoleTag: "高刷被控端",
+            Description: "开源自托管串流服务端，支持 NVENC / QSV / AMF / VA-API 硬件编码，与内置高刷控屏引擎配合使用。",
+            License: "GPL-3.0",
+            HomepageUrl: "https://github.com/LizardByte/Sunshine",
+            ReleasesApiUrl: "https://api.github.com/repos/LizardByte/Sunshine/releases/latest",
+            ReleasesPageUrl: "https://github.com/LizardByte/Sunshine/releases/latest",
+            ExecutableName: "sunshine",
+            PreferredAssetKeywords: preferredKeywords,
+            ExcludedAssetKeywords: ["arm64", "aarch64", "windows", "macos", "debug", "rpm", "flatpak"]);
+    }
 
     public static string ApplyMirror(string url, string? mirrorPrefix)
     {
@@ -145,6 +206,32 @@ internal static class EngineCatalog
         if (descriptor.PreferredAssetKeywords is { Length: > 0 })
             sets.Add(descriptor.PreferredAssetKeywords);
 
+        var isLinuxDescriptor = !descriptor.ExecutableName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+        if (isLinuxDescriptor)
+        {
+            switch (descriptor.Kind)
+            {
+                case EngineKind.Sunshine:
+                    sets.Add(["ubuntu", "24.04", "amd64", ".deb"]);
+                    sets.Add(["ubuntu", "22.04", "amd64", ".deb"]);
+                    sets.Add([".AppImage"]);
+                    sets.Add(["amd64", ".deb"]);
+                    sets.Add(["x86_64", ".tar.gz"]);
+                    sets.Add(["linux", ".tar.gz"]);
+                    sets.Add([".tar.gz"]);
+                    sets.Add([".tgz"]);
+                    break;
+                case EngineKind.EasyTier:
+                    sets.Add(["linux", "x86_64", ".zip"]);
+                    sets.Add(["linux", "x86_64", ".tar.gz"]);
+                    sets.Add(["linux", "x86_64", ".tgz"]);
+                    break;
+            }
+
+            return sets;
+        }
+
         switch (descriptor.Kind)
         {
             case EngineKind.Sunshine:
@@ -166,10 +253,14 @@ internal static class EngineCatalog
         return sets;
     }
 
-    private static bool IsSupportedPackageExtension(string fileName) =>
+    internal static bool IsSupportedPackageExtension(string fileName) =>
         fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
         fileName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ||
-        fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".deb", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsExcluded(string fileName, string[]? excludedKeywords)
     {
@@ -228,6 +319,13 @@ internal static class EngineCatalog
         var score = 0;
         if (fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             score += 100;
+        else if (fileName.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase))
+            score += 80;
+        else if (fileName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+                 fileName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase))
+            score += 60;
+        else if (fileName.EndsWith(".deb", StringComparison.OrdinalIgnoreCase))
+            score += 40;
         else if (fileName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
             score += 20;
         if (fileName.Contains("portable", StringComparison.OrdinalIgnoreCase))

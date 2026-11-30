@@ -62,6 +62,22 @@ internal sealed record AppSettings
 
 internal sealed class SettingsStore(string path)
 {
+    public SettingsStore()
+        : this(GetDefaultSettingsPath())
+    {
+    }
+
+    public static string GetDefaultSettingsPath()
+    {
+        if (OperatingSystem.IsLinux())
+            return Path.Combine(AgentIpcConstants.GetLinuxUserConfigDirectory(), "settings.json");
+
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RemoteDesk",
+            "settings.json");
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true

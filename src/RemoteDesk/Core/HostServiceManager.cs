@@ -118,6 +118,32 @@ internal static class HostServiceManager
                 return true;
         }
 
+        string[] linuxVirtualPrefixes =
+        [
+            "docker",
+            "br-",
+            "veth",
+            "virbr",
+            "cni",
+            "flannel",
+            "podman",
+            "tun",
+            "tap",
+            "utun",
+            "wg",
+        ];
+
+        var trimmedName = name?.Trim();
+        var trimmedDesc = description?.Trim();
+        foreach (var prefix in linuxVirtualPrefixes)
+        {
+            if ((!string.IsNullOrEmpty(trimmedName) && trimmedName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(trimmedDesc) && trimmedDesc.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -185,6 +211,9 @@ internal static class HostServiceManager
 
     public static IReadOnlyList<GpuEncoderInfo> DetectGpuEncoders()
     {
+        if (OperatingSystem.IsLinux())
+            return DetectLinuxGpuEncoders();
+
         if (!OperatingSystem.IsWindows())
             return [];
 
@@ -196,6 +225,147 @@ internal static class HostServiceManager
         catch (Exception error) when (error is UnauthorizedAccessException or SecurityException or IOException)
         {
             return [];
+        }
+    }
+
+    internal static GpuEncoderInfo? ClassifyLinuxPciVendor(string? vendorHex, string? deviceName = null)
+    {
+        if (string.IsNullOrWhiteSpace(vendorHex))
+            return null;
+
+        var normalized = vendorHex.Trim();
+        if (normalized.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            normalized = normalized[2..];
+
+        var friendlyName = string.IsNullOrWhiteSpace(deviceName) ? null : deviceName.Trim();
+
+        return normalized.ToLowerInvariant() switch
+        {
+            "10de" => new GpuEncoderInfo(friendlyName ?? "NVIDIA GPU", "NVIDIA", "NVENC"),
+            "8086" => new GpuEncoderInfo(friendlyName ?? "Intel GPU", "Intel", "VA-API/QSV"),
+            "1002" => new GpuEncoderInfo(friendlyName ?? "AMD GPU", "AMD", "VA-API/AMF"),
+            _ => null,
+        };
+    }
+
+    private static IReadOnlyList<GpuEncoderInfo> DetectLinuxGpuEncoders()
+    {
+        const string drmPath = "/sys/class/drm";
+        if (!Directory.Exists(drmPath))
+            return [];
+
+        var encoders = new List<GpuEncoderInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        string[] cardDirs;
+        try
+        {
+            cardDirs = Directory.GetDirectories(drmPath, "card*");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+
+        Array.Sort(cardDirs, StringComparer.Ordinal);
+        foreach (var cardDir in cardDirs)
+        {
+            var deviceDir = Path.Combine(cardDir, "device");
+            var vendorPath = Path.Combine(deviceDir, "vendor");
+            if (!File.Exists(vendorPath))
+                continue;
+
+            try
+            {
+                var vendorHex = File.ReadAllText(vendorPath).Trim();
+                var pciSlot = TryReadPciSlotName(Path.Combine(deviceDir, "uevent"));
+                var deviceName = pciSlot is not null ? TryLookupLspciDeviceName(pciSlot) : null;
+                if (ClassifyLinuxPciVendor(vendorHex, deviceName) is not { } info)
+                    continue;
+
+                var dedupeKey = $"{info.AdapterName}|{info.EncoderName}";
+                if (seen.Add(dedupeKey))
+                    encoders.Add(info);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return encoders;
+    }
+
+    private static string? TryReadPciSlotName(string ueventPath)
+    {
+        if (!File.Exists(ueventPath))
+            return null;
+
+        try
+        {
+            foreach (var rawLine in File.ReadLines(ueventPath))
+            {
+                if (rawLine.StartsWith("PCI_SLOT_NAME=", StringComparison.Ordinal))
+                {
+                    var slot = rawLine["PCI_SLOT_NAME=".Length..].Trim();
+                    return string.IsNullOrEmpty(slot) ? null : slot;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+
+        return null;
+    }
+
+    private static string? TryLookupLspciDeviceName(string pciSlot)
+    {
+        if (string.IsNullOrWhiteSpace(pciSlot) || pciSlot.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            return null;
+
+        try
+        {
+            var startInfo = new ProcessStartInfo("lspci")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.ArgumentList.Add("-s");
+            startInfo.ArgumentList.Add(pciSlot);
+
+            using var proc = Process.Start(startInfo);
+            if (proc is null)
+                return null;
+
+            if (!proc.WaitForExit(1000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+
+            if (proc.ExitCode != 0)
+                return null;
+
+            var line = proc.StandardOutput.ReadLine()?.Trim();
+            if (string.IsNullOrEmpty(line))
+                return null;
+
+            // Format: "01:00.0 VGA compatible controller: NVIDIA Corporation ..."
+            var firstColon = line.IndexOf(':');
+            if (firstColon >= 0)
+            {
+                var descColon = line.IndexOf(':', firstColon + 1);
+                if (descColon >= 0 && descColon + 1 < line.Length)
+                    return line[(descColon + 1)..].Trim();
+            }
+
+            return line;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
+        {
+            return null;
         }
     }
 
@@ -248,6 +418,9 @@ internal static class HostServiceManager
         if (IsExecutable(managedPath))
             return managedPath;
 
+        if (OperatingSystem.IsLinux())
+            return FindLinuxSunshineExecutable();
+
         string[] candidates =
         [
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Sunshine", "sunshine.exe"),
@@ -278,10 +451,79 @@ internal static class HostServiceManager
         return null;
     }
 
+    private static string? FindLinuxSunshineExecutable()
+    {
+        var userEngineDir = Path.Combine(AgentIpcConstants.GetLinuxUserDataDirectory(), "engines", "sunshine");
+        var defaultUserEngineDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".local",
+            "share",
+            "remotedesk",
+            "engines",
+            "sunshine");
+
+        string[] candidates =
+        [
+            "/usr/bin/sunshine",
+            "/usr/local/bin/sunshine",
+            "/opt/remotedesk/engines/sunshine/sunshine",
+            Path.Combine(userEngineDir, "sunshine"),
+            Path.Combine(defaultUserEngineDir, "sunshine"),
+            Path.Combine(AppContext.BaseDirectory, "sunshine"),
+        ];
+
+        var direct = candidates.FirstOrDefault(IsExecutable);
+        if (direct is not null)
+            return direct;
+
+        foreach (var engineDir in new[] { "/opt/remotedesk/engines/sunshine", userEngineDir, defaultUserEngineDir })
+        {
+            if (!Directory.Exists(engineDir))
+                continue;
+
+            try
+            {
+                var appImage = Directory.GetFiles(engineDir, "*.AppImage")
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault(IsExecutable);
+                if (appImage is not null)
+                    return appImage;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+        {
+            foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var dir = rawDir.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(dir))
+                    continue;
+
+                try
+                {
+                    var candidate = Path.Combine(dir, "sunshine");
+                    if (IsExecutable(candidate))
+                        return candidate;
+                }
+                catch (ArgumentException)
+                {
+                }
+            }
+        }
+
+        return null;
+    }
+
     public static HostStatus GetHostStatus(string? sunshineExe)
     {
         var resolvedSunshine = IsExecutable(sunshineExe) ? sunshineExe : null;
-        var sunshineServiceRegistered = IsWindowsServiceRegistered("SunshineService") || IsWindowsServiceRegistered("sunshinesvc");
+        var sunshineServiceRegistered = OperatingSystem.IsLinux()
+            ? IsLinuxSystemdServiceRegistered("sunshine")
+            : IsWindowsServiceRegistered("SunshineService") || IsWindowsServiceRegistered("sunshinesvc");
         var sunshineRunning = IsSunshineRunning();
 
         return new HostStatus(
@@ -377,7 +619,8 @@ internal static class HostServiceManager
                         continue;
 
                     var fullModule = Path.GetFullPath(modulePath);
-                    if (!fullModule.StartsWith(normalizedDir, StringComparison.OrdinalIgnoreCase))
+                    var pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    if (!fullModule.StartsWith(normalizedDir, pathComparison))
                         continue;
 
                     proc.Kill(entireProcessTree: true);
@@ -393,8 +636,9 @@ internal static class HostServiceManager
     private static bool IsSunshineRunning() =>
         IsProcessRunning("sunshine") ||
         IsProcessRunning("sunshinesvc") ||
-        IsWindowsServiceRunning("SunshineService") ||
-        IsWindowsServiceRunning("sunshinesvc");
+        (OperatingSystem.IsLinux()
+            ? IsLinuxSystemdServiceActive("sunshine")
+            : IsWindowsServiceRunning("SunshineService") || IsWindowsServiceRunning("sunshinesvc"));
 
     private static bool IsProcessRunning(string processName)
     {
@@ -671,9 +915,80 @@ internal static class HostServiceManager
         return null;
     }
 
-    private static bool IsExecutable(string? path) =>
-        path is not null && Path.IsPathFullyQualified(path) &&
-        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(path);
+    private static bool IsLinuxSystemdServiceRegistered(string serviceName)
+    {
+        if (!OperatingSystem.IsLinux())
+            return false;
+
+        string[] unitPaths =
+        [
+            $"/etc/systemd/system/{serviceName}.service",
+            $"/usr/lib/systemd/system/{serviceName}.service",
+            $"/lib/systemd/system/{serviceName}.service",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "systemd", "user", $"{serviceName}.service"),
+        ];
+        if (unitPaths.Any(File.Exists))
+            return true;
+
+        if (!Directory.Exists("/run/systemd/system"))
+            return false;
+
+        return RunSystemctlCheck("--user", "is-enabled", serviceName) ||
+               RunSystemctlCheck(null, "is-enabled", serviceName);
+    }
+
+    private static bool IsLinuxSystemdServiceActive(string serviceName)
+    {
+        if (!OperatingSystem.IsLinux() || !Directory.Exists("/run/systemd/system"))
+            return false;
+
+        return RunSystemctlCheck("--user", "is-active", serviceName) ||
+               RunSystemctlCheck(null, "is-active", serviceName);
+    }
+
+    private static bool RunSystemctlCheck(string? scopeArg, string subcommand, string serviceName)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo("systemctl")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            if (!string.IsNullOrEmpty(scopeArg))
+                startInfo.ArgumentList.Add(scopeArg);
+            startInfo.ArgumentList.Add(subcommand);
+            startInfo.ArgumentList.Add("--quiet");
+            startInfo.ArgumentList.Add(serviceName);
+
+            using var proc = Process.Start(startInfo);
+            if (proc is null)
+                return false;
+
+            if (!proc.WaitForExit(1500))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+
+            return proc.ExitCode == 0;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsExecutable(string? path)
+    {
+        if (path is null || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            return false;
+
+        return !OperatingSystem.IsWindows() ||
+               string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ServiceStatusNative

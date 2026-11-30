@@ -10,8 +10,8 @@ namespace RemoteDesk;
 
 internal static class EasyTierManager
 {
-    public const string CoreExecutableName = "easytier-core.exe";
-    public const string CliExecutableName = "easytier-cli.exe";
+    public static string CoreExecutableName => OperatingSystem.IsWindows() ? "easytier-core.exe" : "easytier-core";
+    public static string CliExecutableName => OperatingSystem.IsWindows() ? "easytier-cli.exe" : "easytier-cli";
     public const string DefaultRpcPortal = "127.0.0.1:15888";
 
     public const string ConnectionTypeSelf = "本机";
@@ -32,14 +32,24 @@ internal static class EasyTierManager
         if (IsExecutable(managedPath))
             return managedPath;
 
-        string[] candidates =
-        [
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "EasyTier", CoreExecutableName),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "EasyTier", CoreExecutableName),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "EasyTier", CoreExecutableName),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RemoteDesk", "engines", "easytier", CoreExecutableName),
-            Path.Combine(AppContext.BaseDirectory, CoreExecutableName),
-        ];
+        string[] candidates = OperatingSystem.IsLinux()
+            ?
+            [
+                "/opt/remotedesk/engines/easytier/easytier-core",
+                "/usr/local/bin/easytier-core",
+                "/usr/bin/easytier-core",
+                Path.Combine(AgentIpcConstants.GetLinuxUserDataDirectory(), "engines", "easytier", "easytier-core"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "remotedesk", "engines", "easytier", "easytier-core"),
+                Path.Combine(AppContext.BaseDirectory, CoreExecutableName),
+            ]
+            :
+            [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "EasyTier", CoreExecutableName),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "EasyTier", CoreExecutableName),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "EasyTier", CoreExecutableName),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RemoteDesk", "engines", "easytier", CoreExecutableName),
+                Path.Combine(AppContext.BaseDirectory, CoreExecutableName),
+            ];
 
         var standard = candidates.FirstOrDefault(IsExecutable);
         if (standard is not null)
@@ -94,7 +104,7 @@ internal static class EasyTierManager
     {
         ArgumentNullException.ThrowIfNull(config);
         if (!IsExecutable(coreExecutable))
-            throw new FileNotFoundException("找不到 EasyTier 核心程序 (easytier-core.exe)。", coreExecutable);
+            throw new FileNotFoundException($"找不到 EasyTier 核心程序 ({CoreExecutableName})。", coreExecutable);
 
         var validated = EasyTierConfig.Validate(config);
 
@@ -138,7 +148,7 @@ internal static class EasyTierManager
     {
         ArgumentNullException.ThrowIfNull(config);
         if (!IsExecutable(coreExecutable))
-            throw new FileNotFoundException("找不到 EasyTier 核心程序 (easytier-core.exe)。", coreExecutable);
+            throw new FileNotFoundException($"找不到 EasyTier 核心程序 ({CoreExecutableName})。", coreExecutable);
 
         var validated = EasyTierConfig.Validate(config);
         var args = new List<string>
@@ -169,6 +179,29 @@ internal static class EasyTierManager
         args.Add(SanitizeHostname(Environment.MachineName));
         args.Add("--rpc-portal");
         args.Add(DefaultRpcPortal);
+
+        if (OperatingSystem.IsLinux())
+        {
+            var hasGraphicalSession =
+                !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY")) ||
+                !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+
+            var elevatedStart = new ProcessStartInfo(hasGraphicalSession ? "pkexec" : "sudo")
+            {
+                WorkingDirectory = Path.GetDirectoryName(coreExecutable)!,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+
+            if (!hasGraphicalSession)
+                elevatedStart.ArgumentList.Add("-n");
+
+            elevatedStart.ArgumentList.Add(coreExecutable);
+            foreach (var arg in args)
+                elevatedStart.ArgumentList.Add(arg);
+
+            return elevatedStart;
+        }
 
         return new ProcessStartInfo(coreExecutable)
         {
@@ -221,6 +254,9 @@ internal static class EasyTierManager
 
     public static bool IsCurrentProcessElevated()
     {
+        if (OperatingSystem.IsLinux())
+            return geteuid() == 0;
+
         if (!OperatingSystem.IsWindows())
             return false;
 
@@ -703,11 +739,17 @@ internal static class EasyTierManager
     private static string QuoteArgument(string value) =>
         value.Contains(' ') || value.Contains('\t') ? $"\"{value}\"" : value;
 
-    private static bool IsExecutable(string? path) =>
-        path is not null &&
-        Path.IsPathFullyQualified(path) &&
-        string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) &&
-        File.Exists(path);
+    private static bool IsExecutable(string? path)
+    {
+        if (path is null || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            return false;
+
+        return !OperatingSystem.IsWindows() ||
+               string.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetCurrentProcess();
