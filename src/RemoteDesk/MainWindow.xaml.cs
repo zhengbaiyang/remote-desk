@@ -663,10 +663,16 @@ public partial class MainWindow : Window
 
     private void ApplyStreamPreset(StreamPresetKind preset)
     {
-        if (SelectedListItem is null)
+        if (SelectedListItem is not { } item)
             return;
 
-        var options = StreamOptions.FromPreset(preset);
+        var options = StreamOptions.FromPreset(preset) with
+        {
+            FullColorRange = item.Stream.FullColorRange,
+            Enable10Bit = item.Stream.Enable10Bit,
+            EnableYuv444 = item.Stream.EnableYuv444,
+            SharpeningPercent = item.Stream.SharpeningPercent,
+        };
         UpdateSelectedDeviceStream(options, persist: true);
     }
 
@@ -715,6 +721,46 @@ public partial class MainWindow : Window
         CommitCustomStreamFromControls(persist: true);
     }
 
+    private void ColorEnhanceChanged(object sender, RoutedEventArgs e)
+    {
+        if (FullColorRangeToggle is not null)
+            FullColorRangeToggle.Content = FullColorRangeToggle.IsChecked == true ? "已开启" : "已关闭";
+        if (Enable10BitToggle is not null)
+            Enable10BitToggle.Content = Enable10BitToggle.IsChecked == true ? "已开启" : "已关闭";
+        if (EnableYuv444Toggle is not null)
+            EnableYuv444Toggle.Content = EnableYuv444Toggle.IsChecked == true ? "已开启" : "已关闭";
+
+        if (isSyncingStreamUi || SelectedListItem is null)
+            return;
+
+        CommitCustomStreamFromControls(persist: true);
+    }
+
+    private void SharpeningSliderDragStarted(object sender, DragStartedEventArgs e) => isDraggingBitrate = true;
+
+    private void SharpeningSliderDragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        isDraggingBitrate = false;
+        if (isSyncingStreamUi || SelectedListItem is null)
+            return;
+
+        CommitCustomStreamFromControls(persist: true);
+    }
+
+    private void SharpeningSliderValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (SharpeningValueText is null)
+            return;
+
+        var pct = Math.Clamp((int)Math.Round(e.NewValue), StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+        SharpeningValueText.Text = $"{pct}%";
+
+        if (isSyncingStreamUi || SelectedListItem is null)
+            return;
+
+        CommitCustomStreamFromControls(persist: !isDraggingBitrate);
+    }
+
     private void CommitCustomStreamFromControls(bool persist)
     {
         if (SelectedListItem is not { } item)
@@ -725,6 +771,12 @@ public partial class MainWindow : Window
         var codec = ParseSelectedCodec(item.Stream.Codec);
         var bitrateMbps = Math.Clamp((int)Math.Round(BitrateSlider.Value), StreamOptions.MinBitrateMbps, StreamOptions.MaxBitrateMbps);
         var hwDecode = HardwareDecodeToggle.IsChecked == true;
+        var fullRange = FullColorRangeToggle?.IsChecked ?? true;
+        var enable10Bit = Enable10BitToggle?.IsChecked ?? false;
+        var enable444 = EnableYuv444Toggle?.IsChecked ?? false;
+        var sharpening = SharpeningSlider is not null
+            ? Math.Clamp((int)Math.Round(SharpeningSlider.Value), StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent)
+            : item.Stream.SharpeningPercent;
 
         var customOptions = StreamOptions.Create(
             StreamPresetKind.Custom,
@@ -733,7 +785,11 @@ public partial class MainWindow : Window
             fps,
             bitrateMbps,
             codec,
-            hwDecode);
+            hwDecode,
+            fullRange,
+            enable10Bit,
+            enable444,
+            sharpening);
 
         UpdateSelectedDeviceStream(customOptions, persist);
     }
@@ -1204,6 +1260,37 @@ public partial class MainWindow : Window
         UpdateDeviceActionEngineReadiness();
     }
 
+    private void EnsureMainResolutionItems(int currentW, int currentH)
+    {
+        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this);
+        var rawW = (int)Math.Round(SystemParameters.PrimaryScreenWidth * dpi.DpiScaleX);
+        var rawH = (int)Math.Round(SystemParameters.PrimaryScreenHeight * dpi.DpiScaleY);
+        var (nw, nh) = StreamViewportMapper.NormalizeEvenResolution(rawW, rawH);
+        var nativeTag = $"{nw}x{nh}";
+
+        var presets = new (string Tag, string Label)[]
+        {
+            ("1920x1080", "1920x1080"),
+            ("2560x1440", "2560x1440"),
+            ("2560x1600", "2560x1600"),
+            ("3840x2160", "3840x2160"),
+        };
+
+        ResolutionCombo.Items.Clear();
+        ResolutionCombo.Items.Add(new ComboBoxItem { Content = $"{nw}x{nh} (本机原生)", Tag = nativeTag });
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { nativeTag };
+
+        foreach (var (tag, label) in presets)
+        {
+            if (seen.Add(tag))
+                ResolutionCombo.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
+        }
+
+        var currentTag = $"{currentW}x{currentH}";
+        if (seen.Add(currentTag))
+            ResolutionCombo.Items.Add(new ComboBoxItem { Content = currentTag, Tag = currentTag });
+    }
+
     private void SyncStreamControls(StreamOptions stream, bool syncSliderValue)
     {
         isSyncingStreamUi = true;
@@ -1218,8 +1305,14 @@ public partial class MainWindow : Window
                 ? $"{stream.Width}×{stream.Height} · {stream.Fps}fps · {stream.BitrateMbps}M"
                 : "手动微调参数";
 
-            StreamSummaryText.Text = $"{stream.Width}×{stream.Height} · {stream.Fps}fps · {stream.BitrateMbps} Mbps · {stream.GetCodecArgument()}";
+            var enhanceTags = new List<string>();
+            if (stream.FullColorRange) enhanceTags.Add("全色域");
+            if (stream.Enable10Bit) enhanceTags.Add("10-bit");
+            if (stream.EnableYuv444) enhanceTags.Add("4:4:4");
+            var enhanceSuffix = enhanceTags.Count > 0 ? $" · {string.Join("/", enhanceTags)}" : "";
+            StreamSummaryText.Text = $"{stream.Width}×{stream.Height} · {stream.Fps}fps · {stream.BitrateMbps} Mbps · {stream.GetCodecArgument()}{enhanceSuffix}";
 
+            EnsureMainResolutionItems(stream.Width, stream.Height);
             SelectComboByTag(ResolutionCombo, $"{stream.Width}x{stream.Height}");
             SelectComboByTag(FpsCombo, stream.Fps.ToString(CultureInfo.InvariantCulture));
             SelectComboByTag(CodecCombo, stream.Codec.ToString());
@@ -1230,6 +1323,29 @@ public partial class MainWindow : Window
             BitrateValueText.Text = $"{stream.BitrateMbps} Mbps";
             HardwareDecodeToggle.IsChecked = stream.HardwareDecoding;
             HardwareDecodeToggle.Content = stream.HardwareDecoding ? "已开启" : "已关闭";
+
+            if (FullColorRangeToggle is not null)
+            {
+                FullColorRangeToggle.IsChecked = stream.FullColorRange;
+                FullColorRangeToggle.Content = stream.FullColorRange ? "已开启" : "已关闭";
+            }
+            if (Enable10BitToggle is not null)
+            {
+                Enable10BitToggle.IsChecked = stream.Enable10Bit;
+                Enable10BitToggle.Content = stream.Enable10Bit ? "已开启" : "已关闭";
+            }
+            if (EnableYuv444Toggle is not null)
+            {
+                EnableYuv444Toggle.IsChecked = stream.EnableYuv444;
+                EnableYuv444Toggle.Content = stream.EnableYuv444 ? "已开启" : "已关闭";
+            }
+            if (SharpeningSlider is not null)
+            {
+                if (syncSliderValue)
+                    SharpeningSlider.Value = Math.Clamp(stream.SharpeningPercent, StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+                if (SharpeningValueText is not null)
+                    SharpeningValueText.Text = $"{stream.SharpeningPercent}%";
+            }
         }
         finally
         {

@@ -8,9 +8,14 @@ internal readonly record struct ViewportRect(
 
 internal static class StreamViewportMapper
 {
-    public const uint CodecMaskH264 = 0x01u;
-    public const uint CodecMaskHevc = 0x02u;
-    public const uint CodecMaskAv1 = 0x04u;
+    public const uint CodecMaskH264 = 0x0001u;
+    public const uint CodecMaskHevc = 0x0002u;
+    public const uint CodecMaskAv1 = 0x0004u;
+    public const uint CodecMaskHevc10Bit = 0x0010u;
+    public const uint CodecMaskAv110Bit = 0x0020u;
+    public const uint CodecMaskH264444 = 0x0040u;
+    public const uint CodecMaskHevc444 = 0x0080u;
+    public const uint CodecMaskAv1444 = 0x0100u;
 
     public const int NativePrefCodecAuto = 0;
     public const int NativePrefCodecH264 = 1;
@@ -87,5 +92,30 @@ internal static class StreamViewportMapper
             _ when hasHevc => (NativePrefCodecHevc, VideoCodecPreference.H265, false),
             _ => (NativePrefCodecH264, VideoCodecPreference.H264, false),
         };
+    }
+
+    public static string FormatCapabilitySummary(uint supportedMask)
+    {
+        var codecs = new List<string> { "H.264" };
+        if ((supportedMask & CodecMaskHevc) != 0) codecs.Add("HEVC");
+        if ((supportedMask & CodecMaskAv1) != 0) codecs.Add("AV1");
+
+        var features = new List<string>();
+        if ((supportedMask & (CodecMaskHevc10Bit | CodecMaskAv110Bit)) != 0)
+            features.Add("10-bit");
+        if ((supportedMask & (CodecMaskH264444 | CodecMaskHevc444 | CodecMaskAv1444)) != 0)
+            features.Add("4:4:4");
+
+        var baseText = $"本机解码支持：{string.Join(" / ", codecs)}";
+        return features.Count > 0
+            ? $"{baseText}（{string.Join(" · ", features)}）"
+            : baseText;
+    }
+
+    public static (int Width, int Height) NormalizeEvenResolution(int width, int height)
+    {
+        var clampedW = Math.Clamp(width, StreamOptions.MinWidth, StreamOptions.MaxWidth);
+        var clampedH = Math.Clamp(height, StreamOptions.MinHeight, StreamOptions.MaxHeight);
+        return (clampedW & ~1, clampedH & ~1);
     }
 }

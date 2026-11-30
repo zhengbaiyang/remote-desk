@@ -23,6 +23,11 @@ internal struct RdStreamStats
     public int VideoHeight;
     public int ActiveCodec;
     public int HwAccelerated;
+    public int ActiveBitDepth;
+    public int ActiveChroma444;
+    public int ActiveFullRange;
+    public int ActiveHdr;
+    public int RendererShader;
 
     public string CodecDisplayName => ActiveCodec switch
     {
@@ -30,6 +35,19 @@ internal struct RdStreamStats
         StreamViewportMapper.NativePrefCodecHevc => "HEVC",
         _ => "H.264",
     };
+
+    public string QualitySummaryTag
+    {
+        get
+        {
+            var depth = ActiveBitDepth == 10 ? "10bit" : "8bit";
+            var chroma = ActiveChroma444 != 0 ? "4:4:4" : "4:2:0";
+            var range = ActiveFullRange != 0 ? "Full" : "Limited";
+            var hdr = ActiveHdr != 0 ? " · HDR" : "";
+            var render = RendererShader != 0 ? "HLSL" : "VP";
+            return $"{depth} {chroma} {range}{hdr} · {render}";
+        }
+    }
 }
 
 internal static class NativeStreamBridge
@@ -86,6 +104,11 @@ internal static class NativeStreamBridge
 
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
         public byte[] RemoteInputAesIv;
+
+        public int FullColorRange;
+        public int Enable10Bit;
+        public int EnableYuv444;
+        public int SharpeningPercent;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -167,6 +190,9 @@ internal static class NativeStreamBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void rd_stream_set_audio_muted(int muted);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void rd_stream_set_sharpening(int sharpeningPercent);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int rd_input_mouse_position(short x, short y, short refWidth, short refHeight);
@@ -292,6 +318,10 @@ internal sealed class NativeStreamSession : IDisposable
                 StreamingRemotely = isRemoteNetwork ? 1 : 0,
                 RemoteInputAesKey = key,
                 RemoteInputAesIv = iv,
+                FullColorRange = options.FullColorRange ? 1 : 0,
+                Enable10Bit = options.Enable10Bit ? 1 : 0,
+                EnableYuv444 = options.EnableYuv444 ? 1 : 0,
+                SharpeningPercent = Math.Clamp(options.SharpeningPercent, StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent),
             };
 
             var rc = NativeStreamBridge.rd_stream_start(ref config, ref callbacks);
@@ -324,6 +354,14 @@ internal sealed class NativeStreamSession : IDisposable
         if (_disposed || !NativeStreamBridge.IsAvailable())
             return;
         NativeStreamBridge.rd_stream_set_audio_muted(muted ? 1 : 0);
+    }
+
+    public void SetSharpening(int sharpeningPercent)
+    {
+        if (_disposed || !NativeStreamBridge.IsAvailable())
+            return;
+        var clamped = Math.Clamp(sharpeningPercent, StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+        NativeStreamBridge.rd_stream_set_sharpening(clamped);
     }
 
     public void SendMousePosition(short x, short y, short refWidth, short refHeight)

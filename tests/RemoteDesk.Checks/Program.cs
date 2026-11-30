@@ -99,6 +99,14 @@ try
             Equal(true, loaded.AutoMatchResolution);
             Equal(false, loaded.AutoSyncClipboard);
 
+            // Legacy 7-field DefaultStream JSON (without color/sharpening fields) must deserialize with safe defaults.
+            File.WriteAllText(path, """{"defaultStream":{"preset":"Custom","width":2560,"height":1440,"fps":60,"bitrateMbps":40,"codec":"H265","hardwareDecoding":true}}""");
+            var legacyStream = new SettingsStore(path).Load().DefaultStream!;
+            Equal(true, legacyStream.FullColorRange);
+            Equal(false, legacyStream.Enable10Bit);
+            Equal(false, legacyStream.EnableYuv444);
+            Equal(StreamOptions.DefaultSharpeningPercent, legacyStream.SharpeningPercent);
+
             // Invalid DefaultStream on disk is rejected on load.
             File.WriteAllText(path, """{"defaultStream":{"preset":"Custom","width":100,"height":1080,"fps":60,"bitrateMbps":20,"codec":"H265","hardwareDecoding":true}}""");
             Throws<ArgumentOutOfRangeException>(() => new SettingsStore(path).Load());
@@ -126,6 +134,10 @@ try
             Equal(35, high2k.BitrateMbps);
             Equal(VideoCodecPreference.H265, high2k.Codec);
             Equal(true, high2k.HardwareDecoding);
+            Equal(true, high2k.FullColorRange);
+            Equal(false, high2k.Enable10Bit);
+            Equal(false, high2k.EnableYuv444);
+            Equal(30, high2k.SharpeningPercent);
 
             var saver = StreamOptions.FromPreset(StreamPresetKind.Saver);
             Equal(1920, saver.Width);
@@ -134,14 +146,15 @@ try
             Equal(12, saver.BitrateMbps);
             Equal(VideoCodecPreference.H264, saver.Codec);
             Equal(true, saver.HardwareDecoding);
+            Equal(20, saver.SharpeningPercent);
 
             var custom = StreamOptions.FromPreset(StreamPresetKind.Custom);
             Equal(StreamPresetKind.Custom, custom.Preset);
             Equal(high2k with { Preset = StreamPresetKind.Custom }, custom);
 
             // Exact min and max boundaries succeed.
-            StreamOptions.Create(StreamPresetKind.Custom, 640, 480, 30, 2, VideoCodecPreference.Auto, false);
-            StreamOptions.Create(StreamPresetKind.Custom, 7680, 4320, 240, 150, VideoCodecPreference.Av1, true);
+            StreamOptions.Create(StreamPresetKind.Custom, 640, 480, 30, 2, VideoCodecPreference.Auto, false, false, false, false, 0);
+            StreamOptions.Create(StreamPresetKind.Custom, 7680, 4320, 240, 150, VideoCodecPreference.Av1, true, true, true, true, 100);
 
             // Out-of-range values fail Validate().
             Throws<ArgumentOutOfRangeException>(() => new StreamOptions(StreamPresetKind.Custom, 639, 1080, 60, 20, VideoCodecPreference.H265, true).Validate());
@@ -154,14 +167,17 @@ try
             Throws<ArgumentOutOfRangeException>(() => new StreamOptions(StreamPresetKind.Custom, 1920, 1080, 60, 151, VideoCodecPreference.H265, true).Validate());
             Throws<ArgumentOutOfRangeException>(() => new StreamOptions((StreamPresetKind)99, 1920, 1080, 60, 20, VideoCodecPreference.H265, true).Validate());
             Throws<ArgumentOutOfRangeException>(() => new StreamOptions(StreamPresetKind.Custom, 1920, 1080, 60, 20, (VideoCodecPreference)99, true).Validate());
+            Throws<ArgumentOutOfRangeException>(() => new StreamOptions(StreamPresetKind.Custom, 1920, 1080, 60, 20, VideoCodecPreference.H265, true, true, false, false, -1).Validate());
+            Throws<ArgumentOutOfRangeException>(() => new StreamOptions(StreamPresetKind.Custom, 1920, 1080, 60, 20, VideoCodecPreference.H265, true, true, false, false, 101).Validate());
 
             // Normalize clamps invalid numbers and defaults null to High2K.
             Equal(high2k, StreamOptions.Normalize(null));
-            var clamped = StreamOptions.Normalize(new StreamOptions(StreamPresetKind.Custom, 100, 9999, 500, 1, VideoCodecPreference.Auto, false));
+            var clamped = StreamOptions.Normalize(new StreamOptions(StreamPresetKind.Custom, 100, 9999, 500, 1, VideoCodecPreference.Auto, false, true, true, false, 200));
             Equal(640, clamped.Width);
             Equal(4320, clamped.Height);
             Equal(240, clamped.Fps);
             Equal(2, clamped.BitrateMbps);
+            Equal(100, clamped.SharpeningPercent);
         }),
         ("validates DeviceProfile and rejects HostAddress / StreamAppName injection", () =>
         {

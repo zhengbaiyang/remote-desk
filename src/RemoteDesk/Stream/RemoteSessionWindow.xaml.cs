@@ -600,9 +600,10 @@ public partial class RemoteSessionWindow : Window
                 var isPoor = stats.RttMs > 120 || stats.DroppedFrames > 20;
                 ToolbarStatusDot.Fill = (Brush)FindResource(isPoor ? "WarningBrush" : "ReadyBrush");
                 var mbps = stats.BitrateKbps > 0 ? stats.BitrateKbps / 1000.0 : _currentOptions.BitrateMbps;
+                var chromaTag = stats.ActiveChroma444 != 0 ? "4:4:4" : "4:2:0";
                 MiniStatsText.Text = string.Create(
                     CultureInfo.InvariantCulture,
-                    $"{(stats.RttMs > 0 ? $"{stats.RttMs}ms" : "--")} · {stats.RenderedFps:0}fps · {stats.DecodeTimeMs:0.0}ms · {mbps:0.0}M · {stats.CodecDisplayName}");
+                    $"{(stats.RttMs > 0 ? $"{stats.RttMs}ms" : "--")} · {stats.RenderedFps:0}fps · {mbps:0.0}M · {stats.CodecDisplayName} {chromaTag}");
                 _overlay?.UpdateStats(stats, _linkHint, isPoor);
             });
         };
@@ -1062,10 +1063,51 @@ public partial class RemoteSessionWindow : Window
     private void UpdateCodecCapabilityHint()
     {
         var mask = NativeStreamBridge.QuerySupportedCodecs();
-        var supported = new List<string> { "H.264" };
-        if ((mask & StreamViewportMapper.CodecMaskHevc) != 0) supported.Add("HEVC");
-        if ((mask & StreamViewportMapper.CodecMaskAv1) != 0) supported.Add("AV1");
-        CodecCapabilityHint.Text = $"本机 D3D11 硬件解码支持：{string.Join(" / ", supported)}";
+        CodecCapabilityHint.Text = StreamViewportMapper.FormatCapabilitySummary(mask);
+        var has10Bit = (mask & (StreamViewportMapper.CodecMaskHevc10Bit | StreamViewportMapper.CodecMaskAv110Bit)) != 0;
+        var has444 = (mask & (StreamViewportMapper.CodecMaskH264444 | StreamViewportMapper.CodecMaskHevc444 | StreamViewportMapper.CodecMaskAv1444)) != 0;
+        Popup10BitCheck.ToolTip = has10Bit
+            ? "优先协商 10-bit (Main10/P010) 色彩精度，支持 HDR 直通或色调映射"
+            : "当前本机解码器未检测到 P010 10-bit 输出；若主被控不支持将自动回退 8-bit";
+        PopupYuv444Check.ToolTip = has444
+            ? "优先协商 YUV 4:4:4 无色度抽样，彩色文字与代码边缘零模糊"
+            : "当前本机 MFT 未检测到 4:4:4 输出（如 AYUV/Y410）；若不支持将自动回退 4:2:0";
+    }
+
+    private (int Width, int Height) GetLocalNativeScreenPixels()
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var w = (int)Math.Round(SystemParameters.PrimaryScreenWidth * dpi.DpiScaleX);
+        var h = (int)Math.Round(SystemParameters.PrimaryScreenHeight * dpi.DpiScaleY);
+        return StreamViewportMapper.NormalizeEvenResolution(w, h);
+    }
+
+    private void PopulatePopupResolutionItems(int currentW, int currentH)
+    {
+        var (nw, nh) = GetLocalNativeScreenPixels();
+        var nativeTag = $"{nw}x{nh}";
+        var presets = new (string Tag, string Label)[]
+        {
+            ("1280x720", "1280 × 720"),
+            ("1920x1080", "1920 × 1080"),
+            ("2560x1440", "2560 × 1440"),
+            ("2560x1600", "2560 × 1600"),
+            ("3840x2160", "3840 × 2160"),
+        };
+
+        PopupResolutionCombo.Items.Clear();
+        PopupResolutionCombo.Items.Add(new ComboBoxItem { Content = $"本机原生 ({nw} × {nh})", Tag = nativeTag });
+        var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { nativeTag };
+
+        foreach (var (tag, label) in presets)
+        {
+            if (seenTags.Add(tag))
+                PopupResolutionCombo.Items.Add(new ComboBoxItem { Content = label, Tag = tag });
+        }
+
+        var currentTag = $"{currentW}x{currentH}";
+        if (seenTags.Add(currentTag))
+            PopupResolutionCombo.Items.Add(new ComboBoxItem { Content = $"{currentW} × {currentH}", Tag = currentTag });
     }
 
     private void SyncQualityPopupControls(StreamOptions options)
@@ -1074,12 +1116,18 @@ public partial class RemoteSessionWindow : Window
         try
         {
             _pendingPreset = options.Preset;
+            PopulatePopupResolutionItems(options.Width, options.Height);
             SelectComboItemByTag(PopupResolutionCombo, $"{options.Width}x{options.Height}");
             SelectComboItemByTag(PopupFpsCombo, options.Fps.ToString(CultureInfo.InvariantCulture));
             SelectComboItemByTag(PopupCodecCombo, options.Codec.ToString());
             PopupBitrateSlider.Value = Math.Clamp(options.BitrateMbps, (int)PopupBitrateSlider.Minimum, (int)PopupBitrateSlider.Maximum);
             PopupBitrateValueText.Text = $"{(int)PopupBitrateSlider.Value} Mbps";
             PopupHwDecodeCheck.IsChecked = options.HardwareDecoding;
+            PopupFullRangeCheck.IsChecked = options.FullColorRange;
+            Popup10BitCheck.IsChecked = options.Enable10Bit;
+            PopupYuv444Check.IsChecked = options.EnableYuv444;
+            PopupSharpeningSlider.Value = Math.Clamp(options.SharpeningPercent, StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+            PopupSharpeningValueText.Text = $"{(int)PopupSharpeningSlider.Value}%";
             PopupAutoMatchResCheck.IsChecked = _autoMatchResolution;
 
             Preset1080_120Btn.Tag = options is { Width: 1920, Height: 1080, Fps: 120 } ? "Selected" : null;
@@ -1170,14 +1218,31 @@ public partial class RemoteSessionWindow : Window
 
     private void PresetQuickClicked(object sender, RoutedEventArgs e)
     {
+        var fullRange = PopupFullRangeCheck.IsChecked ?? true;
+        var enable10Bit = Popup10BitCheck.IsChecked ?? false;
+        var enable444 = PopupYuv444Check.IsChecked ?? false;
+        var sharpening = Math.Clamp((int)Math.Round(PopupSharpeningSlider.Value), StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+
+        StreamOptions? presetOpts = null;
         if (ReferenceEquals(sender, Preset1080_120Btn))
-            SyncQualityPopupControls(StreamOptions.FromPreset(StreamPresetKind.Ultra120));
+            presetOpts = StreamOptions.FromPreset(StreamPresetKind.Ultra120);
         else if (ReferenceEquals(sender, Preset2K60Btn))
-            SyncQualityPopupControls(StreamOptions.FromPreset(StreamPresetKind.High2K));
+            presetOpts = StreamOptions.FromPreset(StreamPresetKind.High2K);
         else if (ReferenceEquals(sender, Preset4K60Btn))
-            SyncQualityPopupControls(StreamOptions.Create(StreamPresetKind.Custom, 3840, 2160, 60, 65, VideoCodecPreference.H265, true));
+            presetOpts = StreamOptions.Create(StreamPresetKind.Custom, 3840, 2160, 60, 65, VideoCodecPreference.H265, true);
         else if (ReferenceEquals(sender, PresetSaverBtn))
-            SyncQualityPopupControls(StreamOptions.FromPreset(StreamPresetKind.Saver));
+            presetOpts = StreamOptions.FromPreset(StreamPresetKind.Saver);
+
+        if (presetOpts is not null)
+        {
+            SyncQualityPopupControls(presetOpts with
+            {
+                FullColorRange = fullRange,
+                Enable10Bit = enable10Bit,
+                EnableYuv444 = enable444,
+                SharpeningPercent = sharpening,
+            });
+        }
     }
 
     private void PopupBitrateSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -1185,6 +1250,17 @@ public partial class RemoteSessionWindow : Window
         if (_suppressPopupUiSync || PopupBitrateValueText is null)
             return;
         PopupBitrateValueText.Text = $"{(int)Math.Round(e.NewValue)} Mbps";
+    }
+
+    private void PopupSharpeningSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (PopupSharpeningValueText is null)
+            return;
+        var val = Math.Clamp((int)Math.Round(e.NewValue), StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
+        PopupSharpeningValueText.Text = $"{val}%";
+        if (_suppressPopupUiSync)
+            return;
+        _activeSession?.SetSharpening(val);
     }
 
     private async void ApplyQualityClicked(object sender, RoutedEventArgs e)
@@ -1215,15 +1291,29 @@ public partial class RemoteSessionWindow : Window
 
         var bitrate = Math.Clamp((int)Math.Round(PopupBitrateSlider.Value), StreamOptions.MinBitrateMbps, StreamOptions.MaxBitrateMbps);
         var hwDecode = PopupHwDecodeCheck.IsChecked ?? true;
+        var fullRange = PopupFullRangeCheck.IsChecked ?? true;
+        var enable10Bit = Popup10BitCheck.IsChecked ?? false;
+        var enable444 = PopupYuv444Check.IsChecked ?? false;
+        var sharpening = Math.Clamp((int)Math.Round(PopupSharpeningSlider.Value), StreamOptions.MinSharpeningPercent, StreamOptions.MaxSharpeningPercent);
 
-        var nextOptions = StreamOptions.Create(_pendingPreset, w, h, fps, bitrate, codec, hwDecode);
+        var nextOptions = StreamOptions.Create(_pendingPreset, w, h, fps, bitrate, codec, hwDecode, fullRange, enable10Bit, enable444, sharpening);
+        var onlySharpeningChanged =
+            (_currentOptions with { Preset = nextOptions.Preset, SharpeningPercent = nextOptions.SharpeningPercent }) == nextOptions;
+
         _currentOptions = nextOptions;
         UpdateQualitySummaryButton();
         QualityPopup.IsOpen = false;
+        _activeSession?.SetSharpening(sharpening);
 
         if (_onStreamOptionsChanged is not null)
         {
             try { await _onStreamOptionsChanged(nextOptions); } catch { }
+        }
+
+        if (onlySharpeningChanged && _activeSession is not null)
+        {
+            _overlay?.ShowToast($"已实时更新 CAS 锐化强度：{sharpening}%");
+            return;
         }
 
         _overlay?.ShowToast($"正在以 {w}×{h} @ {fps}fps / {bitrate}Mbps 平滑重连…");

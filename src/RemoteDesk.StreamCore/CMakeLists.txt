@@ -78,6 +78,7 @@ target_link_libraries(RemoteDesk.StreamCore PRIVATE
     opus
     d3d11
     dxgi
+    d3dcompiler
     mfplat
     mfuuid
     ole32

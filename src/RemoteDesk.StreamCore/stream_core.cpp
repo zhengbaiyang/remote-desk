@@ -18,13 +18,25 @@ HWND g_targetHwnd = nullptr;
 int g_initViewportW = 1280;
 int g_initViewportH = 720;
 int g_hardwareDecode = 1;
+int g_fullColorRange = 1;
+int g_sharpeningPercent = 30;
 std::atomic<bool> g_running{ false };
 std::atomic<bool> g_connected{ false };
 std::thread g_startThread;
 std::thread g_statsThread;
 
 int VideoSetupCallback(int videoFormat, int width, int height, int redrawRate, void* /*context*/, int /*drFlags*/) {
-    return RdVideoSetup(videoFormat, width, height, redrawRate, g_targetHwnd, g_initViewportW, g_initViewportH, g_hardwareDecode);
+    return RdVideoSetup(
+        videoFormat,
+        width,
+        height,
+        redrawRate,
+        g_targetHwnd,
+        g_initViewportW,
+        g_initViewportH,
+        g_hardwareDecode,
+        g_fullColorRange,
+        g_sharpeningPercent);
 }
 
 void VideoStartCallback() {
@@ -133,6 +145,8 @@ int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
     g_initViewportW = config->viewport_width > 0 ? config->viewport_width : 1280;
     g_initViewportH = config->viewport_height > 0 ? config->viewport_height : 720;
     g_hardwareDecode = config->hardware_decode;
+    g_fullColorRange = (config->full_color_range != 0) ? 1 : 0;
+    g_sharpeningPercent = config->sharpening_percent;
 
     std::string hostStr = config->host;
     std::string appVerStr = config->app_version ? config->app_version : "7.1.431.-1";
@@ -145,28 +159,66 @@ int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
     streamCfg.height = config->height > 0 ? config->height : 1080;
     streamCfg.fps = config->fps > 0 ? config->fps : 60;
     streamCfg.bitrate = config->bitrate_kbps > 0 ? config->bitrate_kbps : 35000;
-    streamCfg.packetSize = 1024;
+    streamCfg.packetSize = (config->streaming_remotely == 0) ? 1392 : 1024;
     streamCfg.streamingRemotely = config->streaming_remotely;
     streamCfg.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
     streamCfg.colorSpace = COLORSPACE_REC_709;
-    streamCfg.colorRange = COLOR_RANGE_LIMITED;
+    streamCfg.colorRange = (config->full_color_range != 0) ? COLOR_RANGE_FULL : COLOR_RANGE_LIMITED;
     streamCfg.encryptionFlags = ENCFLG_ALL;
     streamCfg.clientRefreshRateX100 = streamCfg.fps * 100;
     std::memcpy(streamCfg.remoteInputAesKey, config->remote_input_aes_key, 16);
     std::memcpy(streamCfg.remoteInputAesIv, config->remote_input_aes_iv, 16);
 
+    const uint32_t localCaps = RdQuerySupportedVideoCodecs();
+    const bool want10Bit = (config->enable_10bit != 0);
+    const bool want444 = (config->enable_yuv444 != 0);
+
+    auto addH264Formats = [&]() {
+        int mask = VIDEO_FORMAT_H264;
+        if (want444 && (localCaps & RD_CODEC_H264_444)) {
+            mask |= VIDEO_FORMAT_H264_HIGH8_444;
+        }
+        return mask;
+    };
+    auto addHevcFormats = [&]() {
+        int mask = VIDEO_FORMAT_H265;
+        if (want10Bit && (localCaps & RD_CODEC_HEVC_10BIT)) {
+            mask |= VIDEO_FORMAT_H265_MAIN10;
+        }
+        if (want444 && (localCaps & RD_CODEC_HEVC_444)) {
+            mask |= VIDEO_FORMAT_H265_REXT8_444;
+            if (want10Bit && (localCaps & RD_CODEC_HEVC_10BIT)) {
+                mask |= VIDEO_FORMAT_H265_REXT10_444;
+            }
+        }
+        return mask;
+    };
+    auto addAv1Formats = [&]() {
+        int mask = VIDEO_FORMAT_AV1_MAIN8;
+        if (want10Bit && (localCaps & RD_CODEC_AV1_10BIT)) {
+            mask |= VIDEO_FORMAT_AV1_MAIN10;
+        }
+        if (want444 && (localCaps & RD_CODEC_AV1_444)) {
+            mask |= VIDEO_FORMAT_AV1_HIGH8_444;
+            if (want10Bit && (localCaps & RD_CODEC_AV1_10BIT)) {
+                mask |= VIDEO_FORMAT_AV1_HIGH10_444;
+            }
+        }
+        return mask;
+    };
+
     switch (config->preferred_codec) {
         case RD_PREF_CODEC_AV1:
-            streamCfg.supportedVideoFormats = VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
+            streamCfg.supportedVideoFormats = addAv1Formats() | addHevcFormats() | addH264Formats();
             break;
         case RD_PREF_CODEC_HEVC:
-            streamCfg.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
+            streamCfg.supportedVideoFormats = addHevcFormats() | addH264Formats();
             break;
         case RD_PREF_CODEC_H264:
-            streamCfg.supportedVideoFormats = VIDEO_FORMAT_H264;
+            streamCfg.supportedVideoFormats = addH264Formats();
             break;
         default:
-            streamCfg.supportedVideoFormats = VIDEO_FORMAT_H265 | VIDEO_FORMAT_H264;
+            streamCfg.supportedVideoFormats = addHevcFormats() | addH264Formats();
             break;
     }
 
@@ -271,6 +323,10 @@ void __cdecl rd_stream_resize(int width, int height) {
 
 void __cdecl rd_stream_set_audio_muted(int muted) {
     RdAudioSetMuted(muted);
+}
+
+void __cdecl rd_stream_set_sharpening(int sharpening_percent) {
+    RdVideoSetSharpening(sharpening_percent);
 }
 
 int __cdecl rd_input_mouse_position(short x, short y, short ref_width, short ref_height) {

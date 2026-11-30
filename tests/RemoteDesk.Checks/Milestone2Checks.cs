@@ -171,6 +171,16 @@ internal static class Milestone2Checks
             Equal(StreamViewportMapper.NativePrefCodecH264, hevcFallbackId);
             Equal(VideoCodecPreference.H264, hevcFallbackPref);
             Equal(true, fellBack2);
+
+            // Extended capability formatting and even resolution normalization
+            var capSummary = StreamViewportMapper.FormatCapabilitySummary(
+                StreamViewportMapper.CodecMaskH264 |
+                StreamViewportMapper.CodecMaskHevc |
+                StreamViewportMapper.CodecMaskHevc10Bit |
+                StreamViewportMapper.CodecMaskHevc444);
+            Equal("本机解码支持：H.264 / HEVC（10-bit · 4:4:4）", capSummary);
+            Equal((2560, 1440), StreamViewportMapper.NormalizeEvenResolution(2561, 1441));
+            Equal((640, 480), StreamViewportMapper.NormalizeEvenResolution(100, 100));
         }),
     ];
 

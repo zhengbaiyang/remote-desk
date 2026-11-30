@@ -199,8 +199,8 @@ public partial class RemoteOverlayWindow : Window
         HudRttText.Text = stats.RttMs > 0
             ? $" · RTT {stats.RttMs.ToString(CultureInfo.InvariantCulture)} ms"
             : " · RTT --";
-        var accel = stats.HwAccelerated != 0 ? "硬件解码" : "软件解码";
-        HudCodecText.Text = $" · {stats.CodecDisplayName} ({accel})";
+        var accel = stats.HwAccelerated != 0 ? "硬解" : "软解";
+        HudCodecText.Text = $" · {stats.CodecDisplayName} ({accel} · {stats.QualitySummaryTag})";
 
         var mbps = stats.BitrateKbps > 0 ? stats.BitrateKbps / 1000.0 : 0.0;
         var resText = stats.VideoWidth > 0 && stats.VideoHeight > 0

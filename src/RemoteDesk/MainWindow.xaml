@@ -840,6 +840,55 @@
                                                     </StackPanel>
                                                 </Grid>
                                             </Border>
+
+                                            <!-- Fine-grained Parameter Row 3: Color Range, 10-bit, 4:4:4 & CAS Sharpening -->
+                                            <Border Style="{StaticResource SubPanelCard}" Padding="14,10" Margin="0,10,0,0">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="16" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="16" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="20" />
+                                                        <ColumnDefinition Width="*" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                        <TextBlock Text="全色域 0-255" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,0,0,6" />
+                                                        <CheckBox x:Name="FullColorRangeToggle" Style="{StaticResource ModernToggleSwitch}"
+                                                                  Content="已开启" IsChecked="True"
+                                                                  ToolTip="使用 Full Range (0-255) 编码与色彩渲染，消除画面发灰"
+                                                                  Checked="ColorEnhanceChanged" Unchecked="ColorEnhanceChanged" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                        <TextBlock Text="10-bit / HDR" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,0,0,6" />
+                                                        <CheckBox x:Name="Enable10BitToggle" Style="{StaticResource ModernToggleSwitch}"
+                                                                  Content="已关闭" IsChecked="False"
+                                                                  ToolTip="优先协商 10-bit 色彩精度（支持 HDR 直通或色调映射）"
+                                                                  Checked="ColorEnhanceChanged" Unchecked="ColorEnhanceChanged" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="4" VerticalAlignment="Center">
+                                                        <TextBlock Text="真彩 4:4:4" FontSize="12" Foreground="{DynamicResource Muted}" Margin="0,0,0,6" />
+                                                        <CheckBox x:Name="EnableYuv444Toggle" Style="{StaticResource ModernToggleSwitch}"
+                                                                  Content="已关闭" IsChecked="False"
+                                                                  ToolTip="优先协商 YUV 4:4:4 无色度抽样，彩色文字与细节更锐利"
+                                                                  Checked="ColorEnhanceChanged" Unchecked="ColorEnhanceChanged" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="6" VerticalAlignment="Center">
+                                                        <DockPanel Margin="0,0,0,6">
+                                                            <TextBlock x:Name="SharpeningValueText" DockPanel.Dock="Right" Text="30%"
+                                                                       FontWeight="Bold" FontSize="13" Foreground="{DynamicResource Accent}" />
+                                                            <TextBlock Text="CAS 锐化 (0–100%)" FontSize="12" Foreground="{DynamicResource Muted}" />
+                                                        </DockPanel>
+                                                        <Slider x:Name="SharpeningSlider" Style="{StaticResource ModernSlider}"
+                                                                Minimum="0" Maximum="100" Value="30"
+                                                                TickFrequency="5" IsSnapToTickEnabled="True"
+                                                                ValueChanged="SharpeningSliderValueChanged"
+                                                                Thumb.DragStarted="SharpeningSliderDragStarted"
+                                                                Thumb.DragCompleted="SharpeningSliderDragCompleted" />
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>

@@ -422,7 +422,7 @@
                     BorderBrush="{StaticResource BorderSubtle}"
                     BorderThickness="1"
                     CornerRadius="14"
-                    Width="340"
+                    Width="368"
                     Padding="16">
                 <Border.Effect>
                     <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="4" Opacity="0.35" />
@@ -482,13 +482,13 @@
                         <Slider x:Name="PopupBitrateSlider"
                                 Style="{StaticResource GraphiteSlider}"
                                 Minimum="4"
-                                Maximum="120"
+                                Maximum="150"
                                 TickFrequency="1"
                                 IsSnapToTickEnabled="True"
                                 ValueChanged="PopupBitrateSliderChanged" />
                     </StackPanel>
 
-                    <Grid Margin="0,0,0,12">
+                    <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -510,6 +510,50 @@
                                   Margin="0,0,0,6"
                                   IsChecked="True" />
                     </Grid>
+
+                    <Border Background="#12FFFFFF"
+                            BorderBrush="#1AFFFFFF"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="10,8"
+                            Margin="0,0,0,10">
+                        <StackPanel>
+                            <UniformGrid Columns="3" Margin="0,0,0,8">
+                                <CheckBox x:Name="PopupFullRangeCheck"
+                                          Content="全色域 0-255"
+                                          Foreground="{StaticResource TextPrimary}"
+                                          FontSize="11.5"
+                                          IsChecked="True"
+                                          ToolTip="启用 Full Range (0-255) 编码与渲染，消除灰雾感" />
+                                <CheckBox x:Name="Popup10BitCheck"
+                                          Content="10-bit / HDR"
+                                          Foreground="{StaticResource TextPrimary}"
+                                          FontSize="11.5"
+                                          ToolTip="优先协商 10-bit (Main10/P010) 色彩精度，支持 HDR 直通或色调映射" />
+                                <CheckBox x:Name="PopupYuv444Check"
+                                          Content="真彩 4:4:4"
+                                          Foreground="{StaticResource TextPrimary}"
+                                          FontSize="11.5"
+                                          ToolTip="优先协商 YUV 4:4:4 无色度抽样，彩色文字与代码边缘零模糊" />
+                            </UniformGrid>
+                            <DockPanel Margin="0,0,0,3">
+                                <TextBlock Text="CAS 清晰度锐化 (实时生效)" FontSize="11" Foreground="{StaticResource TextMuted}" />
+                                <TextBlock x:Name="PopupSharpeningValueText"
+                                           Text="30%"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource AccentBrush}"
+                                           HorizontalAlignment="Right" />
+                            </DockPanel>
+                            <Slider x:Name="PopupSharpeningSlider"
+                                    Style="{StaticResource GraphiteSlider}"
+                                    Minimum="0"
+                                    Maximum="100"
+                                    TickFrequency="5"
+                                    IsSnapToTickEnabled="True"
+                                    ValueChanged="PopupSharpeningSliderChanged" />
+                        </StackPanel>
+                    </Border>
 
                     <CheckBox x:Name="PopupAutoMatchResCheck"
                               Content="自动匹配远程分辨率并在断开后还原"

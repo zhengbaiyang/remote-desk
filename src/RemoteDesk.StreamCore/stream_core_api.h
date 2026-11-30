@@ -12,10 +12,15 @@
 extern "C" {
 #endif
 
-// Codec capability mask bits (matches Moonlight VIDEO_FORMAT_MASK_*)
-#define RD_CODEC_H264 0x01u
-#define RD_CODEC_HEVC 0x02u
-#define RD_CODEC_AV1  0x04u
+// Codec capability mask bits (matches Moonlight VIDEO_FORMAT_MASK_* for base 8-bit 4:2:0)
+#define RD_CODEC_H264       0x0001u
+#define RD_CODEC_HEVC       0x0002u
+#define RD_CODEC_AV1        0x0004u
+#define RD_CODEC_HEVC_10BIT 0x0010u
+#define RD_CODEC_AV1_10BIT  0x0020u
+#define RD_CODEC_H264_444   0x0040u
+#define RD_CODEC_HEVC_444   0x0080u
+#define RD_CODEC_AV1_444    0x0100u
 
 // Requested preferred codec
 #define RD_PREF_CODEC_AUTO 0
@@ -65,6 +70,11 @@ typedef struct _RdStreamConfig {
 
     unsigned char remote_input_aes_key[16];
     unsigned char remote_input_aes_iv[16];
+
+    int full_color_range;   // 1 = Full (0-255), 0 = Limited (16-235)
+    int enable_10bit;       // 1 = advertise 10-bit (Main10/HDR) when locally supported
+    int enable_yuv444;      // 1 = advertise YUV 4:4:4 when locally supported
+    int sharpening_percent; // 0..100 CAS sharpening strength
 } RdStreamConfig;
 
 typedef struct _RdStreamStats {
@@ -77,8 +87,13 @@ typedef struct _RdStreamStats {
     uint32_t dropped_frames;
     int video_width;
     int video_height;
-    int active_codec;     // RD_PREF_CODEC_H264 / HEVC / AV1
-    int hw_accelerated;   // 1 if D3D11 DXVA hardware MFT active
+    int active_codec;       // RD_PREF_CODEC_H264 / HEVC / AV1
+    int hw_accelerated;     // 1 if D3D11 DXVA hardware MFT active
+    int active_bit_depth;   // 8 or 10
+    int active_chroma_444;  // 1 if YUV 4:4:4 negotiated, else 0
+    int active_full_range;  // 1 if Full Range, else 0
+    int active_hdr;         // 1 if host HDR (Rec.2020 PQ) active
+    int renderer_shader;    // 1 if HLSL pixel shader renderer active, 0 if VideoProcessor fallback
 } RdStreamStats;
 
 typedef void(__cdecl* RdStageCallback)(int stage, const char* stage_name);
@@ -100,6 +115,7 @@ RD_API int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamC
 RD_API void __cdecl rd_stream_stop(void);
 RD_API void __cdecl rd_stream_resize(int width, int height);
 RD_API void __cdecl rd_stream_set_audio_muted(int muted);
+RD_API void __cdecl rd_stream_set_sharpening(int sharpening_percent);
 
 RD_API int __cdecl rd_input_mouse_position(short x, short y, short ref_width, short ref_height);
 RD_API int __cdecl rd_input_mouse_move(short dx, short dy);

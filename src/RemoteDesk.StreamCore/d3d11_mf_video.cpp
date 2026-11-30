@@ -2,7 +2,9 @@
 
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -28,6 +30,175 @@ static const GUID kMfLowLatency = { 0x9c27891a, 0xed7a, 0x40e1, { 0x88, 0xe8, 0x
 static const GUID kMfTransformAsync = { 0xf81a699a, 0x649a, 0x497d, { 0x8c, 0x73, 0x29, 0xf8, 0xfe, 0xd6, 0xad, 0x7a } };
 static const GUID kMfTransformAsyncUnlock = { 0xe5666d6b, 0x3422, 0x4eb6, { 0xa4, 0x21, 0xda, 0x7d, 0xb1, 0xf8, 0xe2, 0x07 } };
 
+static const char* kVideoVertexShaderHlsl = R"HLSL(
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 grid = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(grid * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = grid;
+    return o;
+}
+)HLSL";
+
+static const char* kVideoPixelShaderHlsl = R"HLSL(
+Texture2D texY  : register(t0);
+Texture2D texUV : register(t1);
+SamplerState samLinear : register(s0);
+
+cbuffer Params : register(b0) {
+    float2 texScale;
+    float2 invTexSize;
+    int formatMode;   // 0=NV12, 1=P010, 2=AYUV, 3=Y410
+    int fullRange;    // 1=Full (0-255), 0=Limited (16-235)
+    int colorSpace;   // 0=Rec601, 1=Rec709, 2=Rec2020
+    int hdrMode;      // 0=SDR, 1=HDR10 passthrough, 2=HDR10->SDR tonemap
+    float sharpness;  // 0..1
+    float is10Bit;    // 1.0 for P010/Y410, 0.0 for NV12/AYUV
+    float2 _pad;
+};
+
+float3 HdrPqToLinear(float3 pq) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(pq, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1);
+}
+
+float3 LinearToSrgb(float3 c) {
+    c = saturate(c);
+    float3 lo = 12.92 * c;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 AcesFilm(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
+float3 SampleRgb(float2 rawUv) {
+    float2 maxUv = max(texScale - 0.5 * invTexSize, 0.5 * invTexSize);
+    float2 uv = clamp(rawUv, 0.5 * invTexSize, maxUv);
+
+    float y = 0.0;
+    float cb = 0.5;
+    float cr = 0.5;
+
+    if (formatMode == 0 || formatMode == 1) {
+        y = texY.SampleLevel(samLinear, uv, 0).r;
+        float2 uvSample = texUV.SampleLevel(samLinear, uv, 0).rg;
+        cb = uvSample.x;
+        cr = uvSample.y;
+    } else if (formatMode == 2) {
+        // DXGI_FORMAT_AYUV -> R8G8B8A8_UNORM: r=V, g=U, b=Y
+        float4 ayuv = texY.SampleLevel(samLinear, uv, 0);
+        y = ayuv.b;
+        cb = ayuv.g;
+        cr = ayuv.r;
+    } else {
+        // DXGI_FORMAT_Y410 -> R10G10B10A2_UNORM: r=U, g=Y, b=V
+        float4 y410 = texY.SampleLevel(samLinear, uv, 0);
+        y = y410.g;
+        cb = y410.r;
+        cr = y410.b;
+    }
+
+    if (fullRange != 0) {
+        float mid = (is10Bit >= 0.5) ? (512.0 / 1023.0) : (128.0 / 255.0);
+        cb -= mid;
+        cr -= mid;
+    } else {
+        if (is10Bit >= 0.5) {
+            y = (y - 64.0 / 1023.0) * (1023.0 / 876.0);
+            cb = (cb - 512.0 / 1023.0) * (1023.0 / 896.0);
+            cr = (cr - 512.0 / 1023.0) * (1023.0 / 896.0);
+        } else {
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            cb = (cb - 128.0 / 255.0) * (255.0 / 224.0);
+            cr = (cr - 128.0 / 255.0) * (255.0 / 224.0);
+        }
+    }
+
+    float3 rgb;
+    if (colorSpace == 0) {
+        // Rec.601
+        rgb.r = y + 1.402 * cr;
+        rgb.g = y - 0.344136 * cb - 0.714136 * cr;
+        rgb.b = y + 1.772 * cb;
+    } else if (colorSpace == 2) {
+        // Rec.2020
+        rgb.r = y + 1.4746 * cr;
+        rgb.g = y - 0.164553 * cb - 0.571353 * cr;
+        rgb.b = y + 1.8814 * cb;
+    } else {
+        // Rec.709
+        rgb.r = y + 1.5748 * cr;
+        rgb.g = y - 0.187324 * cb - 0.468124 * cr;
+        rgb.b = y + 1.8556 * cb;
+    }
+    rgb = saturate(rgb);
+
+    if (hdrMode == 2) {
+        float3 lin2020 = HdrPqToLinear(rgb) * 40.0; // ~250 nits reference white
+        float3 lin709;
+        lin709.r =  1.660491 * lin2020.r - 0.587641 * lin2020.g - 0.072850 * lin2020.b;
+        lin709.g = -0.124550 * lin2020.r + 1.132900 * lin2020.g - 0.008349 * lin2020.b;
+        lin709.b = -0.018151 * lin2020.r - 0.100579 * lin2020.g + 1.118730 * lin2020.b;
+        rgb = LinearToSrgb(AcesFilm(max(lin709, 0.0)));
+    }
+    return rgb;
+}
+
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 baseUv = uv * texScale;
+    float3 c = SampleRgb(baseUv);
+
+    if (sharpness > 0.001) {
+        float3 n = SampleRgb(baseUv + float2(0.0, -invTexSize.y));
+        float3 s = SampleRgb(baseUv + float2(0.0,  invTexSize.y));
+        float3 w = SampleRgb(baseUv + float2(-invTexSize.x, 0.0));
+        float3 e = SampleRgb(baseUv + float2( invTexSize.x, 0.0));
+
+        float3 mn = min(c, min(min(n, s), min(w, e)));
+        float3 mx = max(c, max(max(n, s), max(w, e)));
+
+        float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float3 peak = -lerp(0.0, 0.18, saturate(sharpness));
+        float3 weight = amp * peak;
+
+        c = saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight));
+    }
+
+    return float4(c, 1.0);
+}
+)HLSL";
+
+struct ShaderParamsCB {
+    float texScaleX;
+    float texScaleY;
+    float invTexW;
+    float invTexH;
+    int formatMode;
+    int fullRange;
+    int colorSpace;
+    int hdrMode;
+    float sharpness;
+    float is10Bit;
+    float pad0;
+    float pad1;
+};
+
+static_assert(sizeof(ShaderParamsCB) == 48, "ShaderParamsCB must be 16-byte aligned");
+
 struct VideoState {
     std::mutex mutex;
     HWND hwnd = nullptr;
@@ -38,11 +209,21 @@ struct VideoState {
     int redrawRate = 60;
     int videoFormat = VIDEO_FORMAT_H264;
     bool preferHw = true;
+    bool fullColorRange = true;
+    std::atomic<int> sharpeningPercent{ 30 };
+    int activeColorSpace = COLORSPACE_REC_709;
+    bool hdrActive = false;
+    bool displaySupportsHdr = false;
+    bool swapChain10Bit = false;
     bool hwAccelerated = false;
     bool isAsyncMft = false;
     bool mfStarted = false;
     bool comInited = false;
     bool streamStarted = false;
+    bool shaderReady = false;
+    bool usingShaderRenderer = false;
+    GUID outputSubtype = MFVideoFormat_NV12;
+    DXGI_COLOR_SPACE_TYPE currentSwapChainColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     std::atomic<bool> stopping{ false };
 
     ComPtr<ID3D11Device> d3dDevice;
@@ -53,9 +234,28 @@ struct VideoState {
     ComPtr<ID3D11VideoContext> videoContext;
     ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
     ComPtr<ID3D11VideoProcessor> videoProcessor;
-    ComPtr<ID3D11Texture2D> cpuUploadNv12;
+
+    // Embedded HLSL shader resources
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11SamplerState> linearSampler;
+    ComPtr<ID3D11Buffer> psConstBuf;
+    ComPtr<ID3D11Texture2D> shaderStagingTex;
+    DXGI_FORMAT shaderStagingFmt = DXGI_FORMAT_UNKNOWN;
+    UINT shaderStagingW = 0;
+    UINT shaderStagingH = 0;
+    ComPtr<ID3D11ShaderResourceView> cachedSrvY;
+    ComPtr<ID3D11ShaderResourceView> cachedSrvUV;
+    ID3D11Texture2D* cachedSrvTexPtr = nullptr;
+    UINT cachedSrvSubIdx = UINT_MAX;
+    DXGI_FORMAT cachedSrvFmt = DXGI_FORMAT_UNKNOWN;
+
+    // CPU upload fallback texture (software MFT)
+    ComPtr<ID3D11Texture2D> cpuUploadTex;
+    DXGI_FORMAT cpuUploadFmt = DXGI_FORMAT_UNKNOWN;
     UINT cpuUploadW = 0;
     UINT cpuUploadH = 0;
+    std::vector<uint8_t> cpuUploadBuffer;
 
     ComPtr<IMFDXGIDeviceManager> dxgiManager;
     UINT dxgiResetToken = 0;
@@ -63,7 +263,6 @@ struct VideoState {
     ComPtr<IMFMediaEventGenerator> eventGen;
 
     std::vector<uint8_t> stagingNal;
-    std::vector<uint8_t> cpuNv12Buffer;
 
     // Telemetry
     std::atomic<uint64_t> rxFramesInWindow{ 0 };
@@ -79,6 +278,18 @@ struct VideoState {
 
 VideoState g_video;
 
+void ResetRenderCaches(VideoState& s) {
+    s.cachedSrvY.Reset();
+    s.cachedSrvUV.Reset();
+    s.cachedSrvTexPtr = nullptr;
+    s.cachedSrvSubIdx = UINT_MAX;
+    s.cachedSrvFmt = DXGI_FORMAT_UNKNOWN;
+    s.shaderStagingTex.Reset();
+    s.shaderStagingFmt = DXGI_FORMAT_UNKNOWN;
+    s.shaderStagingW = 0;
+    s.shaderStagingH = 0;
+}
+
 GUID FormatToMfSubtype(int videoFormat) {
     if (videoFormat & VIDEO_FORMAT_MASK_AV1) return MFVideoFormat_AV1;
     if (videoFormat & VIDEO_FORMAT_MASK_H265) return MFVideoFormat_HEVC;
@@ -91,9 +302,9 @@ int FormatToPrefCodec(int videoFormat) {
     return RD_PREF_CODEC_H264;
 }
 
-bool ProbeMftForSubtype(const GUID& subtype) {
-    MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, subtype };
-    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, MFVideoFormat_NV12 };
+bool ProbeMftForSubtype(const GUID& inSubtype, const GUID& outSubtype) {
+    MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, inSubtype };
+    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, outSubtype };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
     UINT32 flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
@@ -108,8 +319,113 @@ bool ProbeMftForSubtype(const GUID& subtype) {
     return true;
 }
 
+void DetectDisplayHdrSupport(VideoState& s) {
+    s.displaySupportsHdr = false;
+    if (!s.swapChain) {
+        return;
+    }
+    ComPtr<IDXGIOutput> output;
+    if (FAILED(s.swapChain->GetContainingOutput(&output)) || !output) {
+        return;
+    }
+    ComPtr<IDXGIOutput6> output6;
+    if (SUCCEEDED(output.As(&output6)) && output6) {
+        DXGI_OUTPUT_DESC1 desc1{};
+        if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            s.displaySupportsHdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        }
+    }
+}
+
+void ApplySwapChainColorSpace(VideoState& s) {
+    if (!s.swapChain) {
+        return;
+    }
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(s.swapChain.As(&sc3)) || !sc3) {
+        return;
+    }
+    DXGI_COLOR_SPACE_TYPE target = (s.swapChain10Bit && s.hdrActive && s.displaySupportsHdr)
+        ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support = 0;
+    if (SUCCEEDED(sc3->CheckColorSpaceSupport(target, &support)) &&
+        (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+        if (SUCCEEDED(sc3->SetColorSpace1(target))) {
+            s.currentSwapChainColorSpace = target;
+        }
+    }
+}
+
+bool InitShaderPipeline(VideoState& s) {
+    s.shaderReady = false;
+    if (!s.d3dDevice) {
+        return false;
+    }
+
+    ComPtr<ID3DBlob> vsBlob;
+    ComPtr<ID3DBlob> psBlob;
+    ComPtr<ID3DBlob> errBlob;
+
+    UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    HRESULT hr = D3DCompile(
+        kVideoVertexShaderHlsl, std::strlen(kVideoVertexShaderHlsl),
+        nullptr, nullptr, nullptr, "main", "vs_5_0", compileFlags, 0, &vsBlob, &errBlob);
+    if (FAILED(hr)) {
+        errBlob.Reset();
+        hr = D3DCompile(
+            kVideoVertexShaderHlsl, std::strlen(kVideoVertexShaderHlsl),
+            nullptr, nullptr, nullptr, "main", "vs_4_0", compileFlags, 0, &vsBlob, &errBlob);
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+
+    errBlob.Reset();
+    hr = D3DCompile(
+        kVideoPixelShaderHlsl, std::strlen(kVideoPixelShaderHlsl),
+        nullptr, nullptr, nullptr, "main", "ps_5_0", compileFlags, 0, &psBlob, &errBlob);
+    if (FAILED(hr)) {
+        errBlob.Reset();
+        hr = D3DCompile(
+            kVideoPixelShaderHlsl, std::strlen(kVideoPixelShaderHlsl),
+            nullptr, nullptr, nullptr, "main", "ps_4_0", compileFlags, 0, &psBlob, &errBlob);
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+
+    if (FAILED(s.d3dDevice->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &s.vs)) ||
+        FAILED(s.d3dDevice->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &s.ps))) {
+        return false;
+    }
+
+    D3D11_SAMPLER_DESC sampDesc{};
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(s.d3dDevice->CreateSamplerState(&sampDesc, &s.linearSampler))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbDesc{};
+    cbDesc.ByteWidth = sizeof(ShaderParamsCB);
+    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(s.d3dDevice->CreateBuffer(&cbDesc, nullptr, &s.psConstBuf))) {
+        return false;
+    }
+
+    s.shaderReady = true;
+    return true;
+}
+
 bool CreateBackBufferAndVp(VideoState& s) {
     s.backBufferRtv.Reset();
+    ResetRenderCaches(s);
+
     ComPtr<ID3D11Texture2D> backBuffer;
     if (FAILED(s.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
         return false;
@@ -121,21 +437,22 @@ bool CreateBackBufferAndVp(VideoState& s) {
     s.vpEnum.Reset();
     s.videoProcessor.Reset();
 
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
-    desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    desc.InputWidth = static_cast<UINT>((std::max)(16, s.streamW));
-    desc.InputHeight = static_cast<UINT>((std::max)(16, s.streamH));
-    desc.OutputWidth = static_cast<UINT>((std::max)(16, s.viewportW));
-    desc.OutputHeight = static_cast<UINT>((std::max)(16, s.viewportH));
-    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    if (s.videoDevice && s.videoContext) {
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        desc.InputWidth = static_cast<UINT>((std::max)(16, s.streamW));
+        desc.InputHeight = static_cast<UINT>((std::max)(16, s.streamH));
+        desc.OutputWidth = static_cast<UINT>((std::max)(16, s.viewportW));
+        desc.OutputHeight = static_cast<UINT>((std::max)(16, s.viewportH));
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
-    if (FAILED(s.videoDevice->CreateVideoProcessorEnumerator(&desc, &s.vpEnum))) {
-        return false;
-    }
-    if (FAILED(s.videoDevice->CreateVideoProcessor(s.vpEnum.Get(), 0, &s.videoProcessor))) {
-        return false;
+        if (SUCCEEDED(s.videoDevice->CreateVideoProcessorEnumerator(&desc, &s.vpEnum))) {
+            s.videoDevice->CreateVideoProcessor(s.vpEnum.Get(), 0, &s.videoProcessor);
+        }
     }
 
+    DetectDisplayHdrSupport(s);
+    ApplySwapChainColorSpace(s);
     return true;
 }
 
@@ -182,9 +499,9 @@ bool InitD3D11(VideoState& s, HWND hwnd, int viewportW, int viewportH) {
         mt->SetMultithreadProtected(TRUE);
     }
 
-    if (FAILED(s.d3dDevice.As(&s.videoDevice)) || FAILED(s.d3dContext.As(&s.videoContext))) {
-        return false;
-    }
+    // VideoDevice/Context are optional when using the HLSL shader pipeline, so don't fail InitD3D11 if unavailable.
+    s.d3dDevice.As(&s.videoDevice);
+    s.d3dContext.As(&s.videoContext);
 
     ComPtr<IDXGIDevice> dxgiDevice;
     ComPtr<IDXGIAdapter> adapter;
@@ -195,20 +512,39 @@ bool InitD3D11(VideoState& s, HWND hwnd, int viewportW, int viewportH) {
         return false;
     }
 
-    DXGI_SWAP_CHAIN_DESC1 scDesc{};
-    scDesc.Width = static_cast<UINT>(s.viewportW);
-    scDesc.Height = static_cast<UINT>(s.viewportH);
-    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scDesc.SampleDesc.Count = 1;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scDesc.Scaling = DXGI_SCALING_STRETCH;
-    scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    auto tryCreateSwapChain = [&](DXGI_FORMAT fmt, DXGI_SCALING scaling) -> bool {
+        DXGI_SWAP_CHAIN_DESC1 scDesc{};
+        scDesc.Width = static_cast<UINT>(s.viewportW);
+        scDesc.Height = static_cast<UINT>(s.viewportH);
+        scDesc.Format = fmt;
+        scDesc.SampleDesc.Count = 1;
+        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scDesc.BufferCount = 2;
+        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scDesc.Scaling = scaling;
+        scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        return SUCCEEDED(factory->CreateSwapChainForHwnd(s.d3dDevice.Get(), hwnd, &scDesc, nullptr, nullptr, &s.swapChain));
+    };
 
-    if (FAILED(factory->CreateSwapChainForHwnd(s.d3dDevice.Get(), hwnd, &scDesc, nullptr, nullptr, &s.swapChain))) {
+    bool scCreated = false;
+    s.swapChain10Bit = false;
+    if (s.videoFormat & VIDEO_FORMAT_MASK_10BIT) {
+        if (tryCreateSwapChain(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SCALING_NONE) ||
+            tryCreateSwapChain(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SCALING_STRETCH)) {
+            scCreated = true;
+            s.swapChain10Bit = true;
+        }
+    }
+    if (!scCreated) {
+        if (tryCreateSwapChain(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SCALING_NONE) ||
+            tryCreateSwapChain(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SCALING_STRETCH)) {
+            scCreated = true;
+        }
+    }
+    if (!scCreated) {
         return false;
     }
+
     factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
     if (FAILED(MFCreateDXGIDeviceManager(&s.dxgiResetToken, &s.dxgiManager))) {
@@ -218,32 +554,60 @@ bool InitD3D11(VideoState& s, HWND hwnd, int viewportW, int viewportH) {
         return false;
     }
 
+    InitShaderPipeline(s);
     return CreateBackBufferAndVp(s);
 }
 
-bool SelectNv12OutputType(IMFTransform* mft) {
+std::vector<GUID> BuildDesiredOutputSubtypes(int videoFormat) {
+    const bool want444 = (videoFormat & VIDEO_FORMAT_MASK_YUV444) != 0;
+    const bool want10 = (videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
+
+    std::vector<GUID> list;
+    if (want444 && want10) {
+        list = { MFVideoFormat_Y410, MFVideoFormat_AYUV, MFVideoFormat_P010, MFVideoFormat_NV12 };
+    } else if (want444) {
+        list = { MFVideoFormat_AYUV, MFVideoFormat_Y410, MFVideoFormat_NV12 };
+    } else if (want10) {
+        list = { MFVideoFormat_P010, MFVideoFormat_NV12 };
+    } else {
+        list = { MFVideoFormat_NV12 };
+    }
+    return list;
+}
+
+bool SelectDecoderOutputType(IMFTransform* mft, int videoFormat, GUID& chosenSubtype) {
+    auto desired = BuildDesiredOutputSubtypes(videoFormat);
+
+    std::vector<ComPtr<IMFMediaType>> available;
     for (DWORD i = 0; ; ++i) {
         ComPtr<IMFMediaType> outType;
         HRESULT hr = mft->GetOutputAvailableType(0, i, &outType);
         if (hr == MF_E_NO_MORE_TYPES || FAILED(hr)) {
             break;
         }
-        GUID subtype{};
-        if (SUCCEEDED(outType->GetGUID(MF_MT_SUBTYPE, &subtype)) && IsEqualGUID(subtype, MFVideoFormat_NV12)) {
-            if (SUCCEEDED(mft->SetOutputType(0, outType.Get(), 0))) {
-                return true;
+        available.push_back(outType);
+    }
+
+    for (const GUID& pref : desired) {
+        for (const auto& outType : available) {
+            GUID subtype{};
+            if (SUCCEEDED(outType->GetGUID(MF_MT_SUBTYPE, &subtype)) && IsEqualGUID(subtype, pref)) {
+                if (SUCCEEDED(mft->SetOutputType(0, outType.Get(), 0))) {
+                    chosenSubtype = pref;
+                    return true;
+                }
             }
         }
     }
     return false;
 }
 
-bool TryCreateDecoderMft(VideoState& s, const GUID& subtype, UINT32 flags, bool attachDxgi) {
+bool TryCreateDecoderMft(VideoState& s, const GUID& subtype, const GUID* enumOutSubtype, UINT32 flags, bool attachDxgi) {
     MFT_REGISTER_TYPE_INFO inInfo{ MFMediaType_Video, subtype };
-    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO outInfo{ MFMediaType_Video, enumOutSubtype ? *enumOutSubtype : MFVideoFormat_NV12 };
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &inInfo, &outInfo, &activates, &count)) || count == 0) {
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &inInfo, enumOutSubtype ? &outInfo : nullptr, &activates, &count)) || count == 0) {
         return false;
     }
 
@@ -286,12 +650,18 @@ bool TryCreateDecoderMft(VideoState& s, const GUID& subtype, UINT32 flags, bool 
             inputType->SetGUID(MF_MT_SUBTYPE, subtype);
             MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(s.streamW), static_cast<UINT32>(s.streamH));
             MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(s.redrawRate), 1);
+            inputType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            inputType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, s.fullColorRange ? MFNominalRange_0_255 : MFNominalRange_16_235);
+            inputType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            inputType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
 
-            if (SUCCEEDED(candidate->SetInputType(0, inputType.Get(), 0)) && SelectNv12OutputType(candidate.Get())) {
+            GUID chosenOut = MFVideoFormat_NV12;
+            if (SUCCEEDED(candidate->SetInputType(0, inputType.Get(), 0)) && SelectDecoderOutputType(candidate.Get(), s.videoFormat, chosenOut)) {
                 candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
                 candidate->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
                 s.decoder = candidate;
+                s.outputSubtype = chosenOut;
                 s.isAsyncMft = (isAsync != 0);
                 if (s.isAsyncMft) {
                     s.decoder.As(&s.eventGen);
@@ -315,18 +685,26 @@ bool TryCreateDecoderMft(VideoState& s, const GUID& subtype, UINT32 flags, bool 
 
 bool InitDecoder(VideoState& s) {
     GUID subtype = FormatToMfSubtype(s.videoFormat);
+    auto desiredOutputs = BuildDesiredOutputSubtypes(s.videoFormat);
+    const GUID* primaryOut = desiredOutputs.empty() ? nullptr : &desiredOutputs[0];
 
-    // Prefer synchronous MFT with D3D11VA hardware acceleration first, then async HW, then software fallback.
+    // Prefer synchronous MFT with D3D11VA hardware acceleration first, then async HW, then broader enum, then software fallback.
     if (s.preferHw) {
-        if (TryCreateDecoderMft(s, subtype, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
+        if (TryCreateDecoderMft(s, subtype, primaryOut, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
             return true;
         }
-        if (TryCreateDecoderMft(s, subtype, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
+        if (TryCreateDecoderMft(s, subtype, primaryOut, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
+            return true;
+        }
+        if (TryCreateDecoderMft(s, subtype, nullptr, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, true)) {
             return true;
         }
     }
 
-    return TryCreateDecoderMft(s, subtype, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, false);
+    if (TryCreateDecoderMft(s, subtype, primaryOut, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, false)) {
+        return true;
+    }
+    return TryCreateDecoderMft(s, subtype, nullptr, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, false);
 }
 
 void ComputeLetterboxRect(int hostW, int hostH, int videoW, int videoH, RECT& outRect) {
@@ -358,13 +736,175 @@ void ComputeLetterboxRect(int hostW, int hostH, int videoW, int videoH, RECT& ou
     outRect.bottom = offY + drawH;
 }
 
-bool RenderTextureToSwapChain(VideoState& s, ID3D11Texture2D* srcTex, UINT subresourceIdx) {
-    if (!s.swapChain || !s.backBufferRtv || !s.videoDevice || !s.videoContext || !s.videoProcessor) {
+bool GetShaderFormatInfo(DXGI_FORMAT dxgiFmt, int& formatMode, DXGI_FORMAT& srvY, DXGI_FORMAT& srvUV, bool& is10Bit) {
+    switch (dxgiFmt) {
+        case DXGI_FORMAT_NV12:
+            formatMode = 0;
+            srvY = DXGI_FORMAT_R8_UNORM;
+            srvUV = DXGI_FORMAT_R8G8_UNORM;
+            is10Bit = false;
+            return true;
+        case DXGI_FORMAT_P010:
+            formatMode = 1;
+            srvY = DXGI_FORMAT_R16_UNORM;
+            srvUV = DXGI_FORMAT_R16G16_UNORM;
+            is10Bit = true;
+            return true;
+        case DXGI_FORMAT_AYUV:
+            formatMode = 2;
+            srvY = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srvUV = DXGI_FORMAT_UNKNOWN;
+            is10Bit = false;
+            return true;
+        case DXGI_FORMAT_Y410:
+            formatMode = 3;
+            srvY = DXGI_FORMAT_R10G10B10A2_UNORM;
+            srvUV = DXGI_FORMAT_UNKNOWN;
+            is10Bit = true;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool RenderWithShader(VideoState& s, ID3D11Texture2D* srcTex, const D3D11_TEXTURE2D_DESC& srcDesc, UINT subresourceIdx) {
+    if (!s.shaderReady || !s.swapChain || !s.backBufferRtv || !s.vs || !s.ps || !s.linearSampler || !s.psConstBuf) {
         return false;
     }
 
-    D3D11_TEXTURE2D_DESC srcDesc{};
-    srcTex->GetDesc(&srcDesc);
+    int formatMode = 0;
+    DXGI_FORMAT srvYFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT srvUVFmt = DXGI_FORMAT_UNKNOWN;
+    bool is10Bit = false;
+    if (!GetShaderFormatInfo(srcDesc.Format, formatMode, srvYFmt, srvUVFmt, is10Bit)) {
+        return false;
+    }
+
+    ID3D11Texture2D* sampleTex = srcTex;
+    UINT sampleSub = subresourceIdx;
+
+    if ((srcDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 || srcDesc.ArraySize > 1) {
+        if (!s.shaderStagingTex ||
+            s.shaderStagingFmt != srcDesc.Format ||
+            s.shaderStagingW != srcDesc.Width ||
+            s.shaderStagingH != srcDesc.Height) {
+            s.shaderStagingTex.Reset();
+            s.cachedSrvY.Reset();
+            s.cachedSrvUV.Reset();
+            s.cachedSrvTexPtr = nullptr;
+
+            D3D11_TEXTURE2D_DESC stDesc{};
+            stDesc.Width = srcDesc.Width;
+            stDesc.Height = srcDesc.Height;
+            stDesc.MipLevels = 1;
+            stDesc.ArraySize = 1;
+            stDesc.Format = srcDesc.Format;
+            stDesc.SampleDesc.Count = 1;
+            stDesc.Usage = D3D11_USAGE_DEFAULT;
+            stDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+            if (FAILED(s.d3dDevice->CreateTexture2D(&stDesc, nullptr, &s.shaderStagingTex))) {
+                return false;
+            }
+            s.shaderStagingFmt = srcDesc.Format;
+            s.shaderStagingW = srcDesc.Width;
+            s.shaderStagingH = srcDesc.Height;
+        }
+
+        s.d3dContext->CopySubresourceRegion(s.shaderStagingTex.Get(), 0, 0, 0, 0, srcTex, subresourceIdx, nullptr);
+        sampleTex = s.shaderStagingTex.Get();
+        sampleSub = 0;
+    }
+
+    if (s.cachedSrvTexPtr != sampleTex ||
+        s.cachedSrvSubIdx != sampleSub ||
+        s.cachedSrvFmt != srcDesc.Format ||
+        !s.cachedSrvY) {
+        s.cachedSrvY.Reset();
+        s.cachedSrvUV.Reset();
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc{};
+        yDesc.Format = srvYFmt;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        yDesc.Texture2D.MostDetailedMip = 0;
+        yDesc.Texture2D.MipLevels = 1;
+        if (FAILED(s.d3dDevice->CreateShaderResourceView(sampleTex, &yDesc, &s.cachedSrvY))) {
+            return false;
+        }
+
+        if (srvUVFmt != DXGI_FORMAT_UNKNOWN) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc{};
+            uvDesc.Format = srvUVFmt;
+            uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            uvDesc.Texture2D.MostDetailedMip = 0;
+            uvDesc.Texture2D.MipLevels = 1;
+            if (FAILED(s.d3dDevice->CreateShaderResourceView(sampleTex, &uvDesc, &s.cachedSrvUV))) {
+                s.cachedSrvY.Reset();
+                return false;
+            }
+        }
+
+        s.cachedSrvTexPtr = sampleTex;
+        s.cachedSrvSubIdx = sampleSub;
+        s.cachedSrvFmt = srcDesc.Format;
+    }
+
+    const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    ID3D11RenderTargetView* rtv = s.backBufferRtv.Get();
+    s.d3dContext->OMSetRenderTargets(1, &rtv, nullptr);
+    s.d3dContext->ClearRenderTargetView(rtv, clearColor);
+
+    RECT dstRect{};
+    ComputeLetterboxRect(s.viewportW, s.viewportH, s.streamW, s.streamH, dstRect);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<FLOAT>(dstRect.left);
+    vp.TopLeftY = static_cast<FLOAT>(dstRect.top);
+    vp.Width = static_cast<FLOAT>((std::max)(1L, dstRect.right - dstRect.left));
+    vp.Height = static_cast<FLOAT>((std::max)(1L, dstRect.bottom - dstRect.top));
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    s.d3dContext->RSSetViewports(1, &vp);
+
+    ShaderParamsCB cb{};
+    cb.texScaleX = static_cast<float>((std::min)(static_cast<UINT>(s.streamW), srcDesc.Width)) / static_cast<float>((std::max)(1u, srcDesc.Width));
+    cb.texScaleY = static_cast<float>((std::min)(static_cast<UINT>(s.streamH), srcDesc.Height)) / static_cast<float>((std::max)(1u, srcDesc.Height));
+    cb.invTexW = 1.0f / static_cast<float>((std::max)(1u, srcDesc.Width));
+    cb.invTexH = 1.0f / static_cast<float>((std::max)(1u, srcDesc.Height));
+    cb.formatMode = formatMode;
+    cb.fullRange = s.fullColorRange ? 1 : 0;
+    cb.colorSpace = s.hdrActive ? COLORSPACE_REC_2020 : s.activeColorSpace;
+    cb.hdrMode = s.hdrActive ? ((s.swapChain10Bit && s.displaySupportsHdr) ? 1 : 2) : 0;
+    cb.sharpness = static_cast<float>(std::clamp(s.sharpeningPercent.load(std::memory_order_relaxed), 0, 100)) / 100.0f;
+    cb.is10Bit = is10Bit ? 1.0f : 0.0f;
+    s.d3dContext->UpdateSubresource(s.psConstBuf.Get(), 0, nullptr, &cb, 0, 0);
+
+    ID3D11ShaderResourceView* srvs[2] = { s.cachedSrvY.Get(), s.cachedSrvUV.Get() };
+    ID3D11SamplerState* samplers[1] = { s.linearSampler.Get() };
+    ID3D11Buffer* cbs[1] = { s.psConstBuf.Get() };
+
+    s.d3dContext->IASetInputLayout(nullptr);
+    s.d3dContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s.d3dContext->VSSetShader(s.vs.Get(), nullptr, 0);
+    s.d3dContext->PSSetShader(s.ps.Get(), nullptr, 0);
+    s.d3dContext->PSSetConstantBuffers(0, 1, cbs);
+    s.d3dContext->PSSetShaderResources(0, 2, srvs);
+    s.d3dContext->PSSetSamplers(0, 1, samplers);
+
+    s.d3dContext->Draw(3, 0);
+
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+    s.d3dContext->PSSetShaderResources(0, 2, nullSrvs);
+
+    s.swapChain->Present(0, 0);
+    s.usingShaderRenderer = true;
+    return true;
+}
+
+bool RenderWithVideoProcessor(VideoState& s, ID3D11Texture2D* srcTex, const D3D11_TEXTURE2D_DESC& srcDesc, UINT subresourceIdx) {
+    if (!s.swapChain || !s.backBufferRtv || !s.videoDevice || !s.videoContext || !s.videoProcessor || !s.vpEnum) {
+        return false;
+    }
 
     ComPtr<ID3D11Texture2D> backBuffer;
     if (FAILED(s.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
@@ -391,6 +931,45 @@ bool RenderTextureToSwapChain(VideoState& s, ID3D11Texture2D* srcTex, UINT subre
         return false;
     }
 
+    // Disable driver auto-processing (prevents unwanted blur/denoise/auto-contrast)
+    s.videoContext->VideoProcessorSetStreamAutoProcessingMode(s.videoProcessor.Get(), 0, FALSE);
+
+    ComPtr<ID3D11VideoContext1> vc1;
+    if (SUCCEEDED(s.videoContext.As(&vc1)) && vc1) {
+        DXGI_COLOR_SPACE_TYPE inCs = DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709;
+        if (s.hdrActive) {
+            inCs = s.fullColorRange
+                ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020;
+        } else if (s.activeColorSpace == COLORSPACE_REC_601) {
+            inCs = s.fullColorRange
+                ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+        } else {
+            inCs = s.fullColorRange
+                ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+        }
+        vc1->VideoProcessorSetStreamColorSpace1(s.videoProcessor.Get(), 0, inCs);
+        vc1->VideoProcessorSetOutputColorSpace1(s.videoProcessor.Get(), s.currentSwapChainColorSpace);
+    } else {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE streamCs{};
+        streamCs.Usage = 0; // playback
+        streamCs.RGB_Range = 0;
+        streamCs.YCbCr_Matrix = (s.activeColorSpace == COLORSPACE_REC_601) ? 0 : 1; // 1 = BT.709
+        streamCs.YCbCr_xvYCC = 0;
+        streamCs.Nominal_Range = s.fullColorRange
+            ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+            : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        s.videoContext->VideoProcessorSetStreamColorSpace(s.videoProcessor.Get(), 0, &streamCs);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+        outCs.Usage = 0;
+        outCs.RGB_Range = 0; // Full 0-255 RGB output
+        outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        s.videoContext->VideoProcessorSetOutputColorSpace(s.videoProcessor.Get(), &outCs);
+    }
+
     const float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     s.d3dContext->ClearRenderTargetView(s.backBufferRtv.Get(), clearColor);
 
@@ -411,7 +990,41 @@ bool RenderTextureToSwapChain(VideoState& s, ID3D11Texture2D* srcTex, UINT subre
     }
 
     s.swapChain->Present(0, 0);
+    s.usingShaderRenderer = false;
     return true;
+}
+
+bool RenderTextureToSwapChain(VideoState& s, ID3D11Texture2D* srcTex, UINT subresourceIdx) {
+    if (!srcTex) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    srcTex->GetDesc(&srcDesc);
+
+    if (RenderWithShader(s, srcTex, srcDesc, subresourceIdx)) {
+        return true;
+    }
+    return RenderWithVideoProcessor(s, srcTex, srcDesc, subresourceIdx);
+}
+
+void GetCpuUploadLayout(const GUID& subtype, UINT texW, UINT texH, DXGI_FORMAT& outFmt, size_t& outTightRow, UINT& outTotalRows) {
+    if (IsEqualGUID(subtype, MFVideoFormat_P010)) {
+        outFmt = DXGI_FORMAT_P010;
+        outTightRow = static_cast<size_t>(texW) * 2;
+        outTotalRows = texH + texH / 2;
+    } else if (IsEqualGUID(subtype, MFVideoFormat_AYUV)) {
+        outFmt = DXGI_FORMAT_AYUV;
+        outTightRow = static_cast<size_t>(texW) * 4;
+        outTotalRows = texH;
+    } else if (IsEqualGUID(subtype, MFVideoFormat_Y410)) {
+        outFmt = DXGI_FORMAT_Y410;
+        outTightRow = static_cast<size_t>(texW) * 4;
+        outTotalRows = texH;
+    } else {
+        outFmt = DXGI_FORMAT_NV12;
+        outTightRow = texW;
+        outTotalRows = texH + texH / 2;
+    }
 }
 
 bool RenderOutputSample(VideoState& s, IMFSample* sample) {
@@ -433,36 +1046,45 @@ bool RenderOutputSample(VideoState& s, IMFSample* sample) {
     // CPU buffer upload fallback (software MFT)
     UINT texW = static_cast<UINT>((std::max)(16, (s.streamW + 1) & ~1));
     UINT texH = static_cast<UINT>((std::max)(16, (s.streamH + 1) & ~1));
-    if (!s.cpuUploadNv12 || s.cpuUploadW != texW || s.cpuUploadH != texH) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = texW;
-        td.Height = texH;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_NV12;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_DECODER;
-        if (FAILED(s.d3dDevice->CreateTexture2D(&td, nullptr, &s.cpuUploadNv12))) {
+    DXGI_FORMAT uploadFmt = DXGI_FORMAT_NV12;
+    size_t tightRow = 0;
+    UINT totalRows = 0;
+    GetCpuUploadLayout(s.outputSubtype, texW, texH, uploadFmt, tightRow, totalRows);
+
+    if (!s.cpuUploadTex || s.cpuUploadFmt != uploadFmt || s.cpuUploadW != texW || s.cpuUploadH != texH) {
+        s.cpuUploadTex.Reset();
+        auto tryCreateUpload = [&](UINT bindFlags) -> bool {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = texW;
+            td.Height = texH;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = uploadFmt;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = bindFlags;
+            return SUCCEEDED(s.d3dDevice->CreateTexture2D(&td, nullptr, &s.cpuUploadTex));
+        };
+        if (!tryCreateUpload(D3D11_BIND_SHADER_RESOURCE) &&
+            !tryCreateUpload(D3D11_BIND_DECODER) &&
+            !tryCreateUpload(0)) {
             return false;
         }
+        s.cpuUploadFmt = uploadFmt;
         s.cpuUploadW = texW;
         s.cpuUploadH = texH;
     }
 
-    size_t tightRow = texW;
-    size_t tightTotal = tightRow * texH * 3 / 2;
-    s.cpuNv12Buffer.resize(tightTotal);
+    size_t tightTotal = tightRow * totalRows;
+    s.cpuUploadBuffer.resize(tightTotal);
 
     ComPtr<IMF2DBuffer> buf2d;
     if (SUCCEEDED(mediaBuffer.As(&buf2d)) && buf2d) {
         BYTE* scan0 = nullptr;
         LONG pitch = 0;
         if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
-            // Y plane + interleaved UV plane (texH * 3 / 2 rows)
-            UINT totalRows = texH + texH / 2;
             for (UINT r = 0; r < totalRows; ++r) {
-                std::memcpy(s.cpuNv12Buffer.data() + r * tightRow, scan0 + static_cast<size_t>(r) * pitch, tightRow);
+                std::memcpy(s.cpuUploadBuffer.data() + r * tightRow, scan0 + static_cast<size_t>(r) * pitch, tightRow);
             }
             buf2d->Unlock2D();
         } else {
@@ -473,15 +1095,15 @@ bool RenderOutputSample(VideoState& s, IMFSample* sample) {
         DWORD maxLen = 0, curLen = 0;
         if (SUCCEEDED(mediaBuffer->Lock(&rawPtr, &maxLen, &curLen))) {
             size_t toCopy = (std::min)(tightTotal, static_cast<size_t>(curLen));
-            std::memcpy(s.cpuNv12Buffer.data(), rawPtr, toCopy);
+            std::memcpy(s.cpuUploadBuffer.data(), rawPtr, toCopy);
             mediaBuffer->Unlock();
         } else {
             return false;
         }
     }
 
-    s.d3dContext->UpdateSubresource(s.cpuUploadNv12.Get(), 0, nullptr, s.cpuNv12Buffer.data(), static_cast<UINT>(tightRow), 0);
-    return RenderTextureToSwapChain(s, s.cpuUploadNv12.Get(), 0);
+    s.d3dContext->UpdateSubresource(s.cpuUploadTex.Get(), 0, nullptr, s.cpuUploadBuffer.data(), static_cast<UINT>(tightRow), 0);
+    return RenderTextureToSwapChain(s, s.cpuUploadTex.Get(), 0);
 }
 
 bool DrainDecoderOutput(VideoState& s) {
@@ -496,8 +1118,9 @@ bool DrainDecoderOutput(VideoState& s) {
             if (FAILED(MFCreateSample(&callerSample))) {
                 break;
             }
+            DWORD fallbackSize = static_cast<DWORD>(s.streamW * s.streamH * 4);
             ComPtr<IMFMediaBuffer> mb;
-            if (FAILED(MFCreateMemoryBuffer(info.cbSize > 0 ? info.cbSize : static_cast<DWORD>(s.streamW * s.streamH * 3 / 2), &mb))) {
+            if (FAILED(MFCreateMemoryBuffer(info.cbSize > 0 ? info.cbSize : fallbackSize, &mb))) {
                 break;
             }
             callerSample->AddBuffer(mb.Get());
@@ -512,7 +1135,10 @@ bool DrainDecoderOutput(VideoState& s) {
         }
 
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            SelectNv12OutputType(s.decoder.Get());
+            GUID newSub = s.outputSubtype;
+            if (SelectDecoderOutputType(s.decoder.Get(), s.videoFormat, newSub)) {
+                s.outputSubtype = newSub;
+            }
             ComPtr<IMFMediaType> curOut;
             if (SUCCEEDED(s.decoder->GetOutputCurrentType(0, &curOut))) {
                 UINT32 w = 0, h = 0;
@@ -569,9 +1195,24 @@ uint32_t RdQuerySupportedVideoCodecs() {
 
     uint32_t mask = RD_CODEC_H264; // Always claim H.264 (inbox MS decoder available on Win10/11)
     if (SUCCEEDED(mfHr)) {
-        if (ProbeMftForSubtype(MFVideoFormat_H264)) mask |= RD_CODEC_H264;
-        if (ProbeMftForSubtype(MFVideoFormat_HEVC)) mask |= RD_CODEC_HEVC;
-        if (ProbeMftForSubtype(MFVideoFormat_AV1))  mask |= RD_CODEC_AV1;
+        if (ProbeMftForSubtype(MFVideoFormat_H264, MFVideoFormat_NV12)) mask |= RD_CODEC_H264;
+        if (ProbeMftForSubtype(MFVideoFormat_HEVC, MFVideoFormat_NV12)) mask |= RD_CODEC_HEVC;
+        if (ProbeMftForSubtype(MFVideoFormat_AV1,  MFVideoFormat_NV12)) mask |= RD_CODEC_AV1;
+
+        if (ProbeMftForSubtype(MFVideoFormat_HEVC, MFVideoFormat_P010)) mask |= RD_CODEC_HEVC_10BIT;
+        if (ProbeMftForSubtype(MFVideoFormat_AV1,  MFVideoFormat_P010)) mask |= RD_CODEC_AV1_10BIT;
+
+        if (ProbeMftForSubtype(MFVideoFormat_H264, MFVideoFormat_AYUV)) {
+            mask |= RD_CODEC_H264_444;
+        }
+        if (ProbeMftForSubtype(MFVideoFormat_HEVC, MFVideoFormat_AYUV) ||
+            ProbeMftForSubtype(MFVideoFormat_HEVC, MFVideoFormat_Y410)) {
+            mask |= RD_CODEC_HEVC_444;
+        }
+        if (ProbeMftForSubtype(MFVideoFormat_AV1, MFVideoFormat_AYUV) ||
+            ProbeMftForSubtype(MFVideoFormat_AV1, MFVideoFormat_Y410)) {
+            mask |= RD_CODEC_AV1_444;
+        }
         MFShutdown();
     }
     if (SUCCEEDED(comHr)) {
@@ -580,7 +1221,7 @@ uint32_t RdQuerySupportedVideoCodecs() {
     return mask;
 }
 
-int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, HWND hwnd, int viewportW, int viewportH, int hardwareDecode) {
+int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, HWND hwnd, int viewportW, int viewportH, int hardwareDecode, int fullColorRange, int sharpeningPercent) {
     std::lock_guard<std::mutex> lock(g_video.mutex);
     g_video.stopping.store(false);
     g_video.videoFormat = videoFormat;
@@ -588,6 +1229,12 @@ int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, HWND hw
     g_video.streamH = height;
     g_video.redrawRate = redrawRate > 0 ? redrawRate : 60;
     g_video.preferHw = (hardwareDecode != 0);
+    g_video.fullColorRange = (fullColorRange != 0);
+    g_video.sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
+    g_video.activeColorSpace = COLORSPACE_REC_709;
+    g_video.hdrActive = false;
+    g_video.usingShaderRenderer = false;
+    g_video.outputSubtype = MFVideoFormat_NV12;
     g_video.rxFramesInWindow.store(0);
     g_video.txFramesInWindow.store(0);
     g_video.bytesInWindow.store(0);
@@ -645,7 +1292,16 @@ void RdVideoCleanup() {
     g_video.eventGen.Reset();
     g_video.decoder.Reset();
     g_video.dxgiManager.Reset();
-    g_video.cpuUploadNv12.Reset();
+    ResetRenderCaches(g_video);
+    g_video.psConstBuf.Reset();
+    g_video.linearSampler.Reset();
+    g_video.ps.Reset();
+    g_video.vs.Reset();
+    g_video.shaderReady = false;
+    g_video.cpuUploadTex.Reset();
+    g_video.cpuUploadFmt = DXGI_FORMAT_UNKNOWN;
+    g_video.cpuUploadW = 0;
+    g_video.cpuUploadH = 0;
     g_video.videoProcessor.Reset();
     g_video.vpEnum.Reset();
     g_video.videoContext.Reset();
@@ -655,7 +1311,7 @@ void RdVideoCleanup() {
     g_video.d3dContext.Reset();
     g_video.d3dDevice.Reset();
     g_video.stagingNal.clear();
-    g_video.cpuNv12Buffer.clear();
+    g_video.cpuUploadBuffer.clear();
 
     if (g_video.mfStarted) {
         MFShutdown();
@@ -677,6 +1333,12 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     if (!g_video.decoder || g_video.stopping.load()) {
         return DR_OK;
     }
+
+    if (decodeUnit->hdrActive != g_video.hdrActive) {
+        g_video.hdrActive = decodeUnit->hdrActive;
+        ApplySwapChainColorSpace(g_video);
+    }
+    g_video.activeColorSpace = static_cast<int>(decodeUnit->colorspace);
 
     g_video.rxFramesInWindow.fetch_add(1, std::memory_order_relaxed);
     g_video.bytesInWindow.fetch_add(static_cast<uint64_t>(decodeUnit->fullLength), std::memory_order_relaxed);
@@ -760,6 +1422,10 @@ void RdVideoResize(int width, int height) {
     }
 }
 
+void RdVideoSetSharpening(int sharpeningPercent) {
+    g_video.sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
+}
+
 void RdVideoGetSnapshot(RdStreamStats* outStats) {
     if (!outStats) {
         return;
@@ -775,4 +1441,9 @@ void RdVideoGetSnapshot(RdStreamStats* outStats) {
     outStats->video_height = g_video.streamH;
     outStats->active_codec = FormatToPrefCodec(g_video.videoFormat);
     outStats->hw_accelerated = g_video.hwAccelerated ? 1 : 0;
+    outStats->active_bit_depth = (g_video.videoFormat & VIDEO_FORMAT_MASK_10BIT) ? 10 : 8;
+    outStats->active_chroma_444 = (g_video.videoFormat & VIDEO_FORMAT_MASK_YUV444) ? 1 : 0;
+    outStats->active_full_range = g_video.fullColorRange ? 1 : 0;
+    outStats->active_hdr = g_video.hdrActive ? 1 : 0;
+    outStats->renderer_shader = g_video.usingShaderRenderer ? 1 : 0;
 }

@@ -662,13 +662,22 @@ internal static class Milestone3Checks
                 Equal(true, unmanagedText.Contains("upnp = off", StringComparison.Ordinal));
                 Equal(true, unmanagedText.Contains("address_family = both", StringComparison.Ordinal));
                 Equal(false, unmanagedText.Contains("system_tray = disabled", StringComparison.Ordinal));
+                Equal(false, unmanagedText.Contains("nvenc_preset", StringComparison.Ordinal));
 
                 var managedConf = Path.Combine(dir, "managed.conf");
+                File.WriteAllText(managedConf, "nvenc_preset = 6\n");
                 SunshineManager.EnsureSafeLocalConfig(managedConf, isManagedInstall: true);
                 var managedText = File.ReadAllText(managedConf);
                 Equal(true, managedText.Contains("address_family = both", StringComparison.Ordinal));
                 Equal(true, managedText.Contains("system_tray = disabled", StringComparison.Ordinal));
                 Equal(true, managedText.Contains("notify_pre_releases = disabled", StringComparison.Ordinal));
+                // User-customized nvenc_preset must be preserved; missing quality keys are seeded.
+                Equal(true, managedText.Contains("nvenc_preset = 6", StringComparison.Ordinal));
+                Equal(false, managedText.Contains("nvenc_preset = 4", StringComparison.Ordinal));
+                Equal(true, managedText.Contains("nvenc_twopass = quarter_res", StringComparison.Ordinal));
+                Equal(true, managedText.Contains("nvenc_spatial_aq = enabled", StringComparison.Ordinal));
+                Equal(true, managedText.Contains("hevc_mode = 0", StringComparison.Ordinal));
+                Equal(true, managedText.Contains("av1_mode = 0", StringComparison.Ordinal));
                 Equal(true, SunshineManager.IsManagedSunshinePath(@"C:\Users\Alice\AppData\Local\RemoteDesk\engines\sunshine\sunshine.exe"));
                 Equal(false, SunshineManager.IsManagedSunshinePath(@"C:\Program Files\Sunshine\sunshine.exe"));
             }

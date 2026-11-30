@@ -88,6 +88,11 @@ internal static class SunshineManager
         {
             UpsertConfigKey(lines, "system_tray", "disabled");
             UpsertConfigKey(lines, "notify_pre_releases", "disabled");
+            InsertConfigKeyIfMissing(lines, "nvenc_preset", "4");
+            InsertConfigKeyIfMissing(lines, "nvenc_twopass", "quarter_res");
+            InsertConfigKeyIfMissing(lines, "nvenc_spatial_aq", "enabled");
+            InsertConfigKeyIfMissing(lines, "hevc_mode", "0");
+            InsertConfigKeyIfMissing(lines, "av1_mode", "0");
         }
 
         if (File.Exists(fullPath) && existingLines.SequenceEqual(lines, StringComparer.Ordinal))
@@ -834,6 +839,26 @@ internal static class SunshineManager
         }
 
         lines.Add(newLine);
+    }
+
+    private static void InsertConfigKeyIfMissing(List<string> lines, string key, string value)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var trimmed = lines[i].TrimStart();
+            if (trimmed.StartsWith('#') || trimmed.StartsWith(';'))
+                continue;
+
+            var eqIndex = trimmed.IndexOf('=');
+            if (eqIndex <= 0)
+                continue;
+
+            var existingKey = trimmed[..eqIndex].Trim();
+            if (string.Equals(existingKey, key, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+
+        lines.Add($"{key} = {value}");
     }
 
     private static bool IsExecutable(string? path) =>

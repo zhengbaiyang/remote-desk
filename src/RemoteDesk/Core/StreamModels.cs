@@ -27,7 +27,11 @@ internal sealed record StreamOptions(
     int Fps,
     int BitrateMbps,
     VideoCodecPreference Codec,
-    bool HardwareDecoding)
+    bool HardwareDecoding,
+    bool FullColorRange = true,
+    bool Enable10Bit = false,
+    bool EnableYuv444 = false,
+    int SharpeningPercent = StreamOptions.DefaultSharpeningPercent)
 {
     public const int MinWidth = 640;
     public const int MaxWidth = 7680;
@@ -37,13 +41,16 @@ internal sealed record StreamOptions(
     public const int MaxFps = 240;
     public const int MinBitrateMbps = 2;
     public const int MaxBitrateMbps = 150;
+    public const int MinSharpeningPercent = 0;
+    public const int MaxSharpeningPercent = 100;
+    public const int DefaultSharpeningPercent = 30;
 
     public static StreamOptions FromPreset(StreamPresetKind preset) => preset switch
     {
-        StreamPresetKind.Ultra120 => new(StreamPresetKind.Ultra120, 1920, 1080, 120, 45, VideoCodecPreference.H265, true),
-        StreamPresetKind.High2K => new(StreamPresetKind.High2K, 2560, 1440, 60, 35, VideoCodecPreference.H265, true),
-        StreamPresetKind.Saver => new(StreamPresetKind.Saver, 1920, 1080, 60, 12, VideoCodecPreference.H264, true),
-        StreamPresetKind.Custom => new(StreamPresetKind.Custom, 2560, 1440, 60, 35, VideoCodecPreference.H265, true),
+        StreamPresetKind.Ultra120 => new(StreamPresetKind.Ultra120, 1920, 1080, 120, 45, VideoCodecPreference.H265, true, true, false, false, DefaultSharpeningPercent),
+        StreamPresetKind.High2K => new(StreamPresetKind.High2K, 2560, 1440, 60, 35, VideoCodecPreference.H265, true, true, false, false, DefaultSharpeningPercent),
+        StreamPresetKind.Saver => new(StreamPresetKind.Saver, 1920, 1080, 60, 12, VideoCodecPreference.H264, true, true, false, false, 20),
+        StreamPresetKind.Custom => new(StreamPresetKind.Custom, 2560, 1440, 60, 35, VideoCodecPreference.H265, true, true, false, false, DefaultSharpeningPercent),
         _ => throw new ArgumentOutOfRangeException(nameof(preset), preset, "不支持的串流预设。"),
     };
 
@@ -54,8 +61,23 @@ internal sealed record StreamOptions(
         int fps,
         int bitrateMbps,
         VideoCodecPreference codec,
-        bool hardwareDecoding) =>
-        new StreamOptions(preset, width, height, fps, bitrateMbps, codec, hardwareDecoding).Validate();
+        bool hardwareDecoding,
+        bool fullColorRange = true,
+        bool enable10Bit = false,
+        bool enableYuv444 = false,
+        int sharpeningPercent = DefaultSharpeningPercent) =>
+        new StreamOptions(
+            preset,
+            width,
+            height,
+            fps,
+            bitrateMbps,
+            codec,
+            hardwareDecoding,
+            fullColorRange,
+            enable10Bit,
+            enableYuv444,
+            sharpeningPercent).Validate();
 
     public static StreamOptions Normalize(StreamOptions? options)
     {
@@ -72,7 +94,11 @@ internal sealed record StreamOptions(
             Math.Clamp(options.Fps, MinFps, MaxFps),
             Math.Clamp(options.BitrateMbps, MinBitrateMbps, MaxBitrateMbps),
             codec,
-            options.HardwareDecoding);
+            options.HardwareDecoding,
+            options.FullColorRange,
+            options.Enable10Bit,
+            options.EnableYuv444,
+            Math.Clamp(options.SharpeningPercent, MinSharpeningPercent, MaxSharpeningPercent));
     }
 
     public StreamOptions Validate()
@@ -89,6 +115,8 @@ internal sealed record StreamOptions(
             throw new ArgumentOutOfRangeException(nameof(BitrateMbps), BitrateMbps, $"码率必须在 {MinBitrateMbps} 到 {MaxBitrateMbps} Mbps 之间。");
         if (!Enum.IsDefined(Codec))
             throw new ArgumentOutOfRangeException(nameof(Codec), Codec, "不支持的视频编码格式。");
+        if (SharpeningPercent is < MinSharpeningPercent or > MaxSharpeningPercent)
+            throw new ArgumentOutOfRangeException(nameof(SharpeningPercent), SharpeningPercent, $"锐化强度必须在 {MinSharpeningPercent} 到 {MaxSharpeningPercent} 之间。");
         return this;
     }
 
