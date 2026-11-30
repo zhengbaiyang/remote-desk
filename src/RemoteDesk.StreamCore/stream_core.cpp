@@ -1,6 +1,11 @@
 #include "stream_core_api.h"
+#ifdef _WIN32
 #include "d3d11_mf_video.h"
 #include "opus_wasapi_audio.h"
+#else
+#include "linux_video_decoder.h"
+#include "linux_audio_pulse.h"
+#endif
 #include "Limelight.h"
 
 #include <atomic>
@@ -10,7 +15,35 @@
 #include <string>
 #include <thread>
 
+#ifndef _WIN32
+#ifndef VK_LCONTROL
+#define VK_LCONTROL 0xA2
+#endif
+#ifndef VK_LMENU
+#define VK_LMENU 0xA4
+#endif
+#ifndef VK_DELETE
+#define VK_DELETE 0x2E
+#endif
+#ifndef VK_LWIN
+#define VK_LWIN 0x5B
+#endif
+#ifndef VK_TAB
+#define VK_TAB 0x09
+#endif
+#ifndef VK_LSHIFT
+#define VK_LSHIFT 0xA0
+#endif
+#ifndef VK_ESCAPE
+#define VK_ESCAPE 0x1B
+#endif
+#endif
+
 namespace {
+
+#ifndef _WIN32
+using HWND = void*;
+#endif
 
 std::mutex g_sessionMutex;
 RdStreamCallbacks g_callbacks{};
@@ -128,14 +161,20 @@ void SendKeyDownUp(short vk, char modifiers) {
 
 } // namespace
 
-uint32_t __cdecl rd_stream_query_supported_codecs(void) {
+uint32_t RD_CALL rd_stream_query_supported_codecs(void) {
     return RdQuerySupportedVideoCodecs();
 }
 
-int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks) {
+int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks) {
+#ifdef _WIN32
     if (!config || !config->hwnd || !config->host) {
         return -1;
     }
+#else
+    if (!config || !config->host) {
+        return -1;
+    }
+#endif
 
     rd_stream_stop();
 
@@ -297,7 +336,7 @@ int __cdecl rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
     return 0;
 }
 
-void __cdecl rd_stream_stop(void) {
+void RD_CALL rd_stream_stop(void) {
     bool wasRunning = g_running.exchange(false);
     g_connected.store(false);
 
@@ -317,54 +356,54 @@ void __cdecl rd_stream_stop(void) {
     }
 }
 
-void __cdecl rd_stream_resize(int width, int height) {
+void RD_CALL rd_stream_resize(int width, int height) {
     RdVideoResize(width, height);
 }
 
-void __cdecl rd_stream_set_audio_muted(int muted) {
+void RD_CALL rd_stream_set_audio_muted(int muted) {
     RdAudioSetMuted(muted);
 }
 
-void __cdecl rd_stream_set_sharpening(int sharpening_percent) {
+void RD_CALL rd_stream_set_sharpening(int sharpening_percent) {
     RdVideoSetSharpening(sharpening_percent);
 }
 
-int __cdecl rd_input_mouse_position(short x, short y, short ref_width, short ref_height) {
+int RD_CALL rd_input_mouse_position(short x, short y, short ref_width, short ref_height) {
     if (!g_connected.load()) return 0;
     return LiSendMousePositionEvent(x, y, ref_width, ref_height);
 }
 
-int __cdecl rd_input_mouse_move(short dx, short dy) {
+int RD_CALL rd_input_mouse_move(short dx, short dy) {
     if (!g_connected.load()) return 0;
     return LiSendMouseMoveEvent(dx, dy);
 }
 
-int __cdecl rd_input_mouse_button(unsigned char action, int button) {
+int RD_CALL rd_input_mouse_button(unsigned char action, int button) {
     if (!g_connected.load()) return 0;
     return LiSendMouseButtonEvent(static_cast<char>(action), button);
 }
 
-int __cdecl rd_input_scroll_v(short high_res_delta) {
+int RD_CALL rd_input_scroll_v(short high_res_delta) {
     if (!g_connected.load()) return 0;
     return LiSendHighResScrollEvent(high_res_delta);
 }
 
-int __cdecl rd_input_scroll_h(short high_res_delta) {
+int RD_CALL rd_input_scroll_h(short high_res_delta) {
     if (!g_connected.load()) return 0;
     return LiSendHighResHScrollEvent(high_res_delta);
 }
 
-int __cdecl rd_input_key_event(short vk_code, char key_action, char modifiers) {
+int RD_CALL rd_input_key_event(short vk_code, char key_action, char modifiers) {
     if (!g_connected.load()) return 0;
     return LiSendKeyboardEvent(ToMoonlightKeyCode(vk_code), key_action, modifiers);
 }
 
-int __cdecl rd_input_utf8_text(const char* text, unsigned int length) {
+int RD_CALL rd_input_utf8_text(const char* text, unsigned int length) {
     if (!g_connected.load() || !text || length == 0) return 0;
     return LiSendUtf8TextEvent(text, length);
 }
 
-int __cdecl rd_input_send_hotkey(int hotkey_id) {
+int RD_CALL rd_input_send_hotkey(int hotkey_id) {
     if (!g_connected.load()) return -1;
 
     switch (hotkey_id) {
@@ -410,4 +449,24 @@ int __cdecl rd_input_send_hotkey(int hotkey_id) {
         default:
             return -1;
     }
+}
+
+void RD_CALL rd_stream_set_frame_callback(RdFrameReadyCallback callback) {
+#ifdef _WIN32
+    (void)callback;
+#else
+    RdVideoSetFrameCallback(callback);
+#endif
+}
+
+int RD_CALL rd_stream_copy_latest_frame(uint64_t last_seen_frame_index, uint8_t* dst_bgra, int dst_capacity_bytes, RdVideoFrameInfo* out_info) {
+#ifdef _WIN32
+    (void)last_seen_frame_index;
+    (void)dst_bgra;
+    (void)dst_capacity_bytes;
+    (void)out_info;
+    return 0;
+#else
+    return RdVideoCopyLatestFrame(last_seen_frame_index, dst_bgra, dst_capacity_bytes, out_info);
+#endif
 }
