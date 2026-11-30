@@ -5,11 +5,11 @@
 <h1 align="center">RemoteDesk 2.1</h1>
 
 <p align="center">
-  <strong>面向 Windows 的一体化零配置高刷远程桌面平台</strong>
+  <strong>面向 Windows 与 Ubuntu 的跨平台一体化零配置高刷远程桌面平台</strong>
 </p>
 
 <p align="center">
-  内置自研原生硬解控屏内核、Oink × macOS 柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
+  内置自研原生硬解控屏内核（Windows D3D11 / Linux VA-API &amp; FFmpeg）、Oink × macOS 柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
 </p>
 
 <p align="center">
@@ -17,7 +17,8 @@
     <img src="https://img.shields.io/github/v/release/zhengbaiyang/remote-desk?color=22d3ee&label=Release" alt="Latest Release">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9" alt="Platform Windows 10/11 x64">
-  <img src="https://img.shields.io/badge/Stack-.NET%208%20%2B%20C%2B%2B%2FD3D11-6366f1" alt="Tech Stack">
+  <img src="https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20LTS%20x64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 22.04 / 24.04 LTS x64">
+  <img src="https://img.shields.io/badge/Stack-.NET%208%20%2B%20C%2B%2B%2FD3D11%2FVA--API-6366f1" alt="Tech Stack">
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-10b981" alt="GPL-3.0 License">
   </a>
@@ -25,6 +26,7 @@
 
 <p align="center">
   <a href="https://github.com/zhengbaiyang/remote-desk/releases/latest/download/RemoteDesk.Windows-win-Setup.exe"><strong>下载 Windows x64 安装包</strong></a> ·
+  <a href="docs/ubuntu-support-guide.md"><strong>Ubuntu 22.04 / 24.04 指南</strong></a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#系统架构">系统架构</a> ·
@@ -71,6 +73,8 @@
   - 轻量 Windows 后台守护服务 **`RemoteDeskAgent`**（`LocalSystem`）：一次授权永久托管 EasyTier 虚拟网卡与 Sunshine 被控进程，解决普通权限 `等待分配 IP` 问题，支持开机未登录/锁屏在线、远程点击 UAC 与零 PIN 静默自动配对（可选被控端二次安全密码）。
 - **精简引擎中心与一键热更新**
   - 收敛并统一托管 **Sunshine**（高刷被控端）与 **EasyTier**（P2P 跨网组网）两大开源核心，内置国内 HTTPS 镜像加速、离线包导入与 GitHub Release / Velopack 自动更新。
+- **跨平台 Windows + Ubuntu 22.04 / 24.04 LTS 支持**
+  - Linux 端提供原生 `libRemoteDesk.StreamCore.so`（VA-API / CUDA 硬解与多线程 FFmpeg 软解回退、Opus + PulseAudio/PipeWire 音频）、`remotedesk-agent` systemd 守护服务、Polkit 提权策略及 `.deb` 安装包，支持与 Windows 设备双向跨平台互控（详见 [Ubuntu 支持与使用指南](docs/ubuntu-support-guide.md)）。
 
 ## 界面预览
 
@@ -124,6 +128,16 @@ flowchart LR
 更多底层协议与安全细节请参考 [v2.0 架构设计文档](docs/v2-architecture.md)。
 
 ## 快速上手
+
+### Ubuntu 22.04 / 24.04 LTS 客户端与被控端快速安装
+
+Ubuntu `x86_64` 用户可直接安装 `.deb` 包（支持桌面 GUI、无桌面 CLI 及 `remotedesk-agent.service` 系统守护，完整能力矩阵与 X11/Wayland 说明请见 [Ubuntu 支持与使用指南](docs/ubuntu-support-guide.md)）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ./remotedesk_2.1.10_amd64.deb
+sudo systemctl enable --now remotedesk-agent.service
+```
 
 ### 场景 A：同校园网 / 同局域网（零服务器直连）
 
@@ -193,6 +207,22 @@ python -m unittest discover -s server/sync -p "test_*.py" -v
 
 # 2. 编译并自动更新 src/RemoteDesk/Native/RemoteDesk.StreamCore.dll
 .\native\build_streamcore.ps1
+```
+
+### 3. 在 Ubuntu 22.04 / 24.04 LTS 编译与打包（`.deb`）
+
+安装 **.NET 8 SDK** 与原生编译依赖（`build-essential cmake ninja-build pkg-config libssl-dev libavcodec-dev libavutil-dev libswscale-dev libpulse-dev dpkg-dev`）后执行（详见 [Ubuntu 支持与使用指南](docs/ubuntu-support-guide.md)）：
+
+```bash
+# 1. 拉取原生第三方依赖并编译 libRemoteDesk.StreamCore.so
+bash native/fetch_deps.sh
+bash native/build_streamcore_linux.sh
+
+# 2. 运行跨平台检查套件
+dotnet run --project tests/RemoteDesk.Checks/RemoteDesk.Checks.csproj -c Release
+
+# 3. 打包 Ubuntu amd64 .deb 安装包（输出至 artifacts/releases/<version>/）
+bash packaging/linux/build-deb.sh
 ```
 
 ## 开源许可与致谢

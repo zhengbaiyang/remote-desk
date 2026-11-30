@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=RemoteDesk
+Name[zh_CN]=RemoteDesk 远程桌面
+GenericName=Remote Desktop Client
+GenericName[zh_CN]=高刷远程桌面客户端
+Comment=Low-latency high-refresh-rate remote desktop platform powered by StreamCore and EasyTier
+Comment[zh_CN]=内置原生高刷串流内核与 EasyTier 跨网组网的一体化远程桌面平台
+Exec=/usr/bin/remotedesk
+Icon=remotedesk
+Terminal=false
+Categories=Network;RemoteAccess;Utility;
+Keywords=remote desktop;sunshine;moonlight;easytier;streaming;
+StartupNotify=true
+StartupWMClass=remotedesk

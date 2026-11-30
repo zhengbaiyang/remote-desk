@@ -1,0 +1,73 @@
+name: Linux Ubuntu Build & Package
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-ubuntu:
+    name: Build & Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install native build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libssl-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libpulse-dev \
+            dpkg-dev
+
+      - name: Fetch native third-party dependencies
+        run: bash native/fetch_deps.sh
+
+      - name: Build StreamCore Linux shared library
+        run: bash native/build_streamcore_linux.sh
+
+      - name: Run RemoteDesk checks
+        run: dotnet run --project tests/RemoteDesk.Checks/RemoteDesk.Checks.csproj -c Release
+
+      - name: Build Ubuntu .deb package
+        run: bash packaging/linux/build-deb.sh
+
+      - name: Verify .deb package metadata, contents, and checksum
+        run: |
+          set -euo pipefail
+          deb_file="$(find artifacts/releases -maxdepth 2 -type f -name 'remotedesk_*_amd64.deb' | head -n 1)"
+          test -n "$deb_file"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          deb_dir="$(dirname "$deb_file")"
+          deb_name="$(basename "$deb_file")"
+          (cd "$deb_dir" && sha256sum -c "$deb_name.sha256")
+
+      - name: Upload .deb and SHA-256 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotedesk-${{ matrix.os }}-amd64-deb
+          path: artifacts/releases/*/remotedesk_*_amd64.deb*
+          if-no-files-found: error

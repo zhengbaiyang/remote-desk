@@ -1,0 +1,23 @@
+[Unit]
+Description=RemoteDesk Linux Host Agent Daemon
+Documentation=https://github.com/zhengbaiyang/remote-desk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/remotedesk
+ExecStart=/opt/remotedesk/remotedesk-agent --system-service
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=remotedesk
+RuntimeDirectoryMode=0755
+StateDirectory=remotedesk
+StateDirectoryMode=0750
+LogsDirectory=remotedesk
+LogsDirectoryMode=0750
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=RemoteDesk Desktop Session Bridge
+Documentation=https://github.com/zhengbaiyang/remote-desk
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/remotedesk
+ExecStart=/opt/remotedesk/remotedesk-agent --session-bridge
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

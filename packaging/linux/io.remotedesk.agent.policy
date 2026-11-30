@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>RemoteDesk</vendor>
+  <vendor_url>https://github.com/zhengbaiyang/remote-desk</vendor_url>
+
+  <action id="io.remotedesk.agent.exec">
+    <description>Run RemoteDesk Linux host agent with elevated privileges</description>
+    <description xml:lang="zh_CN">以管理员权限运行 RemoteDesk Linux 守护代理</description>
+    <message>Authentication is required to run the RemoteDesk host agent and manage virtual networking.</message>
+    <message xml:lang="zh_CN">需要管理员授权以运行 RemoteDesk 守护代理并管理虚拟组网服务。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/remotedesk/remotedesk-agent</annotate>
+  </action>
+
+  <action id="io.remotedesk.easytier.exec">
+    <description>Run EasyTier virtual network core with elevated privileges</description>
+    <description xml:lang="zh_CN">以管理员权限运行 EasyTier 虚拟组网核心</description>
+    <message>Authentication is required to create the EasyTier virtual network interface.</message>
+    <message xml:lang="zh_CN">需要管理员授权以创建 EasyTier 虚拟网卡并加入私有组网。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/remotedesk/engines/easytier/easytier-core</annotate>
+  </action>
+</policyconfig>
