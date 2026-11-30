@@ -323,7 +323,7 @@ public partial class MainWindow
         var dialog = new OpenFileDialog
         {
             Title = $"导入 {descriptor.DisplayName} 本地安装包",
-            Filter = "便携安装包 (*.zip;*.exe)|*.zip;*.exe",
+            Filter = "引擎安装包 (*.zip;*.msi;*.exe)|*.zip;*.msi;*.exe",
             CheckFileExists = true,
         };
         if (dialog.ShowDialog(this) != true)

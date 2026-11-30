@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
@@ -10,7 +11,7 @@ internal sealed class EngineManager
 {
     private const string MetadataFileName = "engine-meta.json";
     private const string UserAgentProduct = "RemoteDesk";
-    private const int MaxExecutableSearchDepth = 3;
+    private const int MaxExecutableSearchDepth = 5;
     private const int MaxZipEntries = 20000;
     private const long MaxExtractedBytes = 2L * 1024 * 1024 * 1024;
 
@@ -117,7 +118,7 @@ internal sealed class EngineManager
         var release = await FetchLatestReleaseAsync(descriptor, ct).ConfigureAwait(false);
         var asset = EngineCatalog.SelectBestAsset(descriptor, release.Assets)
             ?? throw new InvalidOperationException(
-                $"在 {descriptor.DisplayName} 最新版本中未找到适配 Windows x64 的便携安装包。");
+                $"在 {descriptor.DisplayName} 最新版本中未找到适配 Windows x64 的安装包。");
 
         var stagingRoot = CreateStagingDirectory(descriptor.Id);
         try
@@ -163,9 +164,10 @@ internal sealed class EngineManager
 
         var extension = Path.GetExtension(fullLocalPath);
         if (!string.Equals(extension, ".zip", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase))
         {
-            throw new NotSupportedException("仅支持导入 .zip 便携压缩包或 .exe 可执行文件。");
+            throw new NotSupportedException("仅支持导入 .zip 便携压缩包、.msi 安装包或 .exe 可执行文件。");
         }
 
         var stagingRoot = CreateStagingDirectory(descriptor.Id);
@@ -289,6 +291,11 @@ internal sealed class EngineManager
         {
             progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在安全解压安装包...", 85));
             await Task.Run(() => ExtractZipSafely(packagePath, contentDir, ct), ct).ConfigureAwait(false);
+        }
+        else if (string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase))
+        {
+            progress?.Report(new EngineInstallProgress(descriptor.Kind, "正在解包 MSI 安装包（无需管理员安装）...", 85));
+            await ExtractMsiSafelyAsync(packagePath, contentDir, ct).ConfigureAwait(false);
         }
         else if (string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -641,6 +648,80 @@ internal sealed class EngineManager
     {
         if (descriptor.IsPhase2Placeholder)
             throw new NotSupportedException($"{descriptor.DisplayName} 将在阶段 2 提供，当前暂不支持安装。");
+    }
+
+    internal static string BuildMsiExtractArguments(string msiPath, string destinationDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(msiPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(destinationDirectory);
+
+        if (msiPath.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
+            throw new ArgumentException("MSI 安装包路径包含非法字符。", nameof(msiPath));
+        if (destinationDirectory.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
+            throw new ArgumentException("目标解压目录路径包含非法字符。", nameof(destinationDirectory));
+
+        var fullMsi = Path.GetFullPath(msiPath);
+        var fullDest = Path.GetFullPath(destinationDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return $"/a \"{fullMsi}\" /qn TARGETDIR=\"{fullDest}\"";
+    }
+
+    private static async Task ExtractMsiSafelyAsync(string msiPath, string destinationDirectory, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new NotSupportedException("仅支持在 Windows 上解包 .msi 安装包。");
+
+        var fullDestRoot = Path.GetFullPath(destinationDirectory);
+        Directory.CreateDirectory(fullDestRoot);
+
+        var msiexecPath = Path.Combine(Environment.SystemDirectory, "msiexec.exe");
+        if (!File.Exists(msiexecPath))
+            msiexecPath = "msiexec.exe";
+
+        var startInfo = new ProcessStartInfo(msiexecPath)
+        {
+            Arguments = BuildMsiExtractArguments(msiPath, fullDestRoot),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+
+        using var proc = Process.Start(startInfo)
+            ?? throw new IOException("无法启动 msiexec.exe 解包 MSI 安装包。");
+
+        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken.None);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(2));
+
+        try
+        {
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw new IOException("MSI 安装包解包超时，请改用 .zip 便携压缩包。");
+        }
+        catch (OperationCanceledException)
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+
+        _ = await stdoutTask.ConfigureAwait(false);
+        var stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+
+        if (proc.ExitCode != 0)
+        {
+            var detail = string.IsNullOrEmpty(stderr) ? "" : $"：{stderr}";
+            throw new InvalidDataException($"MSI 安装包解包失败（msiexec 退出码 {proc.ExitCode}）{detail}");
+        }
+
+        foreach (var residualMsi in Directory.GetFiles(fullDestRoot, "*.msi", SearchOption.TopDirectoryOnly))
+            TryDeleteFile(residualMsi);
     }
 
     private static async Task CopyFileAsync(string sourcePath, string destinationPath, CancellationToken ct)

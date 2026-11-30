@@ -57,6 +57,32 @@ internal static class EngineChecks
                 ]);
             Equal("Sunshine-Windows-2025-Portable.zip", sunshineFallback?.Name);
 
+            // Real 2026 Sunshine assets: prefer Windows AMD64 lite zip over MSI, skip ARM64 & debuginfo.7z
+            var sunshine2026Zip = EngineCatalog.SelectBestAsset(
+                EngineCatalog.Get(EngineKind.Sunshine),
+                [
+                    ("Sunshine-Windows-ARM64-lite.zip", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-ARM64-lite.zip"),
+                    ("Sunshine-Windows-AMD64-debuginfo.7z", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-debuginfo.7z"),
+                    ("Sunshine-Windows-AMD64-installer.msi", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi"),
+                    ("Sunshine-Windows-AMD64-lite.zip", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip"),
+                ]);
+            Equal("Sunshine-Windows-AMD64-lite.zip", sunshine2026Zip?.Name);
+
+            // MSI-only Sunshine release fallback selects AMD64 .msi
+            var sunshineMsiFallback = EngineCatalog.SelectBestAsset(
+                EngineCatalog.Get(EngineKind.Sunshine),
+                [
+                    ("Sunshine-Windows-ARM64-installer.msi", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-ARM64-installer.msi"),
+                    ("Sunshine-Windows-AMD64-debuginfo.7z", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-debuginfo.7z"),
+                    ("Sunshine-Windows-AMD64-installer.msi", "https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-installer.msi"),
+                ]);
+            Equal("Sunshine-Windows-AMD64-installer.msi", sunshineMsiFallback?.Name);
+
+            var args = EngineManager.BuildMsiExtractArguments(@"C:\tmp\sunshine.msi", @"C:\tmp\out\");
+            Equal("/a \"C:\\tmp\\sunshine.msi\" /qn TARGETDIR=\"C:\\tmp\\out\"", args);
+            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments("C:\\tmp\\\"bad.msi", @"C:\tmp\out"));
+            Throws<ArgumentException>(() => EngineManager.BuildMsiExtractArguments(@"C:\tmp\ok.msi", "C:\\tmp\\bad\nout"));
+
             var easyTier = EngineCatalog.SelectBestAsset(
                 EngineCatalog.Get(EngineKind.EasyTier),
                 [

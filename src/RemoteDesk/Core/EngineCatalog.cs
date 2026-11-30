@@ -14,7 +14,7 @@ internal static class EngineCatalog
         ReleasesPageUrl: "https://github.com/LizardByte/Sunshine/releases/latest",
         ExecutableName: "sunshine.exe",
         PreferredAssetKeywords: ["sunshine-windows-portable", ".zip"],
-        ExcludedAssetKeywords: ["arm64", "installer", ".exe", "debug"]);
+        ExcludedAssetKeywords: ["arm64", "aarch64", ".exe", "debug"]);
 
     private static readonly EngineDescriptor EasyTierDescriptor = new(
         Kind: EngineKind.EasyTier,
@@ -149,6 +149,14 @@ internal static class EngineCatalog
         {
             case EngineKind.Sunshine:
                 sets.Add(["windows", "portable", ".zip"]);
+                sets.Add(["windows", "amd64", ".zip"]);
+                sets.Add(["windows", "x64", ".zip"]);
+                sets.Add(["windows", "x86_64", ".zip"]);
+                sets.Add(["windows", ".zip"]);
+                sets.Add(["windows", "amd64", ".msi"]);
+                sets.Add(["windows", "x64", ".msi"]);
+                sets.Add(["windows", "x86_64", ".msi"]);
+                sets.Add(["windows", ".msi"]);
                 break;
             case EngineKind.EasyTier:
                 sets.Add(["windows", "x86_64", ".zip"]);
@@ -160,6 +168,7 @@ internal static class EngineCatalog
 
     private static bool IsSupportedPackageExtension(string fileName) =>
         fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ||
         fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsExcluded(string fileName, string[]? excludedKeywords)
@@ -219,8 +228,12 @@ internal static class EngineCatalog
         var score = 0;
         if (fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             score += 100;
+        else if (fileName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+            score += 20;
         if (fileName.Contains("portable", StringComparison.OrdinalIgnoreCase))
             score += 30;
+        if (fileName.Contains("lite", StringComparison.OrdinalIgnoreCase))
+            score += 15;
         if (fileName.Contains("x64", StringComparison.OrdinalIgnoreCase) ||
             fileName.Contains("x86_64", StringComparison.OrdinalIgnoreCase) ||
             fileName.Contains("amd64", StringComparison.OrdinalIgnoreCase))
