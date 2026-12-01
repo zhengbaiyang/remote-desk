@@ -56,7 +56,7 @@
 - **内置原生高刷串流内核（`RemoteDesk.StreamCore.dll`）**
   - 基于 `moonlight-common-c` + Windows CNG（`bcrypt`）+ Media Foundation D3D11VA 零拷贝硬解（H.264 / HEVC / AV1）与 Opus / WASAPI 低延迟音频渲染。
   - 支持 1080p120、2K60、省流及自定义分辨率/帧率/码率（5–150 Mbps），会话内调节画质后自动平滑重连。
-- **Oink × macOS 柔和桌面与原生微动效（v2.1 新增）**
+- **柔和桌面与原生微动效（v2.1 新增）**
   - 采用静谧扁平的 **柔和浅色** 默认外观与 **macOS 石墨深色** 一键切换，在 Windows 11 上支持通透 **Mica 侧栏**与原生圆角扩展。
   - 纯原生 WPF 微动效套件：侧栏与分段控件平滑滑动胶囊、卡片光标聚光描边、按钮按压回弹、在线状态点呼吸微光、页面淡入滑移，以及全屏 **Dynamic Capsule 灵动胶囊** 悬浮控制条。
 - **UU 远程风格悬浮操控体验**
