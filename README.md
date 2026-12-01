@@ -148,7 +148,7 @@ sudo systemctl enable --now remotedesk-agent.service
 
 ### 场景 B：跨网全自动账号云同步（推荐 · 阿里云 3 分钟开服）
 
-1. **一行命令部署阿里云服务端**（支持 Ubuntu / Alibaba Cloud Linux，详解见 [阿里云自建节点指南](docs/aliyun-server-guide.md)）：
+1. **一行命令部署阿里云服务端**（支持 Ubuntu / Alibaba Cloud Linux；从学生认证领 300 元券、服务器选型购买、安全组/CLI 配置、一键部署到后续流量余额设置，保姆级全流程详见 [阿里云自建节点指南](docs/aliyun-server-guide.md)）：
    ```bash
    git clone https://github.com/zhengbaiyang/remote-desk.git
    cd remote-desk
