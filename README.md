@@ -135,7 +135,8 @@ Ubuntu `x86_64` 用户可直接安装 `.deb` 包（支持桌面 GUI、无桌面 
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ./remotedesk_2.1.10_amd64.deb
+# Ubuntu 24.04 LTS（Ubuntu 22.04 请使用 remotedesk_2.2.0_ubuntu22.04_amd64.deb）
+sudo apt-get install -y ./remotedesk_2.2.0_ubuntu24.04_amd64.deb
 sudo systemctl enable --now remotedesk-agent.service
 ```
 

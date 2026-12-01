@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 VERSION=""
+DISTRO_TAG=""
 SKIP_NATIVE=false
 SKIP_DOTNET=false
 STREAMCORE_SO=""
@@ -20,6 +21,7 @@ Usage:
 
 Options:
   --version <ver>            Override package version (default: src/RemoteDesk/RemoteDesk.csproj)
+  --distro-tag <tag>         Optional distro tag in output .deb name (e.g. ubuntu24.04)
   --skip-native              Skip building native libRemoteDesk.StreamCore.so
   --skip-dotnet              Skip running dotnet publish (requires --gui-publish-dir and --agent-publish-dir)
   --streamcore-so <path>     Path to prebuilt libRemoteDesk.StreamCore.so
@@ -34,6 +36,11 @@ while [[ $# -gt 0 ]]; do
     --version)
       [[ $# -ge 2 ]] || { echo "Error: --version requires a value" >&2; exit 1; }
       VERSION="$2"
+      shift 2
+      ;;
+    --distro-tag)
+      [[ $# -ge 2 ]] || { echo "Error: --distro-tag requires a value" >&2; exit 1; }
+      DISTRO_TAG="$2"
       shift 2
       ;;
     --skip-native)
@@ -90,6 +97,11 @@ fi
 VERSION="${VERSION#v}"
 if [[ -z "$VERSION" || ! "$VERSION" =~ ^[0-9] ]]; then
   echo "Error: invalid Debian package version '$VERSION'." >&2
+  exit 1
+fi
+
+if [[ -n "$DISTRO_TAG" && ! "$DISTRO_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo "Error: invalid --distro-tag '$DISTRO_TAG'." >&2
   exit 1
 fi
 
@@ -348,7 +360,11 @@ chmod 0755 "$STAGE_DIR/DEBIAN/postinst" "$STAGE_DIR/DEBIAN/prerm" "$STAGE_DIR/DE
 OUT_DIR="$REPO_ROOT/artifacts/releases/$VERSION"
 mkdir -p "$OUT_DIR"
 
-DEB_FILENAME="remotedesk_${VERSION}_amd64.deb"
+if [[ -n "$DISTRO_TAG" ]]; then
+  DEB_FILENAME="remotedesk_${VERSION}_${DISTRO_TAG}_amd64.deb"
+else
+  DEB_FILENAME="remotedesk_${VERSION}_amd64.deb"
+fi
 DEB_PATH="$OUT_DIR/$DEB_FILENAME"
 
 echo "[build-deb] Building $DEB_PATH..."

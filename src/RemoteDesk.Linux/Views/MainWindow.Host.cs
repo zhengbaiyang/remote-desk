@@ -173,7 +173,7 @@ internal sealed class LinuxLocalPeerHost : IDisposable
             SecurityPinRequired: _securityPinRequired,
             SecurityPinSalt: _securityPinSalt,
             SecurityPinHash: _securityPinHash,
-            AgentVersion: typeof(LinuxLocalPeerHost).Assembly.GetName().Version?.ToString(3) ?? "2.1.10");
+            AgentVersion: typeof(LinuxLocalPeerHost).Assembly.GetName().Version?.ToString(3) ?? "2.2.0");
     }
 
     private async Task<(bool Success, string Message, string? ErrorCode)> HandlePairPinAsync(

@@ -524,6 +524,7 @@ internal sealed class AppUpdateService
 
     private static ReleaseAssetInfo? SelectBestLinuxSetupAsset(IReadOnlyList<ReleaseAssetInfo> assets)
     {
+        var distroTag = GetLinuxDistroVersionId();
         ReleaseAssetInfo? best = null;
         int bestTier = int.MaxValue;
         int bestScore = int.MinValue;
@@ -574,6 +575,12 @@ internal sealed class AppUpdateService
                 score += 10;
             if (hasLinux)
                 score += 5;
+            if (!string.IsNullOrEmpty(distroTag) &&
+                (name.Contains($"ubuntu{distroTag}", StringComparison.OrdinalIgnoreCase) ||
+                 name.Contains(distroTag, StringComparison.OrdinalIgnoreCase)))
+            {
+                score += 15;
+            }
 
             if (best is null ||
                 tier < bestTier ||
@@ -589,6 +596,33 @@ internal sealed class AppUpdateService
         }
 
         return best;
+    }
+
+    private static string? GetLinuxDistroVersionId()
+    {
+        if (!OperatingSystem.IsLinux())
+            return null;
+
+        try
+        {
+            const string osReleasePath = "/etc/os-release";
+            if (!File.Exists(osReleasePath))
+                return null;
+
+            foreach (var rawLine in File.ReadLines(osReleasePath))
+            {
+                var line = rawLine.Trim();
+                if (!line.StartsWith("VERSION_ID=", StringComparison.Ordinal))
+                    continue;
+                var value = line["VERSION_ID=".Length..].Trim().Trim('"', '\'');
+                return string.IsNullOrWhiteSpace(value) ? null : value;
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
     }
 
     private static ReleaseAssetInfo? SelectBestSetupAsset(IReadOnlyList<ReleaseAssetInfo> assets)
