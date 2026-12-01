@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  内置自研原生硬解控屏内核（Windows D3D11 / Linux VA-API &amp; FFmpeg）、Oink × macOS 柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
+  内置自研原生硬解控屏内核（Windows D3D11 / Linux VA-API &amp; FFmpeg）、柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
 </p>
 
 <p align="center">
