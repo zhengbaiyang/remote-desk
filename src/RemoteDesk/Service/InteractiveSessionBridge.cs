@@ -269,6 +269,11 @@ internal sealed class PrivacyCurtainController : IDisposable
     private const int WhKeyboardLl = 13;
     private const uint WmKeyDown = 0x0100;
     private const uint WmSysKeyDown = 0x0104;
+    private const int WmHotkey = 0x0312;
+    private const int EscapeHotkeyId = 0x5244;
+    private const uint ModAlt = 0x0001;
+    private const uint ModControl = 0x0002;
+    private const uint ModNoRepeat = 0x4000;
     private const uint VkControl = 0x11;
     private const uint VkMenu = 0x12;
     private const uint VkEnd = 0x23;
@@ -277,8 +282,12 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     private readonly Dispatcher _dispatcher;
     private Window? _curtainWindow;
+    private HwndSource? _curtainHwndSource;
+    private IntPtr _hotkeyHwnd;
+    private bool _hotkeyRegistered;
     private IntPtr _hookHandle;
     private HookProcDelegate? _hookProc;
+    private int _escapePending;
     private bool _disposed;
 
     public PrivacyCurtainController(Dispatcher dispatcher)
@@ -379,7 +388,9 @@ internal sealed class PrivacyCurtainController : IDisposable
 
         _curtainWindow = win;
         IsEnabled = true;
+        Interlocked.Exchange(ref _escapePending, 0);
         InstallEscapeHook();
+        RegisterEscapeHotkey(win);
         return new AgentPrivacyResultDto(
             true,
             true,
@@ -389,12 +400,14 @@ internal sealed class PrivacyCurtainController : IDisposable
     private AgentPrivacyResultDto DisableOnUiThread()
     {
         UninstallEscapeHook();
+        UnregisterEscapeHotkey();
         if (_curtainWindow is not null)
         {
             try { _curtainWindow.Close(); } catch { }
             _curtainWindow = null;
         }
         IsEnabled = false;
+        Interlocked.Exchange(ref _escapePending, 0);
         return new AgentPrivacyResultDto(true, false, Message: "已关闭被控端防窥黑屏。");
     }
 
@@ -425,6 +438,68 @@ internal sealed class PrivacyCurtainController : IDisposable
         _hookProc = null;
     }
 
+    private void RegisterEscapeHotkey(Window win)
+    {
+        UnregisterEscapeHotkey();
+
+        var hwnd = new WindowInteropHelper(win).Handle;
+        if (hwnd == IntPtr.Zero)
+            return;
+
+        var source = HwndSource.FromHwnd(hwnd);
+        if (source is null)
+            return;
+
+        source.AddHook(CurtainWndProc);
+        _curtainHwndSource = source;
+
+        if (RegisterHotKey(hwnd, EscapeHotkeyId, ModControl | ModAlt | ModNoRepeat, VkEnd))
+        {
+            _hotkeyHwnd = hwnd;
+            _hotkeyRegistered = true;
+        }
+        else
+        {
+            source.RemoveHook(CurtainWndProc);
+            _curtainHwndSource = null;
+        }
+    }
+
+    private void UnregisterEscapeHotkey()
+    {
+        if (_hotkeyRegistered && _hotkeyHwnd != IntPtr.Zero)
+        {
+            try { UnregisterHotKey(_hotkeyHwnd, EscapeHotkeyId); } catch { }
+            _hotkeyRegistered = false;
+            _hotkeyHwnd = IntPtr.Zero;
+        }
+
+        if (_curtainHwndSource is not null)
+        {
+            try { _curtainHwndSource.RemoveHook(CurtainWndProc); } catch { }
+            _curtainHwndSource = null;
+        }
+    }
+
+    private IntPtr CurtainWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmHotkey && wParam.ToInt32() == EscapeHotkeyId && IsEnabled)
+        {
+            RequestEscapeDisable();
+            handled = true;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void RequestEscapeDisable()
+    {
+        if (!IsEnabled || Interlocked.Exchange(ref _escapePending, 1) != 0)
+            return;
+
+        _dispatcher.BeginInvoke(() => DisableOnUiThread());
+    }
+
     private IntPtr EscapeHookProc(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && IsEnabled)
@@ -437,7 +512,7 @@ internal sealed class PrivacyCurtainController : IDisposable
                     (GetAsyncKeyState((int)VkControl) & 0x8000) != 0 &&
                     (GetAsyncKeyState((int)VkMenu) & 0x8000) != 0)
                 {
-                    _dispatcher.BeginInvoke(() => DisableOnUiThread());
+                    RequestEscapeDisable();
                 }
             }
         }
@@ -474,6 +549,14 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 }
 
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]

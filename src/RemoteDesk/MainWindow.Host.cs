@@ -174,10 +174,14 @@ public partial class MainWindow
 
         RefreshDaemonServiceUi();
 
+        var (daemonInstalled, daemonRunning) = OperatingSystem.IsWindows()
+            ? WindowsServiceInstaller.GetServiceStatus()
+            : (false, false);
+
         var sunshineExe = ResolveSunshineExecutable();
         var status = HostServiceManager.GetHostStatus(sunshineExe);
 
-        // Sunshine status badge
+        // Sunshine status badge (updated with privilege level inside UpdateHostPrivilegeBanner)
         if (status.SunshineRunning)
         {
             SetHostBadge(HostSunshineBadge, HostSunshineBadgeText, "运行中", "ReadySoft", "Ready");
@@ -194,8 +198,13 @@ public partial class MainWindow
             HostSunshinePathText.Text = "未检测到 Sunshine，请前往引擎中心一键安装。";
         }
 
-        var bridgeReady = sessionBridgeServer?.IsListening == true ||
-                          (OperatingSystem.IsWindows() && WindowsServiceInstaller.GetServiceStatus().Running);
+        UpdateHostPrivilegeBanner(
+            hostModeEnabled: settings.HostModeEnabled,
+            hostStatus: status,
+            daemonServiceInstalled: daemonInstalled,
+            daemonServiceRunning: daemonRunning);
+
+        var bridgeReady = sessionBridgeServer?.IsListening == true || daemonRunning;
         if (bridgeReady)
         {
             SetHostBadge(HostBridgeBadge, HostBridgeBadgeText, "协同就绪", "ReadySoft", "Ready");
@@ -212,6 +221,86 @@ public partial class MainWindow
         OpenSunshineUiButton.IsEnabled = status.SunshineInstalled || status.SunshineRunning;
 
         UpdateHostNavIndicator(status.SunshineRunning);
+    }
+
+    /// <summary>
+    /// Updates the Host Mode privilege warning/ready banners and Sunshine privilege badge.
+    /// Pass <paramref name="sunshineRunningAsSystem"/> from daemon status once available for exact process-level telemetry.
+    /// </summary>
+    private void UpdateHostPrivilegeBanner(
+        bool hostModeEnabled,
+        HostStatus hostStatus,
+        bool daemonServiceInstalled,
+        bool daemonServiceRunning,
+        bool? sunshineRunningAsSystem = null)
+    {
+        var hasSystemPrivilege = sunshineRunningAsSystem
+            ?? (daemonServiceRunning || (hostStatus.SunshineServiceRegistered && hostStatus.SunshineRunning));
+        var hostActive = hostModeEnabled || hostStatus.SunshineRunning;
+
+        if (hostStatus.SunshineRunning)
+        {
+            if (hasSystemPrivilege)
+            {
+                SetHostBadge(HostSunshineBadge, HostSunshineBadgeText, "运行中 (系统权限)", "ReadySoft", "Ready");
+                HostSunshineBadge.ToolTip = "由系统后台服务托管：支持远程显示与点击 UAC 弹窗及管理员程序操控。";
+            }
+            else
+            {
+                SetHostBadge(HostSunshineBadge, HostSunshineBadgeText, "运行中 (普通权限)", "WarningSoft", "Warning");
+                HostSunshineBadge.ToolTip = "当前以普通用户权限运行：无法远程显示 UAC 弹窗，且管理员程序（如 WeGame）下鼠标会被系统拦截。";
+            }
+        }
+        else
+        {
+            HostSunshineBadge.ToolTip = null;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
+            HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (hostActive && !hasSystemPrivilege)
+        {
+            HostPrivilegeWarningBanner.Visibility = Visibility.Visible;
+            HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+
+            EnableHostPrivilegeServiceButton.Content = daemonServiceRunning
+                ? "修复后台服务"
+                : (daemonServiceInstalled ? "启动后台服务" : "启用后台服务");
+
+            if (daemonServiceRunning && sunshineRunningAsSystem == false)
+            {
+                HostPrivilegeWarningTitle.Text = "检测到 Sunshine 当前未以系统权限运行（UAC 与管理员程序操控受限）";
+                HostPrivilegeWarningDetail.Text = "后台守护服务已运行，但当前 Sunshine 进程仍处于普通用户权限。点击右侧按钮重启服务以切换至系统权限。";
+            }
+            else
+            {
+                HostPrivilegeWarningTitle.Text = "当前以普通用户权限运行被控端（无法远程操作 UAC 与管理员程序）";
+                HostPrivilegeWarningDetail.Text = "受 Windows 权限隔离限制，普通模式下远程无法显示 UAC 提权弹窗，且管理员程序（如 WeGame）窗口下鼠标输入会被系统拦截。启用后台系统服务（RemoteDeskAgent）即可解决。";
+            }
+        }
+        else if (hasSystemPrivilege)
+        {
+            HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
+            HostPrivilegeReadyBanner.Visibility = Visibility.Visible;
+            HostPrivilegeReadyText.Text = hostActive
+                ? "系统权限被控已就绪：支持远程显示并点击 UAC 提权弹窗，正常操控管理员权限程序（如 WeGame）与锁屏界面。"
+                : "后台系统服务已就绪：开启本机被控后，支持远程显示与点击 UAC 提权弹窗及管理员权限程序操控。";
+        }
+        else
+        {
+            HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
+            HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void EnableHostPrivilegeServiceClicked(object sender, RoutedEventArgs e)
+    {
+        ToggleDaemonServiceClicked(sender, e);
     }
 
     private void UpdateHostNavIndicator(bool? anyHostRunning = null)

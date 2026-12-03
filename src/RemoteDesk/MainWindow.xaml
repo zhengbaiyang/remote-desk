@@ -1189,6 +1189,47 @@
                                     </StackPanel>
                                 </DockPanel>
 
+                                <!-- Host Privilege Warning Banner (Non-Service / Medium-IL Fallback) -->
+                                <Border x:Name="HostPrivilegeWarningBanner" Visibility="Collapsed"
+                                        Background="{DynamicResource WarningSoft}" BorderBrush="{DynamicResource Warning}"
+                                        BorderThickness="1" CornerRadius="10" Padding="13,10" Margin="0,0,0,14">
+                                    <DockPanel>
+                                        <Button x:Name="EnableHostPrivilegeServiceButton" DockPanel.Dock="Right"
+                                                Content="启用后台服务"
+                                                Click="EnableHostPrivilegeServiceClicked"
+                                                IsEnabled="{Binding IsEnabled, ElementName=ToggleDaemonServiceButton}"
+                                                Style="{StaticResource CompactPrimaryButton}"
+                                                MinHeight="32" Margin="12,0,0,0" VerticalAlignment="Center"
+                                                AutomationProperties.AutomationId="EnableHostPrivilegeService" />
+                                        <StackPanel VerticalAlignment="Center">
+                                            <DockPanel>
+                                                <TextBlock DockPanel.Dock="Left" Text="&#xE7BA;" Style="{StaticResource Icon}" FontSize="13.5"
+                                                           Foreground="{DynamicResource Warning}" Margin="0,1,6,0" VerticalAlignment="Top" />
+                                                <TextBlock x:Name="HostPrivilegeWarningTitle"
+                                                           Text="当前以普通用户权限运行被控端（无法远程操作 UAC 与管理员程序）"
+                                                           FontSize="12.5" FontWeight="Bold" Foreground="{DynamicResource Warning}"
+                                                           TextWrapping="Wrap" VerticalAlignment="Center" />
+                                            </DockPanel>
+                                            <TextBlock x:Name="HostPrivilegeWarningDetail"
+                                                       Text="受 Windows 权限隔离限制，普通模式下远程无法显示 UAC 提权弹窗，且管理员程序（如 WeGame）窗口下鼠标输入会被系统拦截。启用后台系统服务（RemoteDeskAgent）即可解决。"
+                                                       FontSize="11.5" Foreground="{DynamicResource Ink}" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+
+                                <!-- Host Privilege Ready Banner (System Service Active) -->
+                                <Border x:Name="HostPrivilegeReadyBanner" Visibility="Collapsed"
+                                        Background="{DynamicResource ReadySoft}" BorderBrush="{DynamicResource Line}"
+                                        BorderThickness="1" CornerRadius="10" Padding="12,8" Margin="0,0,0,14">
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Left" Text="&#xE73E;" Style="{StaticResource Icon}" FontSize="13"
+                                                   Foreground="{DynamicResource Ready}" Margin="0,1,7,0" VerticalAlignment="Top" />
+                                        <TextBlock x:Name="HostPrivilegeReadyText"
+                                                   Text="系统权限被控已就绪：支持远程显示并点击 UAC 提权弹窗，正常操控管理员权限程序（如 WeGame）与锁屏界面。"
+                                                   FontSize="12" Foreground="{DynamicResource Ready}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                </Border>
+
                                 <!-- Host Engine Status Cards -->
                                 <Grid Margin="0,0,0,16">
                                     <Grid.ColumnDefinitions>
