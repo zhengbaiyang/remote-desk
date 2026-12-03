@@ -4,6 +4,9 @@ if(POLICY CMP0141)
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
 endif()
 project(RemoteDeskStreamCore LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
@@ -21,7 +24,7 @@ if(NOT EXISTS "${OPUS_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Missing third_party/opus. Run native/fetch_deps.ps1 or native/fetch_deps.sh first.")
 endif()
 
-if(UNIX AND NOT APPLE)
+if(UNIX)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -156,4 +159,63 @@ elseif(UNIX AND NOT APPLE)
 
     add_executable(streamcore_smoke_test streamcore_smoke_test.cpp)
     target_link_libraries(streamcore_smoke_test PRIVATE dl)
+elseif(APPLE)
+    find_package(Threads REQUIRED)
+
+    # 3. moonlight-common-c sources (substituting PlatformCrypto.c with CommonCrypto/Security PlatformCryptoApple.c)
+    file(GLOB ML_SRC_FILES "${ML_DIR}/src/*.c")
+    list(FILTER ML_SRC_FILES EXCLUDE REGEX "PlatformCrypto\\.c$")
+
+    set(ML_ALL_SOURCES
+        ${ML_SRC_FILES}
+        "${CMAKE_CURRENT_SOURCE_DIR}/PlatformCryptoApple.c"
+        "${ML_DIR}/nanors/rs.c"
+        "${ML_DIR}/nanors/deps/obl/oblas_common.c"
+        "${ML_DIR}/nanors/deps/obl/oblas_lite.c"
+    )
+
+    add_library(moonlight_core STATIC ${ML_ALL_SOURCES})
+    target_include_directories(moonlight_core
+        PUBLIC "${ML_DIR}/src"
+        PRIVATE "${ML_DIR}/nanors" "${ML_DIR}/nanors/deps" "${ML_DIR}/nanors/deps/obl"
+    )
+    target_compile_definitions(moonlight_core PRIVATE NDEBUG HAS_SOCKLEN_T)
+    target_link_libraries(moonlight_core PUBLIC enet Threads::Threads "-framework Security")
+
+    # 4. libRemoteDesk.StreamCore.dylib
+    add_library(RemoteDesk.StreamCore SHARED
+        stream_core_api.h
+        apple_video_decoder.h
+        apple_video_decoder.mm
+        apple_audio_coreaudio.h
+        apple_audio_coreaudio.mm
+        stream_core.cpp
+    )
+    target_compile_definitions(RemoteDesk.StreamCore PRIVATE RD_STREAMCORE_EXPORTS)
+    target_compile_options(RemoteDesk.StreamCore PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(RemoteDesk.StreamCore PRIVATE
+        moonlight_core
+        opus
+        Threads::Threads
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreFoundation"
+        "-framework Foundation"
+        "-framework AudioToolbox"
+        "-framework Security"
+    )
+    set_target_properties(RemoteDesk.StreamCore PROPERTIES
+        OUTPUT_NAME "RemoteDesk.StreamCore"
+        PREFIX "lib"
+        MACOSX_RPATH ON
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_RPATH ON
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        OBJCXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+
+    add_executable(streamcore_smoke_test streamcore_smoke_test.cpp)
 endif()

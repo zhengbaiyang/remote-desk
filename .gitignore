@@ -1,12 +1,18 @@
 **/bin/
 **/obj/
+**/.build/
+**/.swiftpm/
 /artifacts/
+/dist/
 /third_party/
 src/RemoteDesk.StreamCore/build/
 src/RemoteDesk.StreamCore/build-linux/
+src/RemoteDesk.StreamCore/build-macos/
 src/RemoteDesk.Linux/Native/*.so
+native/out/
 server/.env
 server/data/
 **/__pycache__/
 *.pyc
+.DS_Store
 

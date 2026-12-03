@@ -5,11 +5,11 @@
 <h1 align="center">RemoteDesk 2.1</h1>
 
 <p align="center">
-  <strong>面向 Windows 与 Ubuntu 的跨平台一体化零配置高刷远程桌面平台</strong>
+  <strong>面向 Windows、Ubuntu 与 macOS 的跨平台一体化零配置高刷远程桌面平台</strong>
 </p>
 
 <p align="center">
-  内置自研原生硬解控屏内核（Windows D3D11 / Linux VA-API &amp; FFmpeg）、柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
+  内置自研原生硬解控屏内核（Windows D3D11 / Linux VA-API &amp; FFmpeg / macOS VideoToolbox &amp; Metal）、柔和扁平桌面与微动效、全屏灵动胶囊操控栏、阿里云邀请码账号云同步与 EasyTier P2P 跨网组网，开机登录即连。
 </p>
 
 <p align="center">
@@ -18,7 +18,8 @@
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9" alt="Platform Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Ubuntu-22.04%20%7C%2024.04%20LTS%20x64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu 22.04 / 24.04 LTS x64">
-  <img src="https://img.shields.io/badge/Stack-.NET%208%20%2B%20C%2B%2B%2FD3D11%2FVA--API-6366f1" alt="Tech Stack">
+  <img src="https://img.shields.io/badge/macOS-13%2B%20Universal2%20(arm64%20%7C%20x86__64)-111827?logo=apple&logoColor=white" alt="macOS 13+ Universal2">
+  <img src="https://img.shields.io/badge/Stack-.NET%208%20%7C%20Swift%2FMetal%20%7C%20C%2B%2B-6366f1" alt="Tech Stack">
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-10b981" alt="GPL-3.0 License">
   </a>
@@ -27,6 +28,7 @@
 <p align="center">
   <a href="https://github.com/zhengbaiyang/remote-desk/releases/latest/download/RemoteDesk.Windows-win-Setup.exe"><strong>下载 Windows x64 安装包</strong></a> ·
   <a href="docs/ubuntu-support-guide.md"><strong>Ubuntu 22.04 / 24.04 指南</strong></a> ·
+  <a href="docs/macos-support-guide.md"><strong>macOS Universal2 指南</strong></a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#系统架构">系统架构</a> ·
@@ -75,6 +77,9 @@
   - 收敛并统一托管 **Sunshine**（高刷被控端）与 **EasyTier**（P2P 跨网组网）两大开源核心，内置国内 HTTPS 镜像加速、离线包导入与 GitHub Release / Velopack 自动更新。
 - **跨平台 Windows + Ubuntu 22.04 / 24.04 LTS 支持**
   - Linux 端提供原生 `libRemoteDesk.StreamCore.so`（VA-API / CUDA 硬解与多线程 FFmpeg 软解回退、Opus + PulseAudio/PipeWire 音频）、`remotedesk-agent` systemd 守护服务、Polkit 提权策略及 `.deb` 安装包，支持与 Windows 设备双向跨平台互控（详见 [Ubuntu 支持与使用指南](docs/ubuntu-support-guide.md)）。
+- **原生 macOS（Apple Silicon & Intel Universal2）支持**
+  - 提供纯原生 **SwiftUI + AppKit + Metal (`MTKView` + CAS 锐化)** 桌面客户端与 Universal2（`arm64` + `x86_64`）`libRemoteDesk.StreamCore.dylib`（**VideoToolbox** H.264/HEVC/AV1 硬解 + **CommonCrypto** + **Opus / CoreAudio**），零 .NET/Homebrew/Rosetta 2 运行时依赖。
+  - 集成 `remotedesk-agent` 原生 `launchd` 守护服务（EasyTier `utun` 虚拟网卡、Sunshine 静默配对、剪贴板/分辨率/防窥协同），支持 `.dmg`/`.zip` 一键安装与 Windows/Ubuntu 双向跨平台互控（详见 [macOS 支持与使用指南](docs/macos-support-guide.md)）。
 
 ## 界面预览
 
@@ -138,6 +143,19 @@ sudo apt-get update
 # Ubuntu 24.04 LTS（Ubuntu 22.04 请使用 remotedesk_2.2.0_ubuntu22.04_amd64.deb）
 sudo apt-get install -y ./remotedesk_2.2.0_ubuntu24.04_amd64.deb
 sudo systemctl enable --now remotedesk-agent.service
+```
+
+### macOS（Apple Silicon & Intel Universal2）客户端与被控端快速安装
+
+macOS 13.0+ 用户（原生兼容 **Apple Silicon `arm64`** 与 **Intel `x86_64`**，无需 Rosetta 2 或外部运行时）可直接下载 Universal2 `.dmg` 拖入 `/Applications`，或使用仓库安装脚本一键安装应用、CLI 与 `launchd` 守护服务（隐私权限与完整说明见 [macOS 支持与使用指南](docs/macos-support-guide.md)）：
+
+```bash
+# 方式 1：从已下载的 Universal2 .dmg 安装并启用 launchd 守护服务
+bash packaging/macos/install-macos.sh --dmg ./RemoteDesk-2.2.0-macos-universal.dmg --enable-service
+
+# 方式 2：若直接拖拽安装未公证版本，首次运行可移除隔离属性
+xattr -dr com.apple.quarantine /Applications/RemoteDesk.app
+open /Applications/RemoteDesk.app
 ```
 
 ### 场景 A：同校园网 / 同局域网（零服务器直连）
@@ -224,6 +242,21 @@ dotnet run --project tests/RemoteDesk.Checks/RemoteDesk.Checks.csproj -c Release
 
 # 3. 打包 Ubuntu amd64 .deb 安装包（输出至 artifacts/releases/<version>/）
 bash packaging/linux/build-deb.sh
+```
+
+### 4. 在 macOS 编译与打包 Universal2（`.app` / `.dmg` / `.zip`）
+
+安装 **Xcode 15+**（含 macOS SDK 13.0+，零 Homebrew/CMake/FFmpeg/.NET 依赖）后执行（详见 [macOS 支持与使用指南](docs/macos-support-guide.md)）：
+
+```bash
+# 1. 编译并冒烟测试 Universal2 libRemoteDesk.StreamCore.dylib（arm64 + x86_64）
+bash native/build_streamcore_macos.sh
+
+# 2. 运行 SwiftPM 单元测试
+swift test --package-path src/RemoteDesk.macOS
+
+# 3. 编译 Universal2 RemoteDeskApp / remotedesk-agent 并打包 .app / .dmg / .zip / .sha256（输出至 dist/macos/）
+bash packaging/macos/build_macos_universal.sh --skip-streamcore
 ```
 
 ## 开源许可与致谢

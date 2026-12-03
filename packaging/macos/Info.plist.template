@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>RemoteDesk</string>
+	<key>CFBundleExecutable</key>
+	<string>RemoteDeskApp</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.remotedesk.macos</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh_CN</string>
+		<string>en</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>RemoteDesk</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD_NUMBER__</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>RemoteDesk 需要“辅助功能”权限以在被控端注入远程键鼠输入，并在控制端支持全局热键与游戏锁鼠模式。</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>RemoteDesk 需要音频权限以支持远程桌面低延迟音频采集与播放。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nvstream._tcp</string>
+		<string>_nvstream._udp</string>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 zhengbaiyang. Licensed under GNU GPL-3.0.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>RemoteDesk 需要“本地网络”权限以发现局域网内的 Sunshine 主机、建立直连串流通道及维护 EasyTier P2P 虚拟组网。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>RemoteDesk 需要访问音频设备以支持远程桌面音频流处理与播放。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>RemoteDesk 需要“屏幕录制”权限以共享本机桌面画面、支持被控端高刷串流及窗口防窥功能。</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>
