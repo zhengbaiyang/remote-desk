@@ -95,7 +95,8 @@ done
 if [[ -z "$VERSION" ]]; then
   CSPROJ_PATH="$REPO_ROOT/src/RemoteDesk/RemoteDesk.csproj"
   if [[ -f "$CSPROJ_PATH" ]]; then
-    VERSION="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$CSPROJ_PATH" | head -n 1 | tr -d '[:space:]\r')"
+    VERSION_MATCHES="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$CSPROJ_PATH")"
+    VERSION="$(head -n 1 <<< "$VERSION_MATCHES" | tr -d '[:space:]\r')"
   fi
   if [[ -z "$VERSION" ]]; then
     VERSION="2.2.1"
@@ -228,7 +229,8 @@ if ! grep -qw "arm64" <<<"$BIN_LIPO"; then
 fi
 
 echo "[build-ios] Verifying no non-system dynamic library dependencies..."
-if otool -L "$APP_BINARY" | grep -q "libRemoteDesk.StreamCore.dylib"; then
+OTOOL_OUT="$(otool -L "$APP_BINARY")"
+if grep -q "libRemoteDesk.StreamCore.dylib" <<< "$OTOOL_OUT"; then
   echo "Error: RemoteDesk unexpectedly references libRemoteDesk.StreamCore.dylib" >&2
   exit 1
 fi
@@ -286,7 +288,8 @@ if [[ -n "$APPEX_FOUND" ]]; then
   exit 1
 fi
 
-if plutil -convert xml1 -o - "$BUILT_APP/Info.plist" | grep -qi "networkextension"; then
+INFO_PLIST_XML="$(plutil -convert xml1 -o - "$BUILT_APP/Info.plist")"
+if grep -qi "networkextension" <<< "$INFO_PLIST_XML"; then
   echo "Error: forbidden NetworkExtension entry found in $BUILT_APP/Info.plist" >&2
   exit 1
 fi

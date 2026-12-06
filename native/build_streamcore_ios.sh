@@ -260,7 +260,7 @@ fi
 
 echo "=== Verifying exported rd_* symbols ==="
 NM_OUT="$("${NM_BIN}" -gU "${OUT_LIB}")"
-printf '%s\n' "${NM_OUT}" | grep -E ' _rd_' || true
+grep -E ' _rd_' <<< "${NM_OUT}" || true
 
 REQUIRED_SYMBOLS=(
     _rd_stream_query_supported_codecs
@@ -282,7 +282,7 @@ REQUIRED_SYMBOLS=(
 )
 
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
-    if ! printf '%s\n' "${NM_OUT}" | grep -Eq "[[:space:]]${sym}\$"; then
+    if ! grep -Eq "(^|[[:space:]])${sym}\$" <<< "${NM_OUT}"; then
         echo "ERROR: Missing expected symbol ${sym} in ${OUT_LIB}" >&2
         exit 1
     fi

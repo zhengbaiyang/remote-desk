@@ -121,7 +121,8 @@ export CARGO_PROFILE_RELEASE_STRIP="none"
 echo "Using iphoneos SDK=${SDK_PATH} (min iOS ${MIN_IOS}, target=${RUST_TARGET})"
 
 pushd "${SRC_DIR}" >/dev/null
-if ! rustup target list --installed | grep -qx "${RUST_TARGET}"; then
+INSTALLED_TARGETS="$(rustup target list --installed)"
+if ! grep -qx "${RUST_TARGET}" <<< "${INSTALLED_TARGETS}"; then
     echo "Installing Rust target ${RUST_TARGET}..."
     rustup target add "${RUST_TARGET}"
 fi
@@ -196,7 +197,7 @@ REQUIRED_SYMBOLS=(
 )
 
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
-    if ! printf '%s\n' "${NM_OUT}" | grep -Eq "[[:space:]]${sym}\$"; then
+    if ! grep -Eq "(^|[[:space:]])${sym}\$" <<< "${NM_OUT}"; then
         echo "ERROR: Missing expected symbol ${sym} in ${OUT_LIB}" >&2
         exit 1
     fi
