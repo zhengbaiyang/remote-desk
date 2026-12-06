@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -46,6 +47,12 @@ using HWND = void*;
 #endif
 
 std::mutex g_sessionMutex;
+std::condition_variable g_lifecycleCv;
+bool g_lifecycleBusy = false;
+
+std::mutex g_statsCvMutex;
+std::condition_variable g_statsCv;
+
 RdStreamCallbacks g_callbacks{};
 HWND g_targetHwnd = nullptr;
 int g_initViewportW = 1280;
@@ -55,8 +62,77 @@ int g_fullColorRange = 1;
 int g_sharpeningPercent = 30;
 std::atomic<bool> g_running{ false };
 std::atomic<bool> g_connected{ false };
+std::atomic<bool> g_connectionActive{ false };
 std::thread g_startThread;
 std::thread g_statsThread;
+
+bool StopRunningAndNotifyStats() {
+    bool wasRunning = false;
+    {
+        std::lock_guard<std::mutex> cvLock(g_statsCvMutex);
+        wasRunning = g_running.exchange(false, std::memory_order_acq_rel);
+    }
+    g_statsCv.notify_all();
+    return wasRunning;
+}
+
+struct LifecycleGuard {
+    std::unique_lock<std::mutex>& lock;
+
+    explicit LifecycleGuard(std::unique_lock<std::mutex>& l) : lock(l) {
+        g_lifecycleCv.wait(lock, []() { return !g_lifecycleBusy; });
+        g_lifecycleBusy = true;
+    }
+
+    ~LifecycleGuard() {
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        g_lifecycleBusy = false;
+        lock.unlock();
+        g_lifecycleCv.notify_all();
+    }
+};
+
+// Caller must hold g_sessionMutex (via lock) and own the lifecycle gate (g_lifecycleBusy == true).
+// Releases g_sessionMutex while interrupting, joining threads, and calling LiStopConnection().
+void StopStreamLocked(std::unique_lock<std::mutex>& lock) {
+    g_connected.store(false, std::memory_order_release);
+    StopRunningAndNotifyStats();
+
+    const bool needLiStop = g_connectionActive.exchange(false, std::memory_order_acq_rel);
+    std::thread statsThread = std::move(g_statsThread);
+    std::thread startThread = std::move(g_startThread);
+
+    lock.unlock();
+
+    if (needLiStop) {
+        LiInterruptConnection();
+    }
+
+    if (statsThread.joinable()) {
+        if (statsThread.get_id() != std::this_thread::get_id()) {
+            statsThread.join();
+        } else {
+            statsThread.detach();
+        }
+    }
+
+    if (startThread.joinable()) {
+        if (startThread.get_id() != std::this_thread::get_id()) {
+            startThread.join();
+        } else {
+            startThread.detach();
+        }
+    }
+
+    if (needLiStop) {
+        LiStopConnection();
+    }
+
+    lock.lock();
+    g_callbacks = RdStreamCallbacks{};
+}
 
 int VideoSetupCallback(int videoFormat, int width, int height, int redrawRate, void* /*context*/, int /*drFlags*/) {
     return RdVideoSetup(
@@ -109,8 +185,17 @@ void AudioDecodeAndPlayCallback(char* sampleData, int sampleLength) {
 }
 
 void StageStartingCallback(int stage) {
-    if (g_callbacks.on_stage) {
-        g_callbacks.on_stage(stage, LiGetStageName(stage));
+    if (!g_running.load(std::memory_order_acquire)) {
+        LiInterruptConnection();
+        return;
+    }
+    RdStageCallback onStage = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        onStage = g_callbacks.on_stage;
+    }
+    if (onStage) {
+        onStage(stage, LiGetStageName(stage));
     }
 }
 
@@ -118,34 +203,68 @@ void StageCompleteCallback(int /*stage*/) {
 }
 
 void StageFailedCallback(int stage, int errorCode) {
-    g_connected.store(false);
-    g_running.store(false);
-    if (g_callbacks.on_disconnected) {
+    g_connected.store(false, std::memory_order_release);
+    const bool wasRunning = StopRunningAndNotifyStats();
+    // Keep g_connectionActive true so rd_stream_stop() always guarantees Moonlight teardown.
+    if (!wasRunning) {
+        return;
+    }
+    RdDisconnectedCallback onDisconnected = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        onDisconnected = g_callbacks.on_disconnected;
+    }
+    if (onDisconnected) {
         const char* stageName = LiGetStageName(stage);
         std::string msg = std::string("连接阶段失败 [") + (stageName ? stageName : "未知") + "]";
-        g_callbacks.on_disconnected(errorCode != 0 ? errorCode : -1, msg.c_str());
+        onDisconnected(errorCode != 0 ? errorCode : -1, msg.c_str());
     }
 }
 
 void ConnectionStartedCallback() {
-    g_connected.store(true);
-    if (g_callbacks.on_connected) {
-        g_callbacks.on_connected();
+    if (!g_running.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_connected.store(true, std::memory_order_release);
+    RdConnectedCallback onConnected = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        onConnected = g_callbacks.on_connected;
+    }
+    if (onConnected) {
+        onConnected();
     }
 }
 
 void ConnectionTerminatedCallback(int errorCode) {
-    g_connected.store(false);
-    g_running.store(false);
-    if (g_callbacks.on_disconnected) {
+    g_connected.store(false, std::memory_order_release);
+    const bool wasRunning = StopRunningAndNotifyStats();
+    // Keep g_connectionActive true: Moonlight leaves internal threads/stage active until LiStopConnection().
+    if (!wasRunning) {
+        return;
+    }
+    RdDisconnectedCallback onDisconnected = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        onDisconnected = g_callbacks.on_disconnected;
+    }
+    if (onDisconnected) {
         const char* msg = (errorCode == 0) ? "远控会话已正常结束" : "远控连接意外断开";
-        g_callbacks.on_disconnected(errorCode, msg);
+        onDisconnected(errorCode, msg);
     }
 }
 
 void ConnectionStatusUpdateCallback(int connectionStatus) {
-    if (g_callbacks.on_connection_status) {
-        g_callbacks.on_connection_status(connectionStatus == CONN_STATUS_POOR ? 1 : 0);
+    if (!g_running.load(std::memory_order_acquire)) {
+        return;
+    }
+    RdConnectionStatusCallback onStatus = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        onStatus = g_callbacks.on_connection_status;
+    }
+    if (onStatus) {
+        onStatus(connectionStatus == CONN_STATUS_POOR ? 1 : 0);
     }
 }
 
@@ -176,9 +295,12 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
     }
 #endif
 
-    rd_stream_stop();
+    std::unique_lock<std::mutex> lock(g_sessionMutex);
+    LifecycleGuard gate(lock);
 
-    std::lock_guard<std::mutex> lock(g_sessionMutex);
+    // Cleanly tear down any previous session without holding g_sessionMutex across joins or LiStopConnection().
+    StopStreamLocked(lock);
+
     g_callbacks = callbacks ? *callbacks : RdStreamCallbacks{};
     g_targetHwnd = static_cast<HWND>(config->hwnd);
     g_initViewportW = config->viewport_width > 0 ? config->viewport_width : 1280;
@@ -263,10 +385,18 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
 
     int serverCodecMask = config->server_codec_mode_support != 0 ? config->server_codec_mode_support : SCM_H264;
 
-    g_running.store(true);
-    g_connected.store(false);
+    {
+        std::lock_guard<std::mutex> cvLock(g_statsCvMutex);
+        g_running.store(true, std::memory_order_release);
+    }
+    g_connected.store(false, std::memory_order_release);
+    g_connectionActive.store(true, std::memory_order_release);
 
     g_startThread = std::thread([hostStr, appVerStr, gfeVerStr, rtspStr, streamCfg, serverCodecMask]() mutable {
+        if (!g_running.load(std::memory_order_acquire) || !g_connectionActive.load(std::memory_order_acquire)) {
+            return;
+        }
+
         SERVER_INFORMATION serverInfo;
         LiInitializeServerInformation(&serverInfo);
         serverInfo.address = hostStr.c_str();
@@ -303,33 +433,55 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
         cl.connectionStatusUpdate = ConnectionStatusUpdateCallback;
 
         int err = LiStartConnection(&serverInfo, &streamCfg, &cl, &dr, &ar, nullptr, 0, nullptr, 0);
-        if (err != 0 && g_running.load()) {
-            g_running.store(false);
-            g_connected.store(false);
-            if (g_callbacks.on_disconnected) {
-                g_callbacks.on_disconnected(err, "无法建立串流通道，请检查网络或目标主机状态。");
+        if (err != 0) {
+            g_connected.store(false, std::memory_order_release);
+            if (StopRunningAndNotifyStats()) {
+                RdDisconnectedCallback onDisconnected = nullptr;
+                {
+                    std::lock_guard<std::mutex> cbLock(g_sessionMutex);
+                    onDisconnected = g_callbacks.on_disconnected;
+                }
+                if (onDisconnected) {
+                    onDisconnected(err, "无法建立串流通道，请检查网络或目标主机状态。");
+                }
             }
         }
     });
 
     g_statsThread = std::thread([]() {
-        while (g_running.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            if (!g_running.load()) {
+        std::unique_lock<std::mutex> cvLock(g_statsCvMutex);
+        while (g_running.load(std::memory_order_acquire)) {
+            g_statsCv.wait_for(cvLock, std::chrono::milliseconds(500), []() {
+                return !g_running.load(std::memory_order_acquire);
+            });
+            if (!g_running.load(std::memory_order_acquire)) {
                 break;
             }
-            if (!g_connected.load() || !g_callbacks.on_stats) {
+            if (!g_connected.load(std::memory_order_acquire)) {
                 continue;
             }
 
-            RdStreamStats stats{};
-            RdVideoGetSnapshot(&stats);
-            uint32_t rtt = 0, rttVar = 0;
-            if (LiGetEstimatedRttInfo(&rtt, &rttVar)) {
-                stats.rtt_ms = rtt;
-                stats.rtt_variance_ms = rttVar;
+            cvLock.unlock();
+
+            RdStatsCallback onStats = nullptr;
+            {
+                std::lock_guard<std::mutex> cbLock(g_sessionMutex);
+                onStats = g_callbacks.on_stats;
             }
-            g_callbacks.on_stats(&stats);
+            if (onStats) {
+                RdStreamStats stats{};
+                RdVideoGetSnapshot(&stats);
+                uint32_t rtt = 0, rttVar = 0;
+                if (LiGetEstimatedRttInfo(&rtt, &rttVar)) {
+                    stats.rtt_ms = rtt;
+                    stats.rtt_variance_ms = rttVar;
+                }
+                if (g_running.load(std::memory_order_acquire) && g_connected.load(std::memory_order_acquire)) {
+                    onStats(&stats);
+                }
+            }
+
+            cvLock.lock();
         }
     });
 
@@ -337,23 +489,15 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
 }
 
 void RD_CALL rd_stream_stop(void) {
-    bool wasRunning = g_running.exchange(false);
-    g_connected.store(false);
-
-    if (wasRunning) {
+    g_connected.store(false, std::memory_order_release);
+    StopRunningAndNotifyStats();
+    if (g_connectionActive.load(std::memory_order_acquire)) {
         LiInterruptConnection();
     }
 
-    if (g_statsThread.joinable()) {
-        g_statsThread.join();
-    }
-    if (g_startThread.joinable()) {
-        g_startThread.join();
-    }
-
-    if (wasRunning) {
-        LiStopConnection();
-    }
+    std::unique_lock<std::mutex> lock(g_sessionMutex);
+    LifecycleGuard gate(lock);
+    StopStreamLocked(lock);
 }
 
 void RD_CALL rd_stream_resize(int width, int height) {

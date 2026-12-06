@@ -27,8 +27,8 @@ struct VideoState {
     int videoFormat = 0;
     int streamW = 0;
     int streamH = 0;
-    int viewportW = 1280;
-    int viewportH = 720;
+    std::atomic<int> viewportW{ 1280 };
+    std::atomic<int> viewportH{ 720 };
     int redrawRate = 60;
     bool preferHw = true;
     bool fullColorRange = true;
@@ -409,6 +409,41 @@ void UpdateTelemetryWindow(VideoState& s, double decodeMs) {
     }
 }
 
+// Caller must hold g_video.mutex.
+void RdVideoCleanupLocked() {
+    g_video.stopping.store(true, std::memory_order_release);
+    g_video.streamStarted.store(false, std::memory_order_release);
+
+    CloseDecoderContext(g_video);
+    if (g_video.swsCtx) {
+        sws_freeContext(g_video.swsCtx);
+        g_video.swsCtx = nullptr;
+    }
+    if (g_video.pkt) {
+        av_packet_free(&g_video.pkt);
+    }
+    if (g_video.decFrame) {
+        av_frame_free(&g_video.decFrame);
+    }
+    if (g_video.swFrame) {
+        av_frame_free(&g_video.swFrame);
+    }
+
+    g_video.stagingNal.clear();
+    g_video.casScratch.clear();
+
+    {
+        std::lock_guard<std::mutex> frameLock(g_video.frameMutex);
+        g_video.buffers[0].clear();
+        g_video.buffers[1].clear();
+        g_video.frontIdx = 0;
+        g_video.latestWidth = 0;
+        g_video.latestHeight = 0;
+        g_video.latestStride = 0;
+        g_video.latestFrameIndex = 0;
+    }
+}
+
 } // namespace
 
 uint32_t RdQuerySupportedVideoCodecs() {
@@ -446,12 +481,12 @@ uint32_t RdQuerySupportedVideoCodecs() {
 
 int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, void* /*hwnd*/, int viewportW, int viewportH, int hardwareDecode, int fullColorRange, int sharpeningPercent) {
     std::lock_guard<std::mutex> lock(g_video.mutex);
-    g_video.stopping.store(false);
+    g_video.stopping.store(false, std::memory_order_release);
     g_video.videoFormat = videoFormat;
     g_video.streamW = width > 0 ? width : 1920;
     g_video.streamH = height > 0 ? height : 1080;
-    g_video.viewportW = viewportW > 0 ? viewportW : 1280;
-    g_video.viewportH = viewportH > 0 ? viewportH : 720;
+    g_video.viewportW.store(viewportW > 0 ? viewportW : 1280, std::memory_order_relaxed);
+    g_video.viewportH.store(viewportH > 0 ? viewportH : 720, std::memory_order_relaxed);
     g_video.redrawRate = redrawRate > 0 ? redrawRate : 60;
     g_video.preferHw = (hardwareDecode != 0);
     g_video.fullColorRange = (fullColorRange != 0);
@@ -488,11 +523,12 @@ int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, void* /
         g_video.swFrame = av_frame_alloc();
     }
     if (!g_video.pkt || !g_video.decFrame || !g_video.swFrame) {
-        RdVideoCleanup();
+        RdVideoCleanupLocked();
         return -1;
     }
 
     if (!OpenDecoderWithMode(g_video, g_video.preferHw)) {
+        RdVideoCleanupLocked();
         return -2;
     }
 
@@ -501,51 +537,22 @@ int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, void* /
 
 void RdVideoStart() {
     std::lock_guard<std::mutex> lock(g_video.mutex);
-    g_video.streamStarted.store(true);
+    g_video.streamStarted.store(true, std::memory_order_release);
 }
 
 void RdVideoStop() {
-    g_video.stopping.store(true);
+    g_video.stopping.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_video.mutex);
-    g_video.streamStarted.store(false);
+    g_video.streamStarted.store(false, std::memory_order_release);
     if (g_video.codecCtx) {
         avcodec_flush_buffers(g_video.codecCtx);
     }
 }
 
 void RdVideoCleanup() {
-    g_video.stopping.store(true);
+    g_video.stopping.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_video.mutex);
-    g_video.streamStarted.store(false);
-
-    CloseDecoderContext(g_video);
-    if (g_video.swsCtx) {
-        sws_freeContext(g_video.swsCtx);
-        g_video.swsCtx = nullptr;
-    }
-    if (g_video.pkt) {
-        av_packet_free(&g_video.pkt);
-    }
-    if (g_video.decFrame) {
-        av_frame_free(&g_video.decFrame);
-    }
-    if (g_video.swFrame) {
-        av_frame_free(&g_video.swFrame);
-    }
-
-    g_video.stagingNal.clear();
-    g_video.casScratch.clear();
-
-    {
-        std::lock_guard<std::mutex> frameLock(g_video.frameMutex);
-        g_video.buffers[0].clear();
-        g_video.buffers[1].clear();
-        g_video.frontIdx = 0;
-        g_video.latestWidth = 0;
-        g_video.latestHeight = 0;
-        g_video.latestStride = 0;
-        g_video.latestFrameIndex = 0;
-    }
+    RdVideoCleanupLocked();
 }
 
 int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
@@ -654,10 +661,9 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 }
 
 void RdVideoResize(int width, int height) {
-    std::lock_guard<std::mutex> lock(g_video.mutex);
     if (width >= 16 && height >= 16) {
-        g_video.viewportW = width;
-        g_video.viewportH = height;
+        g_video.viewportW.store(width, std::memory_order_relaxed);
+        g_video.viewportH.store(height, std::memory_order_relaxed);
     }
 }
 

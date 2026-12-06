@@ -200,7 +200,6 @@ struct ShaderParamsCB {
 static_assert(sizeof(ShaderParamsCB) == 48, "ShaderParamsCB must be 16-byte aligned");
 
 struct VideoState {
-    std::mutex mutex;
     HWND hwnd = nullptr;
     int viewportW = 1280;
     int viewportH = 720;
@@ -210,7 +209,6 @@ struct VideoState {
     int videoFormat = VIDEO_FORMAT_H264;
     bool preferHw = true;
     bool fullColorRange = true;
-    std::atomic<int> sharpeningPercent{ 30 };
     int activeColorSpace = COLORSPACE_REC_709;
     bool hdrActive = false;
     bool displaySupportsHdr = false;
@@ -219,12 +217,12 @@ struct VideoState {
     bool isAsyncMft = false;
     bool mfStarted = false;
     bool comInited = false;
+    DWORD comInitThreadId = 0;
     bool streamStarted = false;
     bool shaderReady = false;
     bool usingShaderRenderer = false;
     GUID outputSubtype = MFVideoFormat_NV12;
     DXGI_COLOR_SPACE_TYPE currentSwapChainColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    std::atomic<bool> stopping{ false };
 
     ComPtr<ID3D11Device> d3dDevice;
     ComPtr<ID3D11DeviceContext> d3dContext;
@@ -264,11 +262,7 @@ struct VideoState {
 
     std::vector<uint8_t> stagingNal;
 
-    // Telemetry
-    std::atomic<uint64_t> rxFramesInWindow{ 0 };
-    std::atomic<uint64_t> txFramesInWindow{ 0 };
-    std::atomic<uint64_t> bytesInWindow{ 0 };
-    std::atomic<uint32_t> droppedFrames{ 0 };
+    // Telemetry (protected by g_videoMutex)
     double lastRxFps = 0.0;
     double lastTxFps = 0.0;
     double lastDecodeMs = 0.0;
@@ -276,7 +270,16 @@ struct VideoState {
     std::chrono::steady_clock::time_point windowStart = std::chrono::steady_clock::now();
 };
 
+std::mutex g_videoMutex;
 VideoState g_video;
+std::atomic<int> g_sharpeningPercent{ 30 };
+std::atomic<bool> g_stopping{ false };
+std::atomic<uint64_t> g_pendingResizeDims{ 0 };
+std::atomic<bool> g_resizePending{ false };
+std::atomic<uint64_t> g_rxFramesInWindow{ 0 };
+std::atomic<uint64_t> g_txFramesInWindow{ 0 };
+std::atomic<uint64_t> g_bytesInWindow{ 0 };
+std::atomic<uint32_t> g_droppedFrames{ 0 };
 
 void ResetRenderCaches(VideoState& s) {
     s.cachedSrvY.Reset();
@@ -875,7 +878,7 @@ bool RenderWithShader(VideoState& s, ID3D11Texture2D* srcTex, const D3D11_TEXTUR
     cb.fullRange = s.fullColorRange ? 1 : 0;
     cb.colorSpace = s.hdrActive ? COLORSPACE_REC_2020 : s.activeColorSpace;
     cb.hdrMode = s.hdrActive ? ((s.swapChain10Bit && s.displaySupportsHdr) ? 1 : 2) : 0;
-    cb.sharpness = static_cast<float>(std::clamp(s.sharpeningPercent.load(std::memory_order_relaxed), 0, 100)) / 100.0f;
+    cb.sharpness = static_cast<float>(std::clamp(g_sharpeningPercent.load(std::memory_order_relaxed), 0, 100)) / 100.0f;
     cb.is10Bit = is10Bit ? 1.0f : 0.0f;
     s.d3dContext->UpdateSubresource(s.psConstBuf.Get(), 0, nullptr, &cb, 0, 0);
 
@@ -994,10 +997,46 @@ bool RenderWithVideoProcessor(VideoState& s, ID3D11Texture2D* srcTex, const D3D1
     return true;
 }
 
+void ApplyPendingResizeLocked(VideoState& s) {
+    if (!g_resizePending.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const uint64_t packed = g_pendingResizeDims.load(std::memory_order_acquire);
+    const int width = static_cast<int>(static_cast<uint32_t>(packed >> 32));
+    const int height = static_cast<int>(static_cast<uint32_t>(packed & 0xFFFFFFFFu));
+    if (!s.swapChain || width < 16 || height < 16) {
+        return;
+    }
+    if (width == s.viewportW && height == s.viewportH) {
+        return;
+    }
+
+    if (s.d3dContext) {
+        s.d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    s.backBufferRtv.Reset();
+    ResetRenderCaches(s);
+
+    const int prevW = s.viewportW;
+    const int prevH = s.viewportH;
+    if (SUCCEEDED(s.swapChain->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0))) {
+        s.viewportW = width;
+        s.viewportH = height;
+    } else {
+        s.viewportW = prevW;
+        s.viewportH = prevH;
+    }
+    CreateBackBufferAndVp(s);
+}
+
 bool RenderTextureToSwapChain(VideoState& s, ID3D11Texture2D* srcTex, UINT subresourceIdx) {
     if (!srcTex) {
         return false;
     }
+
+    ApplyPendingResizeLocked(s);
+
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);
 
@@ -1108,7 +1147,7 @@ bool RenderOutputSample(VideoState& s, IMFSample* sample) {
 
 bool DrainDecoderOutput(VideoState& s) {
     bool renderedAny = false;
-    while (!s.stopping.load()) {
+    while (!g_stopping.load(std::memory_order_acquire)) {
         MFT_OUTPUT_STREAM_INFO info{};
         s.decoder->GetOutputStreamInfo(0, &info);
 
@@ -1159,7 +1198,7 @@ bool DrainDecoderOutput(VideoState& s) {
 
         if (outBuf.pSample) {
             if (RenderOutputSample(s, outBuf.pSample)) {
-                s.txFramesInWindow.fetch_add(1, std::memory_order_relaxed);
+                g_txFramesInWindow.fetch_add(1, std::memory_order_relaxed);
                 renderedAny = true;
             }
             if (!callerSample) {
@@ -1177,13 +1216,62 @@ void UpdateTelemetryWindow(VideoState& s, double decodeMs) {
     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - s.windowStart).count();
     if (elapsedMs >= 500) {
         double secs = elapsedMs / 1000.0;
-        uint64_t rx = s.rxFramesInWindow.exchange(0, std::memory_order_relaxed);
-        uint64_t tx = s.txFramesInWindow.exchange(0, std::memory_order_relaxed);
-        uint64_t bytes = s.bytesInWindow.exchange(0, std::memory_order_relaxed);
+        uint64_t rx = g_rxFramesInWindow.exchange(0, std::memory_order_relaxed);
+        uint64_t tx = g_txFramesInWindow.exchange(0, std::memory_order_relaxed);
+        uint64_t bytes = g_bytesInWindow.exchange(0, std::memory_order_relaxed);
         s.lastRxFps = rx / secs;
         s.lastTxFps = tx / secs;
         s.lastBitrateKbps = static_cast<uint32_t>((bytes * 8.0) / (secs * 1000.0));
         s.windowStart = now;
+    }
+}
+
+// Unlocked cleanup helper: operates on an owned VideoState without acquiring g_videoMutex.
+void RdVideoCleanupLocked(VideoState& s) {
+    s.streamStarted = false;
+
+    if (s.decoder) {
+        s.decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        s.decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    }
+    s.eventGen.Reset();
+    s.decoder.Reset();
+    s.dxgiManager.Reset();
+    ResetRenderCaches(s);
+    s.psConstBuf.Reset();
+    s.linearSampler.Reset();
+    s.ps.Reset();
+    s.vs.Reset();
+    s.shaderReady = false;
+    s.usingShaderRenderer = false;
+    s.cpuUploadTex.Reset();
+    s.cpuUploadFmt = DXGI_FORMAT_UNKNOWN;
+    s.cpuUploadW = 0;
+    s.cpuUploadH = 0;
+    s.videoProcessor.Reset();
+    s.vpEnum.Reset();
+    s.videoContext.Reset();
+    s.videoDevice.Reset();
+    if (s.d3dContext) {
+        s.d3dContext->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+    s.backBufferRtv.Reset();
+    s.swapChain.Reset();
+    s.d3dContext.Reset();
+    s.d3dDevice.Reset();
+    s.stagingNal.clear();
+    s.cpuUploadBuffer.clear();
+
+    if (s.mfStarted) {
+        MFShutdown();
+        s.mfStarted = false;
+    }
+    if (s.comInited) {
+        if (s.comInitThreadId == GetCurrentThreadId()) {
+            CoUninitialize();
+        }
+        s.comInited = false;
+        s.comInitThreadId = 0;
     }
 }
 
@@ -1222,59 +1310,100 @@ uint32_t RdQuerySupportedVideoCodecs() {
 }
 
 int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, HWND hwnd, int viewportW, int viewportH, int hardwareDecode, int fullColorRange, int sharpeningPercent) {
-    std::lock_guard<std::mutex> lock(g_video.mutex);
-    g_video.stopping.store(false);
-    g_video.videoFormat = videoFormat;
-    g_video.streamW = width;
-    g_video.streamH = height;
-    g_video.redrawRate = redrawRate > 0 ? redrawRate : 60;
-    g_video.preferHw = (hardwareDecode != 0);
-    g_video.fullColorRange = (fullColorRange != 0);
-    g_video.sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
-    g_video.activeColorSpace = COLORSPACE_REC_709;
-    g_video.hdrActive = false;
-    g_video.usingShaderRenderer = false;
-    g_video.outputSubtype = MFVideoFormat_NV12;
-    g_video.rxFramesInWindow.store(0);
-    g_video.txFramesInWindow.store(0);
-    g_video.bytesInWindow.store(0);
-    g_video.droppedFrames.store(0);
-    g_video.lastRxFps = 0.0;
-    g_video.lastTxFps = 0.0;
-    g_video.lastDecodeMs = 0.0;
-    g_video.lastBitrateKbps = 0;
-    g_video.windowStart = std::chrono::steady_clock::now();
+    // 1. Move any prior pipeline out under lock and tear it down outside g_videoMutex.
+    VideoState previous{};
+    {
+        std::lock_guard<std::mutex> lock(g_videoMutex);
+        previous = std::move(g_video);
+        g_video = VideoState{};
+        g_stopping.store(false, std::memory_order_release);
+        g_sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
+        g_rxFramesInWindow.store(0, std::memory_order_relaxed);
+        g_txFramesInWindow.store(0, std::memory_order_relaxed);
+        g_bytesInWindow.store(0, std::memory_order_relaxed);
+        g_droppedFrames.store(0, std::memory_order_relaxed);
+    }
+    RdVideoCleanupLocked(previous);
+
+    // 2. Stage D3D11, DXGI SwapChain (CreateSwapChainForHwnd / MakeWindowAssociation may
+    //    synchronously SendMessage to hwnd), shaders, and MFT decoder WITHOUT holding g_videoMutex.
+    VideoState staged{};
+    staged.videoFormat = videoFormat;
+    staged.streamW = width;
+    staged.streamH = height;
+    staged.redrawRate = redrawRate > 0 ? redrawRate : 60;
+    staged.preferHw = (hardwareDecode != 0);
+    staged.fullColorRange = (fullColorRange != 0);
+    staged.activeColorSpace = COLORSPACE_REC_709;
+    staged.hdrActive = false;
+    staged.usingShaderRenderer = false;
+    staged.outputSubtype = MFVideoFormat_NV12;
+    staged.windowStart = std::chrono::steady_clock::now();
+
+    int initW = viewportW;
+    int initH = viewportH;
+    if (g_resizePending.load(std::memory_order_acquire)) {
+        const uint64_t packed = g_pendingResizeDims.load(std::memory_order_acquire);
+        const int pw = static_cast<int>(static_cast<uint32_t>(packed >> 32));
+        const int ph = static_cast<int>(static_cast<uint32_t>(packed & 0xFFFFFFFFu));
+        if (pw >= 16 && ph >= 16) {
+            initW = pw;
+            initH = ph;
+        }
+    }
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    g_video.comInited = SUCCEEDED(comHr);
+    staged.comInited = SUCCEEDED(comHr);
+    staged.comInitThreadId = staged.comInited ? GetCurrentThreadId() : 0;
 
     if (SUCCEEDED(MFStartup(MF_VERSION))) {
-        g_video.mfStarted = true;
+        staged.mfStarted = true;
     } else {
+        RdVideoCleanupLocked(staged);
         return -1;
     }
 
-    if (!InitD3D11(g_video, hwnd, viewportW, viewportH)) {
-        RdVideoCleanup();
+    if (g_stopping.load(std::memory_order_acquire)) {
+        RdVideoCleanupLocked(staged);
         return -2;
     }
 
-    if (!InitDecoder(g_video)) {
-        RdVideoCleanup();
+    if (!InitD3D11(staged, hwnd, initW, initH)) {
+        RdVideoCleanupLocked(staged);
+        return -2;
+    }
+
+    if (g_stopping.load(std::memory_order_acquire)) {
+        RdVideoCleanupLocked(staged);
         return -3;
     }
 
-    return 0;
+    if (!InitDecoder(staged)) {
+        RdVideoCleanupLocked(staged);
+        return -3;
+    }
+
+    // 3. Commit staged pipeline into g_video under lock.
+    {
+        std::lock_guard<std::mutex> lock(g_videoMutex);
+        if (!g_stopping.load(std::memory_order_acquire)) {
+            g_video = std::move(staged);
+            return 0;
+        }
+    }
+
+    RdVideoCleanupLocked(staged);
+    return -4;
 }
 
 void RdVideoStart() {
-    std::lock_guard<std::mutex> lock(g_video.mutex);
+    std::lock_guard<std::mutex> lock(g_videoMutex);
     g_video.streamStarted = true;
 }
 
 void RdVideoStop() {
-    g_video.stopping.store(true);
-    std::lock_guard<std::mutex> lock(g_video.mutex);
+    g_stopping.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_videoMutex);
     g_video.streamStarted = false;
     if (g_video.decoder) {
         g_video.decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -1282,55 +1411,27 @@ void RdVideoStop() {
 }
 
 void RdVideoCleanup() {
-    g_video.stopping.store(true);
-    std::lock_guard<std::mutex> lock(g_video.mutex);
+    g_stopping.store(true, std::memory_order_release);
+    g_resizePending.store(false, std::memory_order_release);
+    g_pendingResizeDims.store(0, std::memory_order_release);
 
-    if (g_video.decoder) {
-        g_video.decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-        g_video.decoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    VideoState toDestroy{};
+    {
+        std::lock_guard<std::mutex> lock(g_videoMutex);
+        toDestroy = std::move(g_video);
+        g_video = VideoState{};
     }
-    g_video.eventGen.Reset();
-    g_video.decoder.Reset();
-    g_video.dxgiManager.Reset();
-    ResetRenderCaches(g_video);
-    g_video.psConstBuf.Reset();
-    g_video.linearSampler.Reset();
-    g_video.ps.Reset();
-    g_video.vs.Reset();
-    g_video.shaderReady = false;
-    g_video.cpuUploadTex.Reset();
-    g_video.cpuUploadFmt = DXGI_FORMAT_UNKNOWN;
-    g_video.cpuUploadW = 0;
-    g_video.cpuUploadH = 0;
-    g_video.videoProcessor.Reset();
-    g_video.vpEnum.Reset();
-    g_video.videoContext.Reset();
-    g_video.videoDevice.Reset();
-    g_video.backBufferRtv.Reset();
-    g_video.swapChain.Reset();
-    g_video.d3dContext.Reset();
-    g_video.d3dDevice.Reset();
-    g_video.stagingNal.clear();
-    g_video.cpuUploadBuffer.clear();
-
-    if (g_video.mfStarted) {
-        MFShutdown();
-        g_video.mfStarted = false;
-    }
-    if (g_video.comInited) {
-        CoUninitialize();
-        g_video.comInited = false;
-    }
+    RdVideoCleanupLocked(toDestroy);
 }
 
 int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
-    if (!decodeUnit || g_video.stopping.load()) {
+    if (!decodeUnit || g_stopping.load(std::memory_order_acquire)) {
         return DR_OK;
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(g_video.mutex);
-    if (!g_video.decoder || g_video.stopping.load()) {
+    std::lock_guard<std::mutex> lock(g_videoMutex);
+    if (!g_video.decoder || g_stopping.load(std::memory_order_acquire)) {
         return DR_OK;
     }
 
@@ -1340,8 +1441,8 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     }
     g_video.activeColorSpace = static_cast<int>(decodeUnit->colorspace);
 
-    g_video.rxFramesInWindow.fetch_add(1, std::memory_order_relaxed);
-    g_video.bytesInWindow.fetch_add(static_cast<uint64_t>(decodeUnit->fullLength), std::memory_order_relaxed);
+    g_rxFramesInWindow.fetch_add(1, std::memory_order_relaxed);
+    g_bytesInWindow.fetch_add(static_cast<uint64_t>(decodeUnit->fullLength), std::memory_order_relaxed);
 
     g_video.stagingNal.resize(static_cast<size_t>(decodeUnit->fullLength));
     size_t offset = 0;
@@ -1396,7 +1497,7 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
         hr = g_video.decoder->ProcessInput(0, inSample.Get(), 0);
     }
     if (FAILED(hr)) {
-        g_video.droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        g_droppedFrames.fetch_add(1, std::memory_order_relaxed);
         return DR_NEED_IDR;
     }
 
@@ -1409,21 +1510,18 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 }
 
 void RdVideoResize(int width, int height) {
-    std::lock_guard<std::mutex> lock(g_video.mutex);
-    if (!g_video.swapChain || width < 16 || height < 16) {
+    // Lock-free: WPF UI thread (WM_SIZE) must never block on g_videoMutex.
+    if (width < 16 || height < 16) {
         return;
     }
-
-    g_video.viewportW = width;
-    g_video.viewportH = height;
-    g_video.backBufferRtv.Reset();
-    if (SUCCEEDED(g_video.swapChain->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0))) {
-        CreateBackBufferAndVp(g_video);
-    }
+    const uint64_t packed = (static_cast<uint64_t>(static_cast<uint32_t>(width)) << 32) |
+                            static_cast<uint64_t>(static_cast<uint32_t>(height));
+    g_pendingResizeDims.store(packed, std::memory_order_release);
+    g_resizePending.store(true, std::memory_order_release);
 }
 
 void RdVideoSetSharpening(int sharpeningPercent) {
-    g_video.sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
+    g_sharpeningPercent.store(std::clamp(sharpeningPercent, 0, 100), std::memory_order_relaxed);
 }
 
 void RdVideoGetSnapshot(RdStreamStats* outStats) {
@@ -1431,12 +1529,12 @@ void RdVideoGetSnapshot(RdStreamStats* outStats) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(g_video.mutex);
+    std::lock_guard<std::mutex> lock(g_videoMutex);
     outStats->received_fps = g_video.lastRxFps;
     outStats->rendered_fps = g_video.lastTxFps;
     outStats->decode_time_ms = g_video.lastDecodeMs;
     outStats->bitrate_kbps = g_video.lastBitrateKbps;
-    outStats->dropped_frames = g_video.droppedFrames.load(std::memory_order_relaxed);
+    outStats->dropped_frames = g_droppedFrames.load(std::memory_order_relaxed);
     outStats->video_width = g_video.streamW;
     outStats->video_height = g_video.streamH;
     outStats->active_codec = FormatToPrefCodec(g_video.videoFormat);

@@ -7,19 +7,31 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 namespace {
 
+struct PaSimpleDeleter {
+    void operator()(pa_simple* p) const noexcept {
+        if (p) {
+            pa_simple_free(p);
+        }
+    }
+};
+
 struct AudioState {
     std::mutex mutex;
+    std::mutex writeMutex;
     OpusMSDecoder* decoder = nullptr;
-    pa_simple* paSimple = nullptr;
+    std::shared_ptr<pa_simple> paSimple;
     int channels = 2;
     int sampleRate = 48000;
     int samplesPerFrame = 240;
-    bool started = false;
+    std::atomic<bool> started{ false };
+    std::atomic<bool> stopping{ false };
     std::atomic<bool> muted{ false };
     std::vector<int16_t> pcmBuffer;
 };
@@ -33,43 +45,32 @@ int RdAudioInit(int /*audioConfiguration*/, const POPUS_MULTISTREAM_CONFIGURATIO
         return -1;
     }
 
-    std::lock_guard<std::mutex> lock(g_audio.mutex);
-
-    if (g_audio.paSimple) {
-        pa_simple_free(g_audio.paSimple);
-        g_audio.paSimple = nullptr;
-    }
-    if (g_audio.decoder) {
-        opus_multistream_decoder_destroy(g_audio.decoder);
-        g_audio.decoder = nullptr;
-    }
+    const int channels = opusConfig->channelCount;
+    const int sampleRate = opusConfig->sampleRate > 0 ? opusConfig->sampleRate : 48000;
+    const int samplesPerFrame = opusConfig->samplesPerFrame > 0 ? opusConfig->samplesPerFrame : 240;
 
     int opusErr = 0;
-    g_audio.decoder = opus_multistream_decoder_create(
-        opusConfig->sampleRate,
-        opusConfig->channelCount,
+    OpusMSDecoder* newDecoder = opus_multistream_decoder_create(
+        sampleRate,
+        channels,
         opusConfig->streams,
         opusConfig->coupledStreams,
         opusConfig->mapping,
         &opusErr);
-    if (!g_audio.decoder || opusErr != OPUS_OK) {
+    if (!newDecoder || opusErr != OPUS_OK) {
+        if (newDecoder) {
+            opus_multistream_decoder_destroy(newDecoder);
+        }
         return -2;
     }
 
-    g_audio.channels = opusConfig->channelCount;
-    g_audio.sampleRate = opusConfig->sampleRate > 0 ? opusConfig->sampleRate : 48000;
-    g_audio.samplesPerFrame = opusConfig->samplesPerFrame > 0 ? opusConfig->samplesPerFrame : 240;
-    const size_t maxFrames = static_cast<size_t>(std::max(g_audio.samplesPerFrame * 2, 5760));
-    g_audio.pcmBuffer.resize(maxFrames * static_cast<size_t>(g_audio.channels));
-    g_audio.started = false;
-
     pa_sample_spec ss{};
     ss.format = PA_SAMPLE_S16LE;
-    ss.rate = static_cast<uint32_t>(g_audio.sampleRate);
-    ss.channels = static_cast<uint8_t>(g_audio.channels);
+    ss.rate = static_cast<uint32_t>(sampleRate);
+    ss.channels = static_cast<uint8_t>(channels);
 
-    const uint32_t bytesPerSec = static_cast<uint32_t>(g_audio.sampleRate) *
-                                 static_cast<uint32_t>(g_audio.channels) *
+    const uint32_t bytesPerSec = static_cast<uint32_t>(sampleRate) *
+                                 static_cast<uint32_t>(channels) *
                                  static_cast<uint32_t>(sizeof(int16_t));
     const uint32_t targetBytes = std::max<uint32_t>(bytesPerSec / 25, 1024); // ~40ms low-latency buffer
 
@@ -81,7 +82,7 @@ int RdAudioInit(int /*audioConfiguration*/, const POPUS_MULTISTREAM_CONFIGURATIO
     attr.fragsize = static_cast<uint32_t>(-1);
 
     int paErr = 0;
-    g_audio.paSimple = pa_simple_new(
+    pa_simple* rawPa = pa_simple_new(
         nullptr,
         "RemoteDesk",
         PA_STREAM_PLAYBACK,
@@ -91,69 +92,148 @@ int RdAudioInit(int /*audioConfiguration*/, const POPUS_MULTISTREAM_CONFIGURATIO
         nullptr,
         &attr,
         &paErr);
+    std::shared_ptr<pa_simple> newPa;
+    if (rawPa) {
+        newPa = std::shared_ptr<pa_simple>(rawPa, PaSimpleDeleter{});
+    }
     // If PulseAudio/PipeWire is unavailable (e.g. headless CI or WSL2 without audio),
     // fall back silently so video streaming continues without error.
+
+    std::shared_ptr<pa_simple> oldPa;
+    OpusMSDecoder* oldDecoder = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_audio.mutex);
+        oldPa = std::move(g_audio.paSimple);
+        oldDecoder = g_audio.decoder;
+
+        g_audio.decoder = newDecoder;
+        g_audio.paSimple = std::move(newPa);
+        g_audio.channels = channels;
+        g_audio.sampleRate = sampleRate;
+        g_audio.samplesPerFrame = samplesPerFrame;
+        const size_t maxFrames = static_cast<size_t>(std::max(samplesPerFrame * 2, 5760));
+        g_audio.pcmBuffer.resize(maxFrames * static_cast<size_t>(channels));
+        g_audio.started.store(false, std::memory_order_release);
+        g_audio.stopping.store(false, std::memory_order_release);
+    }
+
+    if (oldDecoder) {
+        opus_multistream_decoder_destroy(oldDecoder);
+    }
+    oldPa.reset();
     return 0;
 }
 
 void RdAudioStart() {
-    std::lock_guard<std::mutex> lock(g_audio.mutex);
-    g_audio.started = true;
+    g_audio.stopping.store(false, std::memory_order_release);
+    g_audio.started.store(true, std::memory_order_release);
 }
 
 void RdAudioStop() {
-    std::lock_guard<std::mutex> lock(g_audio.mutex);
-    g_audio.started = false;
-    if (g_audio.paSimple) {
-        int paErr = 0;
-        pa_simple_flush(g_audio.paSimple, &paErr);
-    }
+    // Lock-free: never block on g_audio.mutex or call pa_simple_flush concurrently
+    // while the audio thread may be blocked inside pa_simple_write().
+    g_audio.stopping.store(true, std::memory_order_release);
+    g_audio.started.store(false, std::memory_order_release);
 }
 
 void RdAudioCleanup() {
-    std::lock_guard<std::mutex> lock(g_audio.mutex);
-    g_audio.started = false;
-    if (g_audio.paSimple) {
-        pa_simple_free(g_audio.paSimple);
-        g_audio.paSimple = nullptr;
-    }
-    if (g_audio.decoder) {
-        opus_multistream_decoder_destroy(g_audio.decoder);
+    g_audio.stopping.store(true, std::memory_order_release);
+    g_audio.started.store(false, std::memory_order_release);
+
+    std::shared_ptr<pa_simple> paToRelease;
+    OpusMSDecoder* decoderToDestroy = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_audio.mutex);
+        paToRelease = std::move(g_audio.paSimple);
+        decoderToDestroy = g_audio.decoder;
         g_audio.decoder = nullptr;
+        g_audio.pcmBuffer.clear();
     }
-    g_audio.pcmBuffer.clear();
+
+    if (decoderToDestroy) {
+        opus_multistream_decoder_destroy(decoderToDestroy);
+    }
+    // Release our shared_ptr outside g_audio.mutex; if an in-flight pa_simple_write
+    // holds a reference, pa_simple_free runs safely when that write returns.
+    paToRelease.reset();
 }
 
 void RdAudioDecodeAndPlay(char* sampleData, int sampleLength) {
-    if (!sampleData || sampleLength <= 0) {
+    if (!sampleData ||
+        sampleLength <= 0 ||
+        g_audio.stopping.load(std::memory_order_acquire) ||
+        !g_audio.started.load(std::memory_order_acquire)) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(g_audio.mutex);
-    if (!g_audio.decoder || !g_audio.started) {
+    constexpr size_t kStackPcmSamples = 2048;
+    int16_t stackPcm[kStackPcmSamples];
+    std::vector<int16_t> heapPcm;
+    const int16_t* writePtr = nullptr;
+    size_t bytesToWrite = 0;
+    std::shared_ptr<pa_simple> pa;
+
+    {
+        std::lock_guard<std::mutex> lock(g_audio.mutex);
+        if (!g_audio.decoder ||
+            g_audio.stopping.load(std::memory_order_acquire) ||
+            !g_audio.started.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const int maxSamples = static_cast<int>(g_audio.pcmBuffer.size() / static_cast<size_t>(std::max(1, g_audio.channels)));
+        const int decodedSamples = opus_multistream_decode(
+            g_audio.decoder,
+            reinterpret_cast<const unsigned char*>(sampleData),
+            sampleLength,
+            g_audio.pcmBuffer.data(),
+            maxSamples,
+            0);
+
+        if (decodedSamples <= 0 ||
+            g_audio.muted.load(std::memory_order_relaxed) ||
+            g_audio.stopping.load(std::memory_order_acquire) ||
+            !g_audio.paSimple) {
+            return;
+        }
+
+        const size_t sampleCount = static_cast<size_t>(decodedSamples) * static_cast<size_t>(g_audio.channels);
+        bytesToWrite = sampleCount * sizeof(int16_t);
+        if (sampleCount <= kStackPcmSamples) {
+            std::memcpy(stackPcm, g_audio.pcmBuffer.data(), bytesToWrite);
+            writePtr = stackPcm;
+        } else {
+            heapPcm.assign(g_audio.pcmBuffer.data(), g_audio.pcmBuffer.data() + sampleCount);
+            writePtr = heapPcm.data();
+        }
+        pa = g_audio.paSimple;
+    }
+
+    if (!pa || bytesToWrite == 0 || g_audio.stopping.load(std::memory_order_acquire)) {
         return;
     }
 
-    const int maxSamples = static_cast<int>(g_audio.pcmBuffer.size() / static_cast<size_t>(std::max(1, g_audio.channels)));
-    const int decodedSamples = opus_multistream_decode(
-        g_audio.decoder,
-        reinterpret_cast<const unsigned char*>(sampleData),
-        sampleLength,
-        g_audio.pcmBuffer.data(),
-        maxSamples,
-        0);
-
-    if (decodedSamples <= 0 || g_audio.muted.load(std::memory_order_relaxed) || !g_audio.paSimple) {
-        return;
+    bool writeFailed = false;
+    {
+        std::lock_guard<std::mutex> writeLock(g_audio.writeMutex);
+        if (g_audio.stopping.load(std::memory_order_acquire)) {
+            return;
+        }
+        int paErr = 0;
+        if (pa_simple_write(pa.get(), writePtr, bytesToWrite, &paErr) < 0) {
+            writeFailed = true;
+        }
     }
 
-    const size_t bytesToWrite = static_cast<size_t>(decodedSamples) *
-                                static_cast<size_t>(g_audio.channels) *
-                                sizeof(int16_t);
-    int paErr = 0;
-    if (pa_simple_write(g_audio.paSimple, g_audio.pcmBuffer.data(), bytesToWrite, &paErr) < 0) {
-        pa_simple_free(g_audio.paSimple);
-        g_audio.paSimple = nullptr;
+    if (writeFailed) {
+        std::shared_ptr<pa_simple> toDrop;
+        {
+            std::lock_guard<std::mutex> lock(g_audio.mutex);
+            if (g_audio.paSimple == pa) {
+                toDrop = std::move(g_audio.paSimple);
+            }
+        }
+        toDrop.reset();
     }
 }
 
