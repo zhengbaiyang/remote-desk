@@ -198,4 +198,38 @@ final class EasyTierNoTunConfigTests: XCTestCase {
         XCTAssertEqual(parsed.peers[1].protocolName, "udp")
         XCTAssertEqual(parsed.peers[1].latencyMs ?? 0, 2.45, accuracy: 0.01)
     }
+
+    func testEasyTierFfiBridgeRawKeyValuePairUnpacking() {
+        XCTAssertEqual(EasyTierFfiBridge.requiredSymbols.count, 6)
+        XCTAssertEqual(EasyTierFfiBridge.keyValuePairStride, MemoryLayout<UnsafePointer<CChar>?>.stride * 2)
+        XCTAssertEqual(EasyTierFfiBridge.keyValuePairStride, MemoryLayout<EasyTierFfiKeyValuePair>.stride)
+
+        let collectFnTypeCheck: EasyTierFfiBridge.FnCollectNetworkInfos? = nil
+        XCTAssertNil(collectFnTypeCheck)
+
+        let rawBuf = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: EasyTierFfiBridge.keyValuePairStride * 2,
+            alignment: EasyTierFfiBridge.keyValuePairAlignment
+        )
+        defer { rawBuf.deallocate() }
+        rawBuf.initializeMemory(as: UInt8.self, repeating: 0)
+
+        "inst-0".withCString { k0 in
+            "{\"running\":true}".withCString { v0 in
+                "inst-1".withCString { k1 in
+                    rawBuf.storeBytes(of: k0, toByteOffset: 0, as: UnsafePointer<CChar>.self)
+                    rawBuf.storeBytes(of: v0, toByteOffset: EasyTierFfiBridge.keyValuePairValueOffset, as: UnsafePointer<CChar>.self)
+                    rawBuf.storeBytes(of: k1, toByteOffset: EasyTierFfiBridge.keyValuePairStride, as: UnsafePointer<CChar>.self)
+
+                    let p0 = EasyTierFfiBridge.unpackKeyValuePair(from: UnsafeRawPointer(rawBuf.baseAddress!), atIndex: 0)
+                    let p1 = EasyTierFfiBridge.unpackKeyValuePair(from: UnsafeRawPointer(rawBuf.baseAddress!), atIndex: 1)
+
+                    XCTAssertEqual(p0.key.map { String(cString: $0) }, "inst-0")
+                    XCTAssertEqual(p0.value.map { String(cString: $0) }, "{\"running\":true}")
+                    XCTAssertEqual(p1.key.map { String(cString: $0) }, "inst-1")
+                    XCTAssertNil(p1.value)
+                }
+            }
+        }
+    }
 }

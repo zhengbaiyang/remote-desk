@@ -76,7 +76,7 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
     public typealias FnParseConfig = @convention(c) (UnsafePointer<CChar>?) -> Int32
     public typealias FnRunNetworkInstance = @convention(c) (UnsafePointer<CChar>?) -> Int32
     public typealias FnRetainNetworkInstance = @convention(c) (UnsafePointer<UnsafePointer<CChar>?>?, UInt) -> Int32
-    public typealias FnCollectNetworkInfos = @convention(c) (UnsafeMutablePointer<EasyTierFfiKeyValuePair>?, UInt) -> Int32
+    public typealias FnCollectNetworkInfos = @convention(c) (UnsafeMutableRawPointer?, UInt) -> Int32
     public typealias FnGetErrorMsg = @convention(c) (UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> Void
     public typealias FnFreeString = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
 
@@ -308,6 +308,19 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
         try start(config: nextConfig)
     }
 
+    /// C ABI `struct KeyValuePair { const char* key; const char* value; };` layout.
+    public static let keyValuePairKeyOffset = 0
+    public static let keyValuePairValueOffset = MemoryLayout<UnsafePointer<CChar>?>.stride
+    public static let keyValuePairStride = MemoryLayout<UnsafePointer<CChar>?>.stride * 2
+    public static let keyValuePairAlignment = MemoryLayout<UnsafePointer<CChar>?>.alignment
+
+    public static func unpackKeyValuePair(from rawPtr: UnsafeRawPointer, atIndex index: Int) -> EasyTierFfiKeyValuePair {
+        let baseOffset = index * keyValuePairStride
+        let keyPtr = rawPtr.load(fromByteOffset: baseOffset + keyValuePairKeyOffset, as: UnsafePointer<CChar>?.self)
+        let valuePtr = rawPtr.load(fromByteOffset: baseOffset + keyValuePairValueOffset, as: UnsafePointer<CChar>?.self)
+        return EasyTierFfiKeyValuePair(key: keyPtr, value: valuePtr)
+    }
+
     public func collectNetworkInfos(maxInstances: Int = 16) throws -> [EasyTierNetworkInstanceInfo] {
         try ensureLoaded()
         lock.lock()
@@ -321,10 +334,14 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
         }
 
         let capacity = max(1, maxInstances)
-        var buffer = Array(repeating: EasyTierFfiKeyValuePair(), count: capacity)
-        let rc = buffer.withUnsafeMutableBufferPointer { bufPtr in
-            fnCollect(bufPtr.baseAddress, UInt(capacity))
-        }
+        let rawBuffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: Self.keyValuePairStride * capacity,
+            alignment: Self.keyValuePairAlignment
+        )
+        defer { rawBuffer.deallocate() }
+        rawBuffer.initializeMemory(as: UInt8.self, repeating: 0)
+
+        let rc = fnCollect(rawBuffer.baseAddress, UInt(capacity))
 
         if rc < 0 {
             throw EasyTierFfiError.ffiCallFailed(
@@ -334,12 +351,16 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
             )
         }
 
+        guard let basePtr = rawBuffer.baseAddress else {
+            return []
+        }
+
         let count = min(Int(rc), capacity)
         var results: [EasyTierNetworkInstanceInfo] = []
         results.reserveCapacity(count)
 
         for i in 0..<count {
-            let pair = buffer[i]
+            let pair = Self.unpackKeyValuePair(from: UnsafeRawPointer(basePtr), atIndex: i)
             defer {
                 if let k = pair.key {
                     fnFree(UnsafeMutablePointer(mutating: k))
