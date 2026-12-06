@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using System.Diagnostics;
+
 namespace RemoteDesk;
 
 internal enum DeviceRemoteControlStatus
@@ -17,28 +20,60 @@ internal sealed record PeerSessionSnapshot(
     bool IsControllingOther,
     string? ControlledByDeviceKey,
     string? ControlledByName,
-    string? ActiveSessionId);
+    string? ActiveSessionId,
+    int? ControllingOwnerPid = null,
+    string? ControllingSessionId = null);
 
 internal sealed class PeerSessionLeaseTracker
 {
     public const long DefaultLeaseTtlSeconds = 45;
+    public const long MinLeaseTtlSeconds = 10;
+    public const long MaxLeaseTtlSeconds = 300;
 
     private readonly object _sync = new();
     private readonly long _leaseTtlSeconds;
+    private readonly Func<int, bool> _isProcessAlive;
 
-    private bool _isControllingOther;
+    private ControllingLease? _controllingLease;
     private ActiveIncomingLease? _activeIncoming;
+    private string? _pendingExpiredIncomingSessionId;
 
-    public PeerSessionLeaseTracker(long leaseTtlSeconds = DefaultLeaseTtlSeconds)
+    public PeerSessionLeaseTracker(
+        long leaseTtlSeconds = DefaultLeaseTtlSeconds,
+        Func<int, bool>? isProcessAlive = null)
     {
         _leaseTtlSeconds = leaseTtlSeconds > 0 ? leaseTtlSeconds : DefaultLeaseTtlSeconds;
+        _isProcessAlive = isProcessAlive ?? DefaultIsProcessAlive;
     }
 
-    public void SetControllingOther(bool isControlling)
+    public void SetControllingOther(
+        bool isControlling,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null,
+        long? nowUtc = null)
     {
         lock (_sync)
         {
-            _isControllingOther = isControlling;
+            if (!isControlling)
+            {
+                _controllingLease = null;
+                return;
+            }
+
+            var now = nowUtc ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var effectiveTtl = Math.Clamp(
+                leaseTtlSeconds ?? DefaultLeaseTtlSeconds,
+                MinLeaseTtlSeconds,
+                MaxLeaseTtlSeconds);
+            var effectivePid = ownerPid is > 0 ? ownerPid : null;
+            var cleanSessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim();
+
+            _controllingLease = new ControllingLease(
+                effectivePid,
+                cleanSessionId,
+                now,
+                effectiveTtl);
         }
     }
 
@@ -58,7 +93,7 @@ internal sealed class PeerSessionLeaseTracker
         {
             PruneExpiredLocked(now);
 
-            if (_isControllingOther)
+            if (_controllingLease is not null)
                 return new PeerSessionClaimDecision(false, "HOST_IS_CONTROLLING", "目标设备当前正在远控其他设备，暂不可被远控。");
 
             if (_activeIncoming is { } active && !string.Equals(active.SessionId, sessionId, StringComparison.Ordinal))
@@ -74,20 +109,70 @@ internal sealed class PeerSessionLeaseTracker
                 controllerDeviceKey ?? "",
                 string.IsNullOrWhiteSpace(cleanName) ? "其他设备" : cleanName,
                 now);
+            _pendingExpiredIncomingSessionId = null;
 
             return new PeerSessionClaimDecision(true, null, "已锁定远控会话。");
         }
     }
 
-    public void Release(string? sessionId)
+    public bool Release(string? sessionId, string? controllerDeviceId = null, long? nowUtc = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
-            return;
+            return false;
 
+        var cleanSessionId = sessionId.Trim();
         lock (_sync)
         {
-            if (_activeIncoming is { } active && string.Equals(active.SessionId, sessionId, StringComparison.Ordinal))
-                _activeIncoming = null;
+            if (nowUtc is long explicitNow)
+                PruneExpiredLocked(explicitNow);
+
+            if (_activeIncoming is not { } active)
+                return false;
+
+            if (!string.Equals(active.SessionId, cleanSessionId, StringComparison.Ordinal))
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(controllerDeviceId) &&
+                !string.Equals(active.ControllerDeviceKey, controllerDeviceId.Trim(), StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            _activeIncoming = null;
+            _pendingExpiredIncomingSessionId = null;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Prunes expired leases and returns the expired incoming SessionId exactly once
+    /// so host watchdogs can trigger idempotent cleanup (privacy off, display restore, Sunshine cancel).
+    /// </summary>
+    public string? PruneExpiredIncoming(long? nowUtc = null)
+    {
+        var now = nowUtc ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        lock (_sync)
+        {
+            PruneExpiredLocked(now);
+            var expired = _pendingExpiredIncomingSessionId;
+            _pendingExpiredIncomingSessionId = null;
+            return expired;
+        }
+    }
+
+    /// <summary>
+    /// Immediately clears both active incoming and outgoing controlling leases.
+    /// Returns true if an incoming session was active and cleared.
+    /// </summary>
+    public bool ForceResetAll()
+    {
+        lock (_sync)
+        {
+            var hadIncoming = _activeIncoming is not null;
+            _activeIncoming = null;
+            _controllingLease = null;
+            _pendingExpiredIncomingSessionId = null;
+            return hadIncoming;
         }
     }
 
@@ -99,17 +184,62 @@ internal sealed class PeerSessionLeaseTracker
             PruneExpiredLocked(now);
             return new PeerSessionSnapshot(
                 IsBeingControlled: _activeIncoming is not null,
-                IsControllingOther: _isControllingOther,
+                IsControllingOther: _controllingLease is not null,
                 ControlledByDeviceKey: _activeIncoming?.ControllerDeviceKey,
                 ControlledByName: _activeIncoming?.ControllerName,
-                ActiveSessionId: _activeIncoming?.SessionId);
+                ActiveSessionId: _activeIncoming?.SessionId,
+                ControllingOwnerPid: _controllingLease?.OwnerPid,
+                ControllingSessionId: _controllingLease?.SessionId);
         }
     }
 
     private void PruneExpiredLocked(long nowUtc)
     {
         if (_activeIncoming is { } active && nowUtc - active.LastHeartbeatUtc > _leaseTtlSeconds)
+        {
+            _pendingExpiredIncomingSessionId = active.SessionId;
             _activeIncoming = null;
+        }
+
+        if (_controllingLease is { } controlling)
+        {
+            var expiredByTime = nowUtc - controlling.LastHeartbeatUtc > controlling.LeaseTtlSeconds;
+            var expiredByDeadPid = controlling.OwnerPid is int pid && pid > 0 && !_isProcessAlive(pid);
+            if (expiredByTime || expiredByDeadPid)
+                _controllingLease = null;
+        }
+    }
+
+    private static bool DefaultIsProcessAlive(int pid)
+    {
+        if (pid <= 0)
+            return false;
+
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            try
+            {
+                return !process.HasExited;
+            }
+            catch (Win32Exception)
+            {
+                // Access denied inspecting another session/elevated process still confirms the PID exists.
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     private sealed record ActiveIncomingLease(
@@ -117,6 +247,12 @@ internal sealed class PeerSessionLeaseTracker
         string ControllerDeviceKey,
         string ControllerName,
         long LastHeartbeatUtc);
+
+    private sealed record ControllingLease(
+        int? OwnerPid,
+        string? SessionId,
+        long LastHeartbeatUtc,
+        long LeaseTtlSeconds);
 }
 
 internal static class RemoteControlLockPolicy

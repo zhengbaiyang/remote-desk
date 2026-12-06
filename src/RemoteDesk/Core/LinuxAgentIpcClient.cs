@@ -104,15 +104,43 @@ internal static class LinuxAgentIpcClient
         }
     }
 
+    public static Task<bool> TrySetControllingStateAsync(
+        bool isControlling,
+        CancellationToken ct,
+        string? socketPathOverride = null) =>
+        TrySetControllingStateAsync(
+            isControlling,
+            ownerPid: null,
+            leaseTtlSeconds: null,
+            sessionId: null,
+            cancellationToken: ct,
+            socketPathOverride: socketPathOverride);
+
     public static async Task<bool> TrySetControllingStateAsync(
         bool isControlling,
-        CancellationToken ct = default,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null,
+        CancellationToken cancellationToken = default,
         string? socketPathOverride = null)
     {
-        var payloadJson = JsonSerializer.Serialize(new AgentSetControllingStatePayload(isControlling), JsonOptions);
+        var payload = AgentSetControllingStatePayload.Create(isControlling, ownerPid, leaseTtlSeconds, sessionId);
+        var payloadJson = JsonSerializer.Serialize(payload, JsonOptions);
         var resp = await SendAsync(
-                new AgentIpcRequest("set_controlling_state", payloadJson),
-                ct,
+                new AgentIpcRequest(AgentIpcConstants.CommandSetControllingState, payloadJson),
+                cancellationToken,
+                socketPathOverride: socketPathOverride)
+            .ConfigureAwait(false);
+        return resp.Ok;
+    }
+
+    public static async Task<bool> TryResetSessionLocksAsync(
+        CancellationToken cancellationToken = default,
+        string? socketPathOverride = null)
+    {
+        var resp = await SendAsync(
+                new AgentIpcRequest(AgentIpcConstants.CommandResetSessionLocks),
+                cancellationToken,
                 socketPathOverride: socketPathOverride)
             .ConfigureAwait(false);
         return resp.Ok;

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -26,7 +27,8 @@ internal sealed record AgentPeerFeatureHandlers(
     Func<AgentDisplayApplyRequestDto, CancellationToken, Task<AgentDisplayApplyResultDto>>? ApplyDisplayModeAsync = null,
     Func<CancellationToken, Task<AgentDisplayApplyResultDto>>? RestoreDisplayModeAsync = null,
     Func<bool, CancellationToken, Task<AgentPrivacyResultDto>>? SetPrivacyScreenAsync = null,
-    Func<string, CancellationToken, Task<AgentPowerResultDto>>? ExecutePowerActionAsync = null);
+    Func<string, CancellationToken, Task<AgentPowerResultDto>>? ExecutePowerActionAsync = null,
+    Func<string, CancellationToken, Task>? OnSessionEndedAsync = null);
 
 internal sealed class AgentPeerServer : IDisposable
 {
@@ -292,8 +294,14 @@ internal sealed class AgentPeerServer : IDisposable
         if (method == "POST" && path == "/agent/v1/session/release")
         {
             var relReq = TryDeserialize<AgentSessionReleaseRequestDto>(body);
-            if (relReq is not null && !string.IsNullOrWhiteSpace(relReq.SessionId))
-                _sessionTracker.Release(relReq.SessionId.Trim());
+            var releasedSessionId = relReq?.SessionId?.Trim();
+            if (!string.IsNullOrEmpty(releasedSessionId) &&
+                _sessionTracker.Release(releasedSessionId) &&
+                !_sessionTracker.GetSnapshot().IsBeingControlled)
+            {
+                await RunSessionEndedCleanupAsync(releasedSessionId, ct).ConfigureAwait(false);
+            }
+
             await WriteJsonResponseAsync(stream, 200, "OK", new AgentSessionClaimResponseDto(true, null, "已释放远控会话。"), effectiveCt).ConfigureAwait(false);
             return;
         }
@@ -466,6 +474,51 @@ internal sealed class AgentPeerServer : IDisposable
         }
 
         await WriteJsonResponseAsync(stream, 404, "Not Found", new { error = "NOT_FOUND", message = "未知的节点控制接口。" }, effectiveCt).ConfigureAwait(false);
+    }
+
+    private async Task RunSessionEndedCleanupAsync(string sessionId, CancellationToken ct)
+    {
+        using var cleanupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cleanupCts.CancelAfter(TimeSpan.FromSeconds(5));
+        var cleanupCt = cleanupCts.Token;
+
+        if (_featureHandlers.OnSessionEndedAsync is not null)
+        {
+            try
+            {
+                await _featureHandlers.OnSessionEndedAsync(sessionId, cleanupCt).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[AgentPeerServer] OnSessionEndedAsync failed for session '{sessionId}': {ex.Message}");
+            }
+
+            return;
+        }
+
+        if (_featureHandlers.SetPrivacyScreenAsync is not null)
+        {
+            try
+            {
+                await _featureHandlers.SetPrivacyScreenAsync(false, cleanupCt).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[AgentPeerServer] Auto-disable privacy screen failed for session '{sessionId}': {ex.Message}");
+            }
+        }
+
+        if (_featureHandlers.RestoreDisplayModeAsync is not null)
+        {
+            try
+            {
+                await _featureHandlers.RestoreDisplayModeAsync(cleanupCt).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"[AgentPeerServer] Auto-restore display mode failed for session '{sessionId}': {ex.Message}");
+            }
+        }
     }
 
     private async Task HandleFileUploadAsync(

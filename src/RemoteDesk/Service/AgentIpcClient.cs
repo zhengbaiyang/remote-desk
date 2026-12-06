@@ -79,10 +79,36 @@ internal static class AgentIpcClient
         }
     }
 
-    public static async Task<bool> TrySetControllingStateAsync(bool isControlling, CancellationToken ct = default)
+    public static Task<bool> TrySetControllingStateAsync(bool isControlling, CancellationToken ct) =>
+        TrySetControllingStateAsync(
+            isControlling,
+            ownerPid: null,
+            leaseTtlSeconds: null,
+            sessionId: null,
+            cancellationToken: ct);
+
+    public static async Task<bool> TrySetControllingStateAsync(
+        bool isControlling,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null,
+        CancellationToken cancellationToken = default)
     {
-        var payloadJson = JsonSerializer.Serialize(new AgentSetControllingStatePayload(isControlling), JsonOptions);
-        var resp = await SendAsync(new AgentIpcRequest("set_controlling_state", payloadJson), ct).ConfigureAwait(false);
+        var payload = AgentSetControllingStatePayload.Create(isControlling, ownerPid, leaseTtlSeconds, sessionId);
+        var payloadJson = JsonSerializer.Serialize(payload, JsonOptions);
+        var resp = await SendAsync(
+                new AgentIpcRequest(AgentIpcConstants.CommandSetControllingState, payloadJson),
+                cancellationToken)
+            .ConfigureAwait(false);
+        return resp.Ok;
+    }
+
+    public static async Task<bool> TryResetSessionLocksAsync(CancellationToken cancellationToken = default)
+    {
+        var resp = await SendAsync(
+                new AgentIpcRequest(AgentIpcConstants.CommandResetSessionLocks),
+                cancellationToken)
+            .ConfigureAwait(false);
         return resp.Ok;
     }
 

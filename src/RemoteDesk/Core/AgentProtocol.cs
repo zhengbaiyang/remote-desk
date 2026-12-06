@@ -16,6 +16,8 @@ internal static class AgentIpcConstants
     public const string ServiceDescription = "自动维护 EasyTier 虚拟网卡与 Sunshine 高刷被控端，支持无 UAC 与锁屏无人值守远控。";
     public const int DefaultAgentPort = 47999;
     public const string ErrorSunshineReprovisionedRetry = "SUNSHINE_REPROVISIONED_RETRY";
+    public const string CommandSetControllingState = "set_controlling_state";
+    public const string CommandResetSessionLocks = "reset_session_locks";
 
     public static string GetLinuxSystemDataDirectory() => "/var/lib/remotedesk";
 
@@ -238,7 +240,22 @@ internal sealed record AgentSubmitLocalPinPayload(
     string ClientName);
 
 internal sealed record AgentSetControllingStatePayload(
-    bool IsControlling);
+    bool IsControlling,
+    int? OwnerPid = null,
+    long? LeaseTtlSeconds = null,
+    string? SessionId = null)
+{
+    public static AgentSetControllingStatePayload Create(
+        bool isControlling,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null) =>
+        new(
+            isControlling,
+            isControlling ? (ownerPid ?? Environment.ProcessId) : ownerPid,
+            leaseTtlSeconds,
+            sessionId);
+}
 
 internal sealed record AgentPeerInfoDto(
     string DeviceKey,
