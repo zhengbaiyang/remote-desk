@@ -547,6 +547,52 @@ public enum SunshineManager {
         )
     }
 
+    @discardableResult
+    public static func closeActiveApp(
+        username: String,
+        password: String,
+        baseURL: URL? = nil,
+        urlSession: URLSession? = nil
+    ) async -> Bool {
+        let base = baseURL ?? URL(string: "https://127.0.0.1:\(defaultControlPort)")!
+        let (session, owns) = makeLocalSession(urlSession: urlSession, timeout: 3.0)
+        defer { if owns { session.invalidateAndCancel() } }
+
+        var csrf = await tryFetchCsrfToken(username: username, password: password, baseURL: base, urlSession: session)
+        let bodyData = Data("{}".utf8)
+        for attempt in 0..<2 {
+            let endpoint = base.appendingPathComponent("api/apps/close")
+            var req = URLRequest(url: endpoint, timeoutInterval: 3.0)
+            req.httpMethod = "POST"
+            req.setValue(basicAuthHeader(username: username, password: password), forHTTPHeaderField: "Authorization")
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            if let tok = csrf, !tok.isEmpty {
+                req.setValue(tok, forHTTPHeaderField: "X-CSRF-Token")
+            }
+            req.httpBody = bodyData
+
+            do {
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { return false }
+                if (200...299).contains(http.statusCode) {
+                    return true
+                }
+                let apiErr = extractApiError(from: data)
+                if http.statusCode == 400 && attempt == 0,
+                   let apiErr, apiErr.localizedCaseInsensitiveContains("CSRF") {
+                    csrf = await tryFetchCsrfToken(username: username, password: password, baseURL: base, urlSession: session)
+                    if let tok = csrf, !tok.isEmpty {
+                        continue
+                    }
+                }
+                return false
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
     // MARK: - Private
 
     private static func postPinWithCsrfRetry(

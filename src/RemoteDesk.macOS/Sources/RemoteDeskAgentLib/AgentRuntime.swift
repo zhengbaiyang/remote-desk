@@ -187,6 +187,8 @@ public final class AgentRuntime: @unchecked Sendable {
     private var ipcServer: AgentIpcServer?
     private var heartbeatTask: Task<Void, Never>?
     private var verifyCredsTask: Task<Void, Never>?
+    private var sessionWatchdogTask: Task<Void, Never>?
+    private let sessionCleanupCoordinator = SessionCleanupCoordinator()
     private var isStarted = false
     private var lastAppliedEasyTierFingerprint: String?
     private var lastSunshineStartDate: Date = .distantPast
@@ -309,29 +311,36 @@ public final class AgentRuntime: @unchecked Sendable {
         let hbTask = Task<Void, Never>.detached { [weak self] in
             await self?.runHeartbeatLoop()
         }
+        let wdTask = Task<Void, Never>.detached { [weak self] in
+            await self?.runSessionWatchdogLoop()
+        }
         stateLock.withLock {
             heartbeatTask = hbTask
+            sessionWatchdogTask = wdTask
         }
     }
 
     public func stop() async {
         log("AgentRuntime stopping...")
 
-        let (hbTask, vcTask, activePeer, activeIpc) = stateLock.withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, AgentPeerServer?, AgentIpcServer?) in
+        let (hbTask, vcTask, wdTask, activePeer, activeIpc) = stateLock.withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, AgentPeerServer?, AgentIpcServer?) in
             isStarted = false
             let hb = heartbeatTask
             let vc = verifyCredsTask
+            let wd = sessionWatchdogTask
             let peer = peerServer
             let ipc = ipcServer
             heartbeatTask = nil
             verifyCredsTask = nil
+            sessionWatchdogTask = nil
             peerServer = nil
             ipcServer = nil
-            return (hb, vc, peer, ipc)
+            return (hb, vc, wd, peer, ipc)
         }
 
         hbTask?.cancel()
         vcTask?.cancel()
+        wdTask?.cancel()
         activePeer?.stop()
         activeIpc?.stop()
 
@@ -353,8 +362,10 @@ public final class AgentRuntime: @unchecked Sendable {
         isStarted = false
         heartbeatTask?.cancel()
         verifyCredsTask?.cancel()
+        sessionWatchdogTask?.cancel()
         heartbeatTask = nil
         verifyCredsTask = nil
+        sessionWatchdogTask = nil
         let activePeer = peerServer
         let activeIpc = ipcServer
         peerServer = nil
@@ -525,7 +536,18 @@ public final class AgentRuntime: @unchecked Sendable {
                   let payload = try? decoder.decode(AgentSetControllingStatePayload.self, from: data) else {
                 return AgentIpcResponse(ok: false, error: "状态载荷 JSON 无效或缺失。")
             }
-            sessionTracker.setControllingOther(payload.isControlling)
+            sessionTracker.setControllingOther(
+                payload.isControlling,
+                ownerPid: payload.ownerPid,
+                leaseTtlSeconds: payload.leaseTtlSeconds,
+                sessionId: payload.sessionId
+            )
+            return AgentIpcResponse(ok: true)
+
+        case .resetSessionLocks:
+            let hadIncoming = sessionTracker.forceResetAll()
+            log("Received reset_session_locks command via IPC (hadIncoming=\(hadIncoming)).")
+            await runHostSessionEndedCleanup(reason: "reset_session_locks")
             return AgentIpcResponse(ok: true)
 
         case .stopSelf:
@@ -695,7 +717,9 @@ public final class AgentRuntime: @unchecked Sendable {
                 }
                 return await self.handleRemotePairPin(pin: pin, clientName: clientName, remoteIp: remoteIp)
             },
-            featureHandlers: hostOps.createPeerFeatureHandlers(),
+            featureHandlers: hostOps.createPeerFeatureHandlers { [weak self] sid in
+                await self?.runHostSessionEndedCleanup(reason: "session_release:\(sid)")
+            },
             sessionTracker: sessionTracker
         )
 
@@ -997,6 +1021,41 @@ public final class AgentRuntime: @unchecked Sendable {
                 try await Task.sleep(nanoseconds: nanos)
             } catch {
                 break
+            }
+        }
+    }
+
+    private func runSessionWatchdogLoop() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch {
+                break
+            }
+            if Task.isCancelled { break }
+            if let expiredSid = sessionTracker.pruneExpiredIncoming() {
+                log("Incoming remote session '\(expiredSid)' lease expired; running automatic host cleanup.")
+                await runHostSessionEndedCleanup(reason: "lease_expired:\(expiredSid)")
+            }
+        }
+    }
+
+    private func runHostSessionEndedCleanup(reason: String) async {
+        await sessionCleanupCoordinator.run { [weak self] in
+            guard let self else { return }
+            _ = await self.hostOps.setPrivacyScreen(enabled: false)
+            let dispRes = await self.hostOps.restoreDisplayMode()
+            if !dispRes.ok {
+                self.log("Session cleanup (\(reason)) display restore warning: \(dispRes.message ?? dispRes.error ?? "unknown")")
+            }
+            if self.manageExternalProcesses && SunshineManager.isSunshineRunning() {
+                let cfg = self.currentConfig
+                if let pass = self.unprotectSecret(cfg.protectedSunshineAdminPassword), !pass.isEmpty {
+                    let user = (cfg.sunshineAdminUser?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                        ? cfg.sunshineAdminUser!
+                        : SunshineManager.defaultAdminUser
+                    _ = await SunshineManager.closeActiveApp(username: user, password: pass)
+                }
             }
         }
     }
@@ -1303,6 +1362,12 @@ public enum AgentDaemonSignalRunner {
             sources.append(source)
         }
         return sources
+    }
+}
+
+private actor SessionCleanupCoordinator {
+    func run(_ work: @Sendable () async -> Void) async {
+        await work()
     }
 }
 

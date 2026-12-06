@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CryptoKit
+import Darwin
 import RemoteDeskCore
 
 // MARK: - Session Context Records
@@ -112,11 +113,19 @@ public final class RemoteSessionController: ObservableObject {
     private var isPointerInCapsule: Bool = false
     private var isClosing: Bool = false
     private var displayOverrideApplied: Bool = false
+    private var displayApplyAttempted: Bool = false
+    private var launchedRemoteStream: Bool = false
+    private var firstFrameReceived: Bool = false
     private var syncLockAcquired: Bool = false
     private var peerLockAcquired: Bool = false
     private var clipboardPollInFlight: Bool = false
     private var lastClipboardSha256: String?
     private var lastLocalPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var connectWatchdogTask: Task<Void, Never>?
+    private var firstFrameWatchdogTask: Task<Void, Never>?
+    public private(set) var teardownTask: Task<Void, Never>?
+
+    public var currentSessionId: String { sessionId }
 
     public var hasPeerChannel: Bool { peerContext != nil }
 
@@ -182,6 +191,9 @@ public final class RemoteSessionController: ObservableObject {
         connectionGeneration += 1
         let gen = connectionGeneration
         connectTask?.cancel()
+        cancelWatchdogs()
+        firstFrameReceived = false
+        launchedRemoteStream = false
 
         if let old = activeSession {
             activeSession = nil
@@ -194,10 +206,17 @@ public final class RemoteSessionController: ObservableObject {
         }
     }
 
+    public func cancelActiveConnection() {
+        cancelWatchdogs()
+        connectTask?.cancel()
+        onRequestWindowClose?()
+    }
+
     public func cleanupAndClose() {
         guard !isClosing else { return }
         isClosing = true
         connectTask?.cancel()
+        cancelWatchdogs()
         clipboardTimer?.invalidate()
         heartbeatTimer?.invalidate()
         powerConfirmTimer?.invalidate()
@@ -208,20 +227,32 @@ public final class RemoteSessionController: ObservableObject {
         let sess = activeSession
         activeSession = nil
         metalView?.session = nil
-        Task.detached { sess?.stop() }
 
-        let restoreNeeded = displayOverrideApplied
-        let privacyWasOn = privacyEnabled
+        let restoreNeeded = peerContext != nil && (displayOverrideApplied || displayApplyAttempted || autoMatchResolution)
+        let privacyWasOn = privacyEnabled || peerContext != nil
         let hadSync = syncLockAcquired
         let hadPeer = peerLockAcquired
+        let cancelRemote = launchedRemoteStream
+        syncLockAcquired = false
+        peerLockAcquired = false
+        displayOverrideApplied = false
+        displayApplyAttempted = false
+        launchedRemoteStream = false
+        privacyEnabled = false
+
         let pClient = peerClient
         let pCtx = peerContext
         let sClient = syncApiClient
         let lCtx = lockContext
+        let gClient = gsClient
         let host = targetHost
         let sid = sessionId
 
-        Task.detached {
+        teardownTask = Task.detached {
+            sess?.stop()
+            if cancelRemote, let gClient {
+                await gClient.cancelSession(host: host)
+            }
             if privacyWasOn, let pClient, let pCtx {
                 _ = await pClient.setPrivacyScreen(targetHost: host, agentPort: pCtx.agentPort, agentAuthKey: pCtx.agentAuthKey, enabled: false)
             }
@@ -247,6 +278,7 @@ public final class RemoteSessionController: ObservableObject {
 
     private func runConnectFlow(generation: Int, cancelExisting: Bool) async {
         setConnecting("正在初始化原生串流引擎…", detail: "目标主机 \(targetHost) · \(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)fps")
+        armConnectWatchdog(generation: generation)
 
         do {
             if identity == nil {
@@ -255,18 +287,22 @@ public final class RemoteSessionController: ObservableObject {
             if gsClient == nil, let id = identity {
                 gsClient = GameStreamClient(identity: id)
             }
-            guard let gsClient else { return }
+            guard let gsClient else {
+                cancelWatchdogs()
+                return
+            }
 
-            if !cancelExisting {
+            if !cancelExisting || (!syncLockAcquired && !peerLockAcquired) {
                 setConnecting("正在锁定远控独占会话…", detail: "核验 \(device.name) 当前未被其他设备远控")
                 let syncCheck = await acquireSyncLock()
                 if !syncCheck.ok {
+                    await cleanupAfterConnectFailure(cancelRemoteStream: false)
                     setError("该设备当前不可被远控", detail: syncCheck.error ?? "目标设备正处于远控会话中。")
                     return
                 }
                 let peerCheck = await acquirePeerLock()
                 if !peerCheck.ok {
-                    await releaseSyncLock()
+                    await cleanupAfterConnectFailure(cancelRemoteStream: false)
                     setError("该设备当前不可被远控", detail: peerCheck.error ?? "目标设备当前正处于远控会话中。")
                     return
                 }
@@ -282,6 +318,7 @@ public final class RemoteSessionController: ObservableObject {
             if isStale(generation) { return }
 
             if let pCtx = peerContext, let pClient = peerClient, autoMatchResolution {
+                displayApplyAttempted = true
                 setConnecting("正在匹配远程显示器分辨率…", detail: "\(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)Hz")
                 let disp = await pClient.applyDisplayMode(
                     targetHost: targetHost,
@@ -292,8 +329,10 @@ public final class RemoteSessionController: ObservableObject {
                     refreshRate: currentOptions.fps,
                     sessionId: sessionId
                 )
-                if disp.ok && disp.changed {
+                if disp.ok && (disp.changed || disp.original != nil) {
                     displayOverrideApplied = true
+                }
+                if disp.ok && disp.changed {
                     if let msg = disp.message, !msg.isEmpty { showToast(msg) }
                     try? await Task.sleep(nanoseconds: 350_000_000)
                 }
@@ -307,9 +346,18 @@ public final class RemoteSessionController: ObservableObject {
             if isStale(generation) { return }
 
             if peerContext == nil && !syncLockAcquired && !cancelExisting && serverInfo.currentGameId != 0 {
+                await cleanupAfterConnectFailure(cancelRemoteStream: false)
                 setError("目标设备正被远控", detail: "目标主机当前已存在活跃远控会话，暂不可被其他设备远控。")
                 return
             }
+
+            if serverInfo.currentGameId != 0 && !cancelExisting && (peerContext != nil || syncLockAcquired) {
+                setConnecting("正在清理残留串流会话…", detail: "重置 \(device.name) 上次未正常结束的 Sunshine 会话")
+                await gsClient.cancelSession(host: targetHost)
+                serverInfo = try await gsClient.getServerInfo(host: targetHost)
+            }
+
+            if isStale(generation) { return }
 
             if serverInfo.pairStatus != 1 {
                 if let pCtx = peerContext, let pClient = peerClient {
@@ -326,15 +374,18 @@ public final class RemoteSessionController: ObservableObject {
                     )
                     if isStale(generation) { return }
                     if pairRes.status == .needSecurityPin || pairRes.status == .invalidSecurityPin {
+                        await cleanupAfterConnectFailure(cancelRemoteStream: false)
                         setError("需要输入目标电脑独立安全密码", detail: "请返回设备列表重新点击「一键高刷连接」，输入独立安全密码完成首次验证。")
                         return
                     }
                     if !pairRes.isSuccess {
+                        await cleanupAfterConnectFailure(cancelRemoteStream: false)
                         setError("自动配对失败", detail: pairRes.message)
                         return
                     }
                     serverInfo = try await gsClient.getServerInfo(host: targetHost)
                 } else {
+                    await cleanupAfterConnectFailure(cancelRemoteStream: false)
                     setError("目标主机尚未配对", detail: "请返回设备列表选中该设备并点击「配对设备」。")
                     return
                 }
@@ -349,6 +400,7 @@ public final class RemoteSessionController: ObservableObject {
                 ?? apps.first
 
             guard let targetApp else {
+                await cleanupAfterConnectFailure(cancelRemoteStream: false)
                 setError("未找到可串流的应用", detail: "请检查目标电脑 Sunshine 配置，确保包含「Desktop」应用。")
                 return
             }
@@ -359,18 +411,45 @@ public final class RemoteSessionController: ObservableObject {
                 detail: "\(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)fps · \(currentOptions.bitrateMbps) Mbps"
             )
 
-            let launch = try await gsClient.launchOrResume(
-                host: targetHost,
-                appId: targetApp.id,
-                width: currentOptions.width,
-                height: currentOptions.height,
-                fps: currentOptions.fps,
-                resumeIfRunning: shouldResume
-            )
+            let launch: GameStreamLaunchResult
+            if shouldResume {
+                do {
+                    launch = try await gsClient.launchOrResume(
+                        host: targetHost,
+                        appId: targetApp.id,
+                        width: currentOptions.width,
+                        height: currentOptions.height,
+                        fps: currentOptions.fps,
+                        resumeIfRunning: true
+                    )
+                } catch {
+                    if isStale(generation) { return }
+                    setConnecting("恢复会话失败，正在重新启动桌面…", detail: "清理残留流后重建连接")
+                    await gsClient.cancelSession(host: targetHost)
+                    launch = try await gsClient.launchOrResume(
+                        host: targetHost,
+                        appId: targetApp.id,
+                        width: currentOptions.width,
+                        height: currentOptions.height,
+                        fps: currentOptions.fps,
+                        resumeIfRunning: false
+                    )
+                }
+            } else {
+                launch = try await gsClient.launchOrResume(
+                    host: targetHost,
+                    appId: targetApp.id,
+                    width: currentOptions.width,
+                    height: currentOptions.height,
+                    fps: currentOptions.fps,
+                    resumeIfRunning: false
+                )
+            }
+            launchedRemoteStream = true
 
             if isStale(generation) { return }
 
-            let mask = StreamCoreBridge.shared.querySupportedCodecs()
+            let mask = await Task.detached { StreamCoreBridge.shared.querySupportedCodecs() }.value
             let (nativeCodecId, _, fellBack) = StreamViewportMapper.resolveEffectiveCodec(requested: currentOptions.codec, supportedMask: mask)
             if fellBack {
                 showToast("本机不支持所选编码，已自动回退至 H.264")
@@ -382,18 +461,27 @@ public final class RemoteSessionController: ObservableObject {
 
             let pixelSize: (width: Int, height: Int) = metalView?.currentPixelSize() ?? (width: 1280, height: 760)
             let isRemoteNet = !linkHint.contains("局域网")
+            let capturedHost = targetHost
+            let capturedInfo = serverInfo
+            let capturedOptions = currentOptions
 
             setConnecting("正在建立加密音视频通道…", detail: "握手 RTSP / ENet 媒体传输流")
-            try session.start(
-                viewportWidth: pixelSize.width,
-                viewportHeight: pixelSize.height,
-                host: targetHost,
-                serverInfo: serverInfo,
-                launch: launch,
-                options: currentOptions,
-                effectiveCodecNativeId: nativeCodecId,
-                isRemoteNetwork: isRemoteNet
-            )
+            try await Task.detached {
+                try session.start(
+                    viewportWidth: pixelSize.width,
+                    viewportHeight: pixelSize.height,
+                    host: capturedHost,
+                    serverInfo: capturedInfo,
+                    launch: launch,
+                    options: capturedOptions,
+                    effectiveCodecNativeId: nativeCodecId,
+                    isRemoteNetwork: isRemoteNet
+                )
+            }.value
+            if isStale(generation) {
+                Task.detached { session.stop() }
+                return
+            }
             session.setAudioMuted(isMuted)
             session.setSharpening(currentOptions.sharpeningPercent)
             metalView?.session = session
@@ -401,9 +489,85 @@ public final class RemoteSessionController: ObservableObject {
             return
         } catch {
             if !isStale(generation) {
+                await cleanupAfterConnectFailure(cancelRemoteStream: launchedRemoteStream)
                 setError("远控连接失败", detail: error.localizedDescription)
             }
         }
+    }
+
+    private func armConnectWatchdog(generation: Int) {
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.handleWatchdogTimeout(
+                generation: generation,
+                title: "远控连接超时",
+                detail: "20 秒内未能建立加密媒体通道，已自动释放远控锁并清理会话，请重试连接。"
+            )
+        }
+    }
+
+    private func armFirstFrameWatchdog(generation: Int) {
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.handleWatchdogTimeout(
+                generation: generation,
+                title: "等待首帧画面超时",
+                detail: "已握手但 10 秒内未收到视频帧，已自动释放远控锁与分辨率设置，请检查 UDP 47998-48010 端口后重试。"
+            )
+        }
+    }
+
+    private func cancelWatchdogs() {
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+    }
+
+    private func handleWatchdogTimeout(generation: Int, title: String, detail: String) async {
+        guard !isStale(generation), !firstFrameReceived else { return }
+        connectionGeneration += 1
+        connectTask?.cancel()
+        cancelWatchdogs()
+        let old = activeSession
+        activeSession = nil
+        metalView?.session = nil
+        metalView?.setInputMode(.officeFreePointer, autoLockIfInside: false)
+        Task.detached { old?.stop() }
+        await cleanupAfterConnectFailure(cancelRemoteStream: launchedRemoteStream)
+        setError(title, detail: detail)
+    }
+
+    private func cleanupAfterConnectFailure(cancelRemoteStream: Bool) async {
+        cancelWatchdogs()
+        heartbeatTimer?.invalidate()
+        let old = activeSession
+        activeSession = nil
+        metalView?.session = nil
+        if let old {
+            Task.detached { old.stop() }
+        }
+        if cancelRemoteStream, let gsClient {
+            launchedRemoteStream = false
+            await gsClient.cancelSession(host: targetHost)
+        }
+        if let pClient = peerClient, let pCtx = peerContext {
+            if privacyEnabled {
+                privacyEnabled = false
+                _ = await pClient.setPrivacyScreen(targetHost: targetHost, agentPort: pCtx.agentPort, agentAuthKey: pCtx.agentAuthKey, enabled: false)
+            }
+            if displayOverrideApplied || displayApplyAttempted {
+                displayOverrideApplied = false
+                displayApplyAttempted = false
+                _ = await pClient.restoreDisplayMode(targetHost: targetHost, agentPort: pCtx.agentPort, agentAuthKey: pCtx.agentAuthKey)
+            }
+        }
+        await releasePeerLock()
+        await releaseSyncLock()
     }
 
     private func attachCallbacks(to session: NativeStreamSession, generation: Int) {
@@ -417,6 +581,9 @@ public final class RemoteSessionController: ObservableObject {
         session.onConnected = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.isStale(generation) else { return }
+                self.connectWatchdogTask?.cancel()
+                self.connectWatchdogTask = nil
+                self.armFirstFrameWatchdog(generation: generation)
                 self.statusDotColor = Color(hex: 0x30D158)
                 self.showStatusCard = false
                 self.metalView?.focusSurface()
@@ -432,9 +599,7 @@ public final class RemoteSessionController: ObservableObject {
         session.onDisconnected = { [weak self] code, message in
             Task { @MainActor [weak self] in
                 guard let self, !self.isStale(generation) else { return }
-                self.heartbeatTimer?.invalidate()
-                await self.releasePeerLock()
-                await self.releaseSyncLock()
+                await self.cleanupAfterConnectFailure(cancelRemoteStream: false)
                 self.metalView?.setInputMode(.officeFreePointer, autoLockIfInside: false)
                 self.statusDotColor = Color(hex: 0xFF453A)
                 let title = code == 0 ? "远控会话已结束" : "远控连接已断开 (\(code))"
@@ -456,6 +621,10 @@ public final class RemoteSessionController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, !self.isStale(generation) else { return }
                 self.latestMetrics = metrics
+                if !self.firstFrameReceived && (metrics.renderedFps > 0 || metrics.receivedFps > 0) {
+                    self.firstFrameReceived = true
+                    self.cancelWatchdogs()
+                }
                 let poor = metrics.rttMs > 120 || metrics.droppedFrames > 20
                 self.statusDotColor = poor ? Color(hex: 0xFF9F0A) : Color(hex: 0x30D158)
             }
@@ -834,6 +1003,16 @@ public final class RemoteSessionController: ObservableObject {
                         controllerName: self.lockContext?.localDeviceName ?? "macOS"
                     )
                 }
+                let sid = self.sessionId
+                let pid = Int32(getpid())
+                Task.detached {
+                    _ = await AgentIpcClient().trySetControllingState(
+                        isControlling: true,
+                        ownerPid: pid,
+                        leaseTtlSeconds: PeerSessionLeaseTracker.defaultLeaseTtlSeconds,
+                        sessionId: sid
+                    )
+                }
             }
         }
     }
@@ -930,6 +1109,9 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
     public required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
     }
+
+    public var sessionId: String { controller.currentSessionId }
+    public var teardownTask: Task<Void, Never>? { controller.teardownTask }
 
     public override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
@@ -1577,6 +1759,12 @@ private struct RemoteSessionOverlayView: View {
                     }
                     .buttonStyle(RDCapsuleGlassButtonStyle(horizontalPadding: 14, verticalPadding: 7))
                 }
+                .padding(.top, 2)
+            } else {
+                Button("取消连接") {
+                    controller.cancelActiveConnection()
+                }
+                .buttonStyle(RDCapsuleGlassButtonStyle(horizontalPadding: 14, verticalPadding: 6))
                 .padding(.top, 2)
             }
         }

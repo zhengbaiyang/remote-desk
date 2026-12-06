@@ -95,8 +95,8 @@ struct AppleVideoState {
     int videoFormat = 0;
     int streamW = 1920;
     int streamH = 1080;
-    int viewportW = 1280;
-    int viewportH = 720;
+    std::atomic<int> viewportW{ 1280 };
+    std::atomic<int> viewportH{ 720 };
     int redrawRate = 60;
     bool preferHw = true;
     bool fullColorRange = true;
@@ -819,8 +819,8 @@ int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, void* /
     g_video.videoFormat = videoFormat;
     g_video.streamW = width > 0 ? width : 1920;
     g_video.streamH = height > 0 ? height : 1080;
-    g_video.viewportW = viewportW > 0 ? viewportW : 1280;
-    g_video.viewportH = viewportH > 0 ? viewportH : 720;
+    g_video.viewportW.store(viewportW > 0 ? viewportW : 1280, std::memory_order_relaxed);
+    g_video.viewportH.store(viewportH > 0 ? viewportH : 720, std::memory_order_relaxed);
     g_video.redrawRate = redrawRate > 0 ? redrawRate : 60;
     g_video.preferHw = (hardwareDecode != 0);
     g_video.fullColorRange = (fullColorRange != 0);
@@ -1094,10 +1094,9 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
 }
 
 void RdVideoResize(int width, int height) {
-    std::lock_guard<std::mutex> lock(g_video.mutex);
     if (width >= 16 && height >= 16) {
-        g_video.viewportW = width;
-        g_video.viewportH = height;
+        g_video.viewportW.store(width, std::memory_order_relaxed);
+        g_video.viewportH.store(height, std::memory_order_relaxed);
     }
 }
 

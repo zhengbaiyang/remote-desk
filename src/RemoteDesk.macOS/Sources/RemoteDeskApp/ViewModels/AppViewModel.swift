@@ -3,6 +3,7 @@ import SwiftUI
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import Darwin
 import Metal
 import CoreMedia
 import VideoToolbox
@@ -207,6 +208,8 @@ public final class AppViewModel: ObservableObject {
 
     // MARK: - Active Remote Session Windows
     private var activeSessionControllers: [String: RemoteSessionWindowController] = [:]
+    private var controllingIpcInFlight: Bool = false
+    private var pendingControllingDesiredState: (isControlling: Bool, sessionId: String?)?
     private var heartbeatTimer: Timer?
     private var refreshTask: Task<Void, Never>?
 
@@ -384,6 +387,52 @@ public final class AppViewModel: ObservableObject {
         rescanAllEngines()
         rebuildUnifiedDevices()
         startBackgroundLoop()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.activeSessionControllers.isEmpty {
+                await self.updateLocalControllingStateSerialized(isControlling: false, sessionId: nil)
+            }
+        }
+    }
+
+    public func prepareForApplicationTermination() {
+        heartbeatTimer?.invalidate()
+        refreshTask?.cancel()
+
+        let controllers = Array(activeSessionControllers.values)
+        activeSessionControllers.removeAll()
+        for controller in controllers {
+            controller.window?.close()
+        }
+        let tasks = controllers.compactMap(\.teardownTask)
+        let ipc = agentIpc
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            for t in tasks {
+                await t.value
+            }
+            _ = await ipc.trySetControllingState(isControlling: false)
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 1.8)
+    }
+
+    private func updateLocalControllingStateSerialized(isControlling: Bool, sessionId: String?) async {
+        pendingControllingDesiredState = (isControlling, sessionId)
+        guard !controllingIpcInFlight else { return }
+        controllingIpcInFlight = true
+        defer { controllingIpcInFlight = false }
+
+        while let next = pendingControllingDesiredState {
+            pendingControllingDesiredState = nil
+            let effectiveControlling = next.isControlling && !activeSessionControllers.isEmpty
+            _ = await agentIpc.trySetControllingState(
+                isControlling: effectiveControlling,
+                ownerPid: effectiveControlling ? Int32(getpid()) : nil,
+                leaseTtlSeconds: effectiveControlling ? PeerSessionLeaseTracker.defaultLeaseTtlSeconds : nil,
+                sessionId: effectiveControlling ? (next.sessionId ?? activeSessionControllers.values.first?.sessionId) : nil
+            )
+        }
     }
 
     public func startBackgroundLoop() {
@@ -843,6 +892,17 @@ public final class AppViewModel: ObservableObject {
             )
 
             if resolution.succeeded, let resolved = resolution.resolvedHost {
+                if let peerInfo = resolution.peerInfo {
+                    if peerInfo.isBeingControlled {
+                        let by = peerInfo.controlledByName ?? "其他设备"
+                        showBanner("「\(dev.displayName)」正被「\(by)」远控中，暂不可连接。", tone: .warning)
+                        return
+                    }
+                    if peerInfo.isControllingOther {
+                        showBanner("「\(dev.displayName)」当前正在远控其他设备，期间不可被远控。", tone: .warning)
+                        return
+                    }
+                }
                 targetHost = resolved
                 linkHint = resolution.usedLanFallback ? "局域网直连" : dev.linkBadgeText
             } else {
@@ -933,13 +993,16 @@ public final class AppViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.activeSessionControllers.removeValue(forKey: sessionKey)
                     let stillControlling = !(self?.activeSessionControllers.isEmpty ?? true)
-                    _ = await self?.agentIpc.trySetControllingState(isControlling: stillControlling)
+                    await self?.updateLocalControllingStateSerialized(
+                        isControlling: stillControlling,
+                        sessionId: self?.activeSessionControllers.values.first?.sessionId
+                    )
                 }
             }
         )
 
         activeSessionControllers[sessionKey] = controller
-        _ = await agentIpc.trySetControllingState(isControlling: true)
+        await updateLocalControllingStateSerialized(isControlling: true, sessionId: controller.sessionId)
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -1489,6 +1552,23 @@ public final class AppViewModel: ObservableObject {
             showBanner("已复制 Sunshine 托管面板密码（用户名：\(creds.username)）。", tone: .ready)
         } else {
             showBanner("后台守护服务未运行或尚未托管 Sunshine 凭据，请在启用守护服务后重试。", tone: .warning)
+        }
+    }
+
+    public func resetHostSessionLocks() async {
+        if daemonStatus?.serviceRunning == true {
+            let ok = await agentIpc.tryResetSessionLocks()
+            await refreshDaemonAndHostStatus()
+            if isLoggedIn {
+                await performCloudCheckin(silent: true)
+            }
+            showBanner(
+                ok ? "已强制重置本机远控状态，并恢复显示器原分辨率与防窥屏。" : "重置本机远控状态失败，请检查后台守护服务。",
+                tone: ok ? .ready : .warning
+            )
+        } else {
+            await updateLocalControllingStateSerialized(isControlling: false, sessionId: nil)
+            showBanner("后台守护服务未运行；如同步列表仍显示占用，将在 45 秒租约到期后自动恢复空闲。", tone: .neutral)
         }
     }
 

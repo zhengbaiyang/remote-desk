@@ -18,7 +18,7 @@ public protocol HostSystemOperationsProtocol: AnyObject, Sendable {
 }
 
 public extension HostSystemOperationsProtocol {
-    func createPeerFeatureHandlers() -> AgentPeerFeatureHandlers {
+    func createPeerFeatureHandlers(onSessionEnded: (@Sendable (String) async -> Void)? = nil) -> AgentPeerFeatureHandlers {
         AgentPeerFeatureHandlers(
             getClipboard: { [weak self] in
                 guard let self else {
@@ -71,7 +71,8 @@ public extension HostSystemOperationsProtocol {
                     return AgentPowerResultDto(ok: false, action: action, error: "UNAVAILABLE", message: "宿主服务不可用。")
                 }
                 return await self.executePowerAction(action)
-            }
+            },
+            onSessionEnded: onSessionEnded
         )
     }
 }

@@ -213,6 +213,11 @@ public struct HostControlView: View {
                     Task { await vm.copySunshineCredentials() }
                 }
                 .buttonStyle(RDQuietButtonStyle())
+
+                Button("重置远控状态") {
+                    Task { await vm.resetHostSessionLocks() }
+                }
+                .buttonStyle(RDQuietButtonStyle())
             }
         }
         .rdCard()

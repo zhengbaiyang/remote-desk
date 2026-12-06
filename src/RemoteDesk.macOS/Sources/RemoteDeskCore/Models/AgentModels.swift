@@ -8,7 +8,7 @@ public enum AgentIpcConstants {
     public static let serviceDescription = "自动维护 EasyTier 虚拟网卡与 Sunshine 高刷被控端，支持锁屏与无人值守远控。"
     public static let defaultAgentPort = 47999
     public static let errorSunshineReprovisionedRetry = "SUNSHINE_REPROVISIONED_RETRY"
-    public static let agentVersion = "2.2.0"
+    public static let agentVersion = "2.2.1"
 
     public static func getUserApplicationSupportDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -268,9 +268,20 @@ public struct AgentSubmitLocalPinPayload: Codable, Equatable, Sendable {
 
 public struct AgentSetControllingStatePayload: Codable, Equatable, Sendable {
     public var isControlling: Bool
+    public var ownerPid: Int32?
+    public var leaseTtlSeconds: Int64?
+    public var sessionId: String?
 
-    public init(isControlling: Bool) {
+    public init(
+        isControlling: Bool,
+        ownerPid: Int32? = nil,
+        leaseTtlSeconds: Int64? = nil,
+        sessionId: String? = nil
+    ) {
         self.isControlling = isControlling
+        self.ownerPid = ownerPid
+        self.leaseTtlSeconds = leaseTtlSeconds
+        self.sessionId = sessionId
     }
 }
 

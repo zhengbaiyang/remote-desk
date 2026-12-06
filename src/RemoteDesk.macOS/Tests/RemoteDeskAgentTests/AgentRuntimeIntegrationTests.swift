@@ -110,12 +110,15 @@ final class AgentRuntimeIntegrationTests: XCTestCase {
         XCTAssertEqual(info?.hostname, "Mac Mini Studio")
         XCTAssertEqual(info?.securityPinRequired, true)
 
-        // Controlling state via IPC reflected in /agent/v1/info
+        // Controlling state via IPC reflected in /agent/v1/info and cleared by reset_session_locks
         let setCtrl = await ipc.trySetControllingState(isControlling: true, socketPathOverride: ipcSocket)
         XCTAssertTrue(setCtrl)
         let (_, infoCtrl, _) = await peer.getInfo(targetHost: "127.0.0.1", agentPort: boundPort, agentAuthKey: authKey)
         XCTAssertEqual(infoCtrl?.isControllingOther, true)
-        _ = await ipc.trySetControllingState(isControlling: false, socketPathOverride: ipcSocket)
+        let resetOk = await ipc.tryResetSessionLocks(socketPathOverride: ipcSocket)
+        XCTAssertTrue(resetOk)
+        let (_, infoAfterReset, _) = await peer.getInfo(targetHost: "127.0.0.1", agentPort: boundPort, agentAuthKey: authKey)
+        XCTAssertEqual(infoAfterReset?.isControllingOther, false)
 
         // Clipboard GET/POST via PeerServer -> MacHostSystemOperations
         let clipSet = await peer.setClipboard(

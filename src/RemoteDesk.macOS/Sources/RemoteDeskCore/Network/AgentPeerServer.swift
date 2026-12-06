@@ -45,6 +45,7 @@ public struct AgentPeerFeatureHandlers: Sendable {
     public var restoreDisplayMode: (@Sendable () async -> AgentDisplayApplyResultDto)?
     public var setPrivacyScreen: (@Sendable (Bool) async -> AgentPrivacyResultDto)?
     public var executePowerAction: (@Sendable (String) async -> AgentPowerResultDto)?
+    public var onSessionEnded: (@Sendable (String) async -> Void)?
 
     public init(
         getClipboard: (@Sendable () async -> AgentClipboardDto)? = nil,
@@ -54,7 +55,8 @@ public struct AgentPeerFeatureHandlers: Sendable {
         applyDisplayMode: (@Sendable (AgentDisplayApplyRequestDto) async -> AgentDisplayApplyResultDto)? = nil,
         restoreDisplayMode: (@Sendable () async -> AgentDisplayApplyResultDto)? = nil,
         setPrivacyScreen: (@Sendable (Bool) async -> AgentPrivacyResultDto)? = nil,
-        executePowerAction: (@Sendable (String) async -> AgentPowerResultDto)? = nil
+        executePowerAction: (@Sendable (String) async -> AgentPowerResultDto)? = nil,
+        onSessionEnded: (@Sendable (String) async -> Void)? = nil
     ) {
         self.getClipboard = getClipboard
         self.setClipboard = setClipboard
@@ -64,6 +66,7 @@ public struct AgentPeerFeatureHandlers: Sendable {
         self.restoreDisplayMode = restoreDisplayMode
         self.setPrivacyScreen = setPrivacyScreen
         self.executePowerAction = executePowerAction
+        self.onSessionEnded = onSessionEnded
     }
 }
 
@@ -370,8 +373,24 @@ public final class AgentPeerServer: @unchecked Sendable {
         }
 
         if method == "POST" && path == "/agent/v1/session/release" {
+            var releasedSessionId: String? = nil
             if let req = try? decoder.decode(AgentSessionReleaseRequestDto.self, from: body) {
-                sessionTracker.release(sessionId: req.sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
+                let sid = req.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if sessionTracker.release(sessionId: sid) {
+                    releasedSessionId = sid
+                }
+            }
+            if let releasedSessionId, !sessionTracker.getSnapshot().isBeingControlled {
+                if let onEnded = featureHandlers.onSessionEnded {
+                    await onEnded(releasedSessionId)
+                } else {
+                    if let setPrivacy = featureHandlers.setPrivacyScreen {
+                        _ = await setPrivacy(false)
+                    }
+                    if let restoreDisplay = featureHandlers.restoreDisplayMode {
+                        _ = await restoreDisplay()
+                    }
+                }
             }
             writeJsonResponse(fd: fd, status: 200, reason: "OK", payload: AgentSessionClaimResponseDto(ok: true, error: nil, message: "已释放远控会话。"))
             return

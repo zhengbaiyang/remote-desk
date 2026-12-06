@@ -151,6 +151,17 @@ final class AgentPeerLoopbackTests: XCTestCase {
 
         await client.releaseSession(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey, sessionId: "s-1")
 
+        // Apply display + enable privacy, then verify /agent/v1/session/release auto-restores & disables privacy
+        _ = await client.applyDisplayMode(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey, width: 1920, height: 1080, refreshRate: 120)
+        _ = await client.setPrivacyScreen(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey, enabled: true)
+        let claimAuto = await client.claimSession(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey, sessionId: "s-auto", controllerDeviceKey: "ctrl-1", controllerName: "Ctrl 1")
+        XCTAssertTrue(claimAuto.ok)
+        await client.releaseSession(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey, sessionId: "s-auto")
+        let restoredAfterRelease = await state.display
+        let privacyAfterRelease = await state.privacyEnabled
+        XCTAssertEqual(restoredAfterRelease.width, 2560)
+        XCTAssertFalse(privacyAfterRelease)
+
         // 4. Clipboard GET & POST
         let (clipOk, clip1, _) = await client.getClipboard(targetHost: "127.0.0.1", agentPort: port, agentAuthKey: authKey)
         XCTAssertTrue(clipOk)

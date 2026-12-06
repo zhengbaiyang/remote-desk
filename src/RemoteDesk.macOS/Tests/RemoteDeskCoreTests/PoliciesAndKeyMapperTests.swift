@@ -127,11 +127,28 @@ final class PoliciesAndKeyMapperTests: XCTestCase {
         XCTAssertTrue(expired.ok)
 
         // Release and mark controlling other
-        tracker.release(sessionId: "sess-2")
-        tracker.setControllingOther(true)
+        XCTAssertTrue(tracker.release(sessionId: "sess-2"))
+        XCTAssertFalse(tracker.release(sessionId: "sess-2"))
+        tracker.setControllingOther(true, nowUtc: 1105)
         let blocked = tracker.tryClaim(sessionId: "sess-3", controllerDeviceKey: "dev-c", controllerName: "Mac C", nowUtc: 1110)
         XCTAssertFalse(blocked.ok)
         XCTAssertEqual(blocked.errorCode, "HOST_IS_CONTROLLING")
+
+        // Controlling lease expires after TTL without heartbeat
+        let afterTtl = tracker.tryClaim(sessionId: "sess-3", controllerDeviceKey: "dev-c", controllerName: "Mac C", nowUtc: 1160)
+        XCTAssertTrue(afterTtl.ok)
+        XCTAssertEqual(tracker.pruneExpiredIncoming(nowUtc: 1210), "sess-3")
+        XCTAssertNil(tracker.pruneExpiredIncoming(nowUtc: 1215))
+
+        // Dead ownerPid clears controlling lease immediately
+        let pidTracker = PeerSessionLeaseTracker(leaseTtlSeconds: 45, isProcessAlive: { pid in pid == 4242 })
+        pidTracker.setControllingOther(true, ownerPid: 4242, leaseTtlSeconds: 45, sessionId: "ctrl-live", nowUtc: 2000)
+        XCTAssertTrue(pidTracker.getSnapshot(nowUtc: 2010).isControllingOther)
+        pidTracker.setControllingOther(true, ownerPid: 9999, leaseTtlSeconds: 45, sessionId: "ctrl-dead", nowUtc: 2010)
+        XCTAssertFalse(pidTracker.getSnapshot(nowUtc: 2011).isControllingOther)
+        XCTAssertTrue(pidTracker.tryClaim(sessionId: "sess-4", controllerDeviceKey: "dev-d", controllerName: "Mac D", nowUtc: 2012).ok)
+        XCTAssertTrue(pidTracker.forceResetAll())
+        XCTAssertFalse(pidTracker.getSnapshot(nowUtc: 2012).isBeingControlled)
 
         XCTAssertEqual(RemoteControlLockPolicy.parseStatus("controlled"), .beingControlled)
         XCTAssertEqual(RemoteControlLockPolicy.parseStatus("controlling"), .controlling)

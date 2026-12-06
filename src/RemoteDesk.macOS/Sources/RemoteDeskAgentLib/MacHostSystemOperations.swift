@@ -323,11 +323,19 @@ public final class MacCoreGraphicsDisplayBackend: DisplayBackendProtocol, @unche
             return info.width == target.width && info.height == target.height && info.refreshRate == target.refreshRate
         }
 
-        // Prefer HiDPI / highest pixel width matching logical resolution if multiple modes exist.
-        guard let chosen = matching.max(by: { $0.pixelWidth < $1.pixelWidth })
-            ?? rawModes.first(where: { mode in
+        let fallbackSameResolution = rawModes
+            .filter { mode in
                 mode.isUsableForDesktopGUI() && mode.width == target.width && mode.height == target.height
-            }) else {
+            }
+            .min { lhs, rhs in
+                let dL = abs(Self.convertMode(lhs).refreshRate - target.refreshRate)
+                let dR = abs(Self.convertMode(rhs).refreshRate - target.refreshRate)
+                if dL != dR { return dL < dR }
+                return lhs.pixelWidth > rhs.pixelWidth
+            }
+
+        // Prefer HiDPI / highest pixel width matching logical resolution if multiple modes exist.
+        guard let chosen = matching.max(by: { $0.pixelWidth < $1.pixelWidth }) ?? fallbackSameResolution else {
             return false
         }
 
@@ -924,8 +932,14 @@ public final class MacHostSystemOperations: HostSystemOperationsProtocol, @unche
             return bridged
         }
 
-        let (active, original) = displayLock.withLock {
+        var (active, original) = displayLock.withLock {
             (displayOverrideActive, originalDisplayMode)
+        }
+        if !active || original == nil {
+            loadPersistedDisplayRestoreState()
+            (active, original) = displayLock.withLock {
+                (displayOverrideActive, originalDisplayMode)
+            }
         }
 
         guard active, let original else {

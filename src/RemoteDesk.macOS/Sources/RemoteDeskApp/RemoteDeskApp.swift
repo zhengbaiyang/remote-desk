@@ -37,6 +37,10 @@ public final class RemoteDeskAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    public func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.prepareForApplicationTermination()
+    }
+
     // MARK: - Optional `--screenshot-out <dir>` Visual Verification Helper
 
     private static func parseScreenshotOutDirectory() -> URL? {

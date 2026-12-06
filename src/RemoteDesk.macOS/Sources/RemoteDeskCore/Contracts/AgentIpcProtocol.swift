@@ -12,6 +12,7 @@ public enum AgentIpcCommand: String, Codable, CaseIterable, Sendable {
     case submitLocalPin = "submit_local_pin"
     case getSunshineCreds = "get_sunshine_creds"
     case setControllingState = "set_controlling_state"
+    case resetSessionLocks = "reset_session_locks"
     case stopSelf = "stop_self"
 }
 
@@ -100,10 +101,39 @@ public final class AgentIpcClient: AgentIpcProtocol, @unchecked Sendable {
     }
 
     public func trySetControllingState(isControlling: Bool, socketPathOverride: String? = nil) async -> Bool {
-        let payload = AgentSetControllingStatePayload(isControlling: isControlling)
+        await trySetControllingState(
+            isControlling: isControlling,
+            ownerPid: isControlling ? Int32(getpid()) : nil,
+            leaseTtlSeconds: isControlling ? PeerSessionLeaseTracker.defaultLeaseTtlSeconds : nil,
+            sessionId: nil,
+            socketPathOverride: socketPathOverride
+        )
+    }
+
+    public func trySetControllingState(
+        isControlling: Bool,
+        ownerPid: Int32?,
+        leaseTtlSeconds: Int64?,
+        sessionId: String?,
+        socketPathOverride: String? = nil
+    ) async -> Bool {
+        let payload = AgentSetControllingStatePayload(
+            isControlling: isControlling,
+            ownerPid: ownerPid,
+            leaseTtlSeconds: leaseTtlSeconds,
+            sessionId: sessionId
+        )
         let payloadJson = (try? encoder.encode(payload)).flatMap { String(data: $0, encoding: .utf8) }
         let resp = await send(
             AgentIpcRequest(command: AgentIpcCommand.setControllingState.rawValue, payloadJson: payloadJson),
+            socketPathOverride: socketPathOverride
+        )
+        return resp.ok
+    }
+
+    public func tryResetSessionLocks(socketPathOverride: String? = nil) async -> Bool {
+        let resp = await send(
+            AgentIpcRequest(command: AgentIpcCommand.resetSessionLocks.rawValue),
             socketPathOverride: socketPathOverride
         )
         return resp.ok
