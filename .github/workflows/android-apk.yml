@@ -1,0 +1,161 @@
+name: Android arm64 APK Build & Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Override release version (optional, e.g. 2.2.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Build & Package Android arm64 (.apk)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver_matches="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/RemoteDesk/RemoteDesk.csproj)"
+            ver="$(head -n 1 <<< "$ver_matches" | tr -d '[:space:]\r')"
+          fi
+          ver="${ver#v}"
+          if [[ -z "$ver" ]]; then
+            ver="2.2.1"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved Android build version: $ver"
+
+      - name: Validate Android XML resources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          root = pathlib.Path("src/RemoteDesk.Android/app/src/main")
+          xml_files = [root / "AndroidManifest.xml"] + sorted((root / "res").rglob("*.xml"))
+          for f in xml_files:
+              ET.parse(f)
+              print(f"OK XML: {f}")
+          PY
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27.2.12479018 & CMake 3.22.1
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1" \
+            "build-tools;35.0.0" \
+            "platforms;android-35"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install protobuf-compiler and unzip
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler unzip
+          protoc --version
+
+      - name: Setup Rust toolchain for aarch64-linux-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust/Cargo and EasyTier build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+            third_party/easytier-*/target
+          key: ${{ runner.os }}-easytier-android-${{ hashFiles('native/build_easytier_android.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-easytier-android-
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build, test, and package Android arm64 APK
+        run: |
+          set -euo pipefail
+          bash packaging/android/build_android_apk.sh \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify APK native libs, signature, and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          apk="dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk"
+          test -f "$apk"
+          apk_listing="$(unzip -l "$apk")"
+          grep -q "lib/arm64-v8a/libRemoteDesk.StreamCore.so" <<< "$apk_listing"
+          grep -q "lib/arm64-v8a/libeasytier_ffi.so" <<< "$apk_listing"
+          apksigner_bin="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name 'apksigner' | sort -V | tail -n 1)"
+          "$apksigner_bin" verify --print-certs "$apk"
+          (
+            cd dist/android
+            sha256sum -c "RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk.sha256"
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload Android arm64 APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotedesk-android-arm64
+          path: |
+            dist/android/RemoteDesk-*-android-arm64.apk
+            dist/android/RemoteDesk-*-android-arm64.apk.sha256
+            dist/android/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          files=(
+            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk"
+            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk.sha256"
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "RemoteDesk $tag" --generate-notes
+          fi

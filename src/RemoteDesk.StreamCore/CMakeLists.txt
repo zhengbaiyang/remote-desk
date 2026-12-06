@@ -100,6 +100,59 @@ if(WIN32)
         OUTPUT_NAME "RemoteDesk.StreamCore"
         PREFIX ""
     )
+elseif(ANDROID)
+    find_package(Threads REQUIRED)
+
+    # 3. moonlight-common-c sources (substituting PlatformCrypto.c with self-contained C11 PlatformCryptoAndroid.c)
+    file(GLOB ML_SRC_FILES "${ML_DIR}/src/*.c")
+    list(FILTER ML_SRC_FILES EXCLUDE REGEX "PlatformCrypto\\.c$")
+
+    set(ML_ALL_SOURCES
+        ${ML_SRC_FILES}
+        "${CMAKE_CURRENT_SOURCE_DIR}/PlatformCryptoAndroid.c"
+        "${ML_DIR}/nanors/rs.c"
+        "${ML_DIR}/nanors/deps/obl/oblas_common.c"
+        "${ML_DIR}/nanors/deps/obl/oblas_lite.c"
+    )
+
+    add_library(moonlight_core STATIC ${ML_ALL_SOURCES})
+    target_include_directories(moonlight_core
+        PUBLIC "${ML_DIR}/src"
+        PRIVATE "${ML_DIR}/nanors" "${ML_DIR}/nanors/deps" "${ML_DIR}/nanors/deps/obl"
+    )
+    target_compile_definitions(moonlight_core PRIVATE NDEBUG HAS_SOCKLEN_T)
+    target_link_libraries(moonlight_core PUBLIC enet Threads::Threads)
+
+    # 4. libRemoteDesk.StreamCore.so (includes JNI bridge for StreamCoreNative & EasyTierNative)
+    add_library(RemoteDesk.StreamCore SHARED
+        stream_core_api.h
+        android_video_decoder.h
+        android_video_decoder.cpp
+        android_audio_aaudio.h
+        android_audio_aaudio.cpp
+        android_jni_bridge.cpp
+        stream_core.cpp
+    )
+    target_compile_definitions(RemoteDesk.StreamCore PRIVATE RD_STREAMCORE_EXPORTS)
+    target_compile_options(RemoteDesk.StreamCore PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(RemoteDesk.StreamCore PRIVATE
+        moonlight_core
+        opus
+        Threads::Threads
+        mediandk
+        aaudio
+        android
+        log
+        dl
+        m
+    )
+    set_target_properties(RemoteDesk.StreamCore PROPERTIES
+        OUTPUT_NAME "RemoteDesk.StreamCore"
+        PREFIX "lib"
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
 elseif(UNIX AND NOT APPLE)
     find_package(OpenSSL REQUIRED)
     find_package(Threads REQUIRED)
