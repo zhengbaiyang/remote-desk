@@ -153,14 +153,14 @@ final class EasyTierNoTunConfigTests: XCTestCase {
     }
 
     func testRunningInfoJsonParsing() {
-        // 10.126.126.5 == (10 << 24) | (126 << 16) | (126 << 8) | 5 == 176062469
-        // 10.126.126.2 == 176062466
+        // 10.126.126.5 == (10 << 24) | (126 << 16) | (126 << 8) | 5 == 176061957
+        // 10.126.126.2 == 176061954
         let runningJson = """
         {
           "running": true,
           "my_node_info": {
             "hostname": "iphone-ctrl",
-            "virtual_ipv4": { "address": { "addr": 176062469 }, "network_length": 24 }
+            "virtual_ipv4": { "address": { "addr": 176061957 }, "network_length": 24 }
           },
           "peers": [
             {
@@ -177,7 +177,7 @@ final class EasyTierNoTunConfigTests: XCTestCase {
             {
               "peer_id": 42,
               "hostname": "win-host",
-              "ipv4_addr": { "address": { "addr": 176062466 }, "network_length": 24 },
+              "ipv4_addr": { "address": { "addr": 176061954 }, "network_length": 24 },
               "cost": 1
             }
           ]
