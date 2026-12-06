@@ -391,3 +391,324 @@ public struct EasyTierStatus: Codable, Equatable, Sendable {
         self.managedByService = managedByService
     }
 }
+
+/// Cross-platform helpers for EasyTier peer parsing, hostname sanitization, and FFI running-info decoding.
+public enum EasyTierPeerHelpers {
+    public static let connectionTypeSelf = "本机"
+    public static let connectionTypeP2P = "直连 (P2P)"
+    public static let connectionTypeRelay = "中继 (Relay)"
+    public static let connectionTypeUnknown = "未知"
+
+    private static let fallbackHostname = "remotedesk-node"
+    private static let maxHostnameLength = 63
+
+    public static func isRelayOnlyPeer(_ peer: EasyTierPeerInfo) -> Bool {
+        if peer.isSelf || !peer.virtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        return peer.hostname.localizedCaseInsensitiveContains("relay") ||
+               peer.hostname.localizedCaseInsensitiveContains("server")
+    }
+
+    public static func sanitizeHostname(_ rawHostname: String?) -> String {
+        guard let rawHostname, !rawHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return fallbackHostname
+        }
+        var out = ""
+        var prevDash = false
+        for ch in rawHostname.trimmingCharacters(in: .whitespacesAndNewlines) {
+            if let ascii = ch.asciiValue,
+               (ascii >= 0x30 && ascii <= 0x39) || (ascii >= 0x41 && ascii <= 0x5A) || (ascii >= 0x61 && ascii <= 0x7A) || ch == "_" || ch == "." {
+                out.append(ch)
+                prevDash = false
+            } else if ch == "-" || ch.isWhitespace {
+                if !out.isEmpty && !prevDash {
+                    out.append("-")
+                    prevDash = true
+                }
+            }
+            if out.count >= maxHostnameLength { break }
+        }
+        let cleaned = out.trimmingCharacters(in: CharacterSet(charactersIn: "-."))
+        if cleaned.isEmpty || cleaned.first == "-" {
+            return fallbackHostname
+        }
+        return cleaned
+    }
+
+    public static func parsePeersJson(_ json: String) -> [EasyTierPeerInfo] {
+        guard let data = json.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+
+        let items: [[String: Any]]
+        if let arr = parsed as? [[String: Any]] {
+            items = arr
+        } else if let obj = parsed as? [String: Any], let arr = obj["peers"] as? [[String: Any]] {
+            items = arr
+        } else {
+            return []
+        }
+
+        var peers: [EasyTierPeerInfo] = []
+        for item in items {
+            let hostname = normalizeDashString(
+                (item["hostname"] as? String) ??
+                (item["host_name"] as? String) ??
+                (item["name"] as? String)
+            )
+            let rawIpv4 = normalizeDashString(
+                (item["ipv4"] as? String) ??
+                (item["virtual_ipv4"] as? String) ??
+                (item["virtualIpv4"] as? String)
+            )
+            let virtualIpv4 = stripCidrSuffix(rawIpv4)
+            let (connectionType, isSelf) = parseConnectionType(item)
+            let latencyMs = parseLatencyMs(item)
+            let proto = normalizeDashString(
+                (item["tunnel_proto"] as? String) ??
+                (item["protocol"] as? String) ??
+                (item["proto"] as? String)
+            )
+            peers.append(EasyTierPeerInfo(
+                hostname: hostname,
+                virtualIpv4: virtualIpv4,
+                connectionType: connectionType,
+                latencyMs: latencyMs,
+                protocolName: proto,
+                isSelf: isSelf
+            ))
+        }
+        return peers
+    }
+
+    /// Parses EasyTier `NetworkInstanceRunningInfo` JSON returned by `easytier-ffi`'s `collect_network_infos`.
+    public static func parseRunningInfoJson(_ json: String) -> (running: Bool, errorMessage: String?, localVirtualIpv4: String?, peers: [EasyTierPeerInfo]) {
+        guard let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (false, nil, nil, [])
+        }
+
+        let running = (root["running"] as? Bool) ?? true
+        let errorMsg = (root["error_msg"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveError = (errorMsg?.isEmpty == false) ? errorMsg : nil
+
+        // If `peers` already uses flat CLI schema, parse directly as fallback.
+        var peers: [EasyTierPeerInfo] = []
+        var localVirtualIpv4: String? = nil
+
+        if let myNode = root["my_node_info"] as? [String: Any] {
+            let selfIp = stripCidrSuffix(decodeEasyTierIpv4(myNode["virtual_ipv4"]))
+            if !selfIp.isEmpty {
+                localVirtualIpv4 = selfIp
+            }
+            let selfHost = normalizeDashString(
+                (myNode["hostname"] as? String) ?? (myNode["host_name"] as? String)
+            )
+            if !selfHost.isEmpty || !selfIp.isEmpty {
+                peers.append(EasyTierPeerInfo(
+                    hostname: selfHost.isEmpty ? "self" : selfHost,
+                    virtualIpv4: selfIp,
+                    connectionType: connectionTypeSelf,
+                    latencyMs: nil,
+                    protocolName: "",
+                    isSelf: true
+                ))
+            }
+        }
+
+        // Index peer connections by peer_id so routes can resolve latency and tunnel protocol.
+        var connInfoByPeerId: [UInt64: (proto: String, latencyMs: Double?, isDirect: Bool)] = [:]
+        if let rawPeers = root["peers"] as? [[String: Any]] {
+            // Check if flat format (has ipv4/hostname directly without peer_id/conns).
+            let looksFlat = rawPeers.first.map { $0["ipv4"] != nil || $0["virtual_ipv4"] != nil } ?? false
+            if looksFlat {
+                let flatPeers = parsePeersJson(json)
+                return (running, effectiveError, localVirtualIpv4 ?? tryExtractLocalIpv4(flatPeers), flatPeers)
+            }
+            for peerObj in rawPeers {
+                guard let pid = parsePeerId(peerObj["peer_id"]) else { continue }
+                let conns = peerObj["conns"] as? [[String: Any]] ?? []
+                var bestProto = ""
+                var bestLatency: Double? = nil
+                var hasDirect = false
+                for conn in conns {
+                    let isClient = (conn["is_client"] as? Bool) ?? false
+                    _ = isClient
+                    let tunnel = conn["tunnel"] as? [String: Any]
+                    let proto = normalizeDashString(
+                        (tunnel?["tunnel_type"] as? String) ??
+                        (conn["tunnel_proto"] as? String)
+                    )
+                    let stats = conn["stats"] as? [String: Any]
+                    let latUs = (stats?["latency_us"] as? Double) ?? (stats?["latency_us"] as? Int).map(Double.init)
+                    let latMs = latUs.map { $0 / 1000.0 } ?? parseLatencyMs(conn)
+                    if bestProto.isEmpty && !proto.isEmpty { bestProto = proto }
+                    if let latMs, bestLatency == nil || (bestLatency != nil && latMs < bestLatency!) {
+                        bestLatency = latMs
+                        if !proto.isEmpty { bestProto = proto }
+                    }
+                    hasDirect = true
+                }
+                connInfoByPeerId[pid] = (bestProto, bestLatency, hasDirect)
+            }
+        }
+
+        if let routes = root["routes"] as? [[String: Any]] {
+            for route in routes {
+                let hostname = normalizeDashString(route["hostname"] as? String)
+                let v4 = stripCidrSuffix(decodeEasyTierIpv4(route["ipv4_addr"] ?? route["virtual_ipv4"]))
+                let cost = (route["cost"] as? Int) ?? 0
+                let pid = parsePeerId(route["peer_id"])
+                let conn = pid.flatMap { connInfoByPeerId[$0] }
+                let connType: String
+                if cost == 1 || (conn?.isDirect == true && cost <= 1) {
+                    connType = connectionTypeP2P
+                } else if cost > 1 {
+                    connType = connectionTypeRelay
+                } else {
+                    connType = (conn?.isDirect == true) ? connectionTypeP2P : connectionTypeRelay
+                }
+                peers.append(EasyTierPeerInfo(
+                    hostname: hostname,
+                    virtualIpv4: v4,
+                    connectionType: connType,
+                    latencyMs: conn?.latencyMs,
+                    protocolName: conn?.proto ?? "",
+                    isSelf: false
+                ))
+            }
+        }
+
+        return (running, effectiveError, localVirtualIpv4 ?? tryExtractLocalIpv4(peers), peers)
+    }
+
+    public static func tryExtractLocalIpv4(_ peers: [EasyTierPeerInfo]) -> String? {
+        for peer in peers where peer.isSelf {
+            let ip = stripCidrSuffix(normalizeDashString(peer.virtualIpv4))
+            if !ip.isEmpty { return ip }
+        }
+        return nil
+    }
+
+    public static func normalizeDashString(_ value: String?) -> String {
+        guard let value else { return "" }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "-" ? "" : trimmed
+    }
+
+    public static func stripCidrSuffix(_ ipv4: String) -> String {
+        guard !ipv4.isEmpty else { return "" }
+        if let slash = ipv4.firstIndex(of: "/") {
+            return String(ipv4[..<slash]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ipv4
+    }
+
+    public static func classifyCostString(_ text: String) -> (String, Bool) {
+        if text.isEmpty || text == "-" { return (connectionTypeUnknown, false) }
+        if text.caseInsensitiveCompare("local") == .orderedSame ||
+           text.caseInsensitiveCompare("self") == .orderedSame ||
+           text == connectionTypeSelf {
+            return (connectionTypeSelf, true)
+        }
+        if text.localizedCaseInsensitiveContains("p2p") ||
+           text.localizedCaseInsensitiveContains("direct") ||
+           text.contains("直连") {
+            return (connectionTypeP2P, false)
+        }
+        if text.localizedCaseInsensitiveContains("relay") ||
+           text.contains("中继") {
+            return (connectionTypeRelay, false)
+        }
+        if let n = Int(text) {
+            switch n {
+            case 0: return (connectionTypeSelf, true)
+            case 1: return (connectionTypeP2P, false)
+            case let x where x > 1: return (connectionTypeRelay, false)
+            default: return (connectionTypeUnknown, false)
+            }
+        }
+        return (connectionTypeUnknown, false)
+    }
+
+    private static func parseConnectionType(_ item: [String: Any]) -> (String, Bool) {
+        if let isSelf = item["is_self"] as? Bool, isSelf {
+            return (connectionTypeSelf, true)
+        }
+        if let costStr = item["cost"] as? String {
+            return classifyCostString(costStr.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let costNum = item["cost"] as? Int {
+            switch costNum {
+            case 0: return (connectionTypeSelf, true)
+            case 1: return (connectionTypeP2P, false)
+            case let x where x > 1: return (connectionTypeRelay, false)
+            default: return (connectionTypeUnknown, false)
+            }
+        }
+        if let fallback = (item["connection_type"] as? String) ?? (item["type"] as? String) {
+            return classifyCostString(fallback.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return (connectionTypeUnknown, false)
+    }
+
+    private static func parseLatencyMs(_ item: [String: Any]) -> Double? {
+        for key in ["lat_ms", "latency_ms", "latencyMs"] {
+            guard let val = item[key] else { continue }
+            if let num = val as? Double, num.isFinite && num >= 0 {
+                return num
+            }
+            if let num = val as? Int, num >= 0 {
+                return Double(num)
+            }
+            if let str = val as? String {
+                var raw = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if raw.isEmpty || raw == "-" { return nil }
+                if raw.lowercased().hasSuffix("ms") {
+                    raw = String(raw.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if let parsed = Double(raw), parsed.isFinite && parsed >= 0 {
+                    return parsed
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func parsePeerId(_ raw: Any?) -> UInt64? {
+        if let v = raw as? UInt64 { return v }
+        if let v = raw as? Int, v >= 0 { return UInt64(v) }
+        if let v = raw as? String { return UInt64(v) }
+        return nil
+    }
+
+    private static func decodeEasyTierIpv4(_ raw: Any?) -> String {
+        if let str = raw as? String {
+            return normalizeDashString(str)
+        }
+        if let obj = raw as? [String: Any] {
+            let addrObj = (obj["address"] as? [String: Any]) ?? obj
+            if let num = addrObj["addr"] as? UInt32 {
+                return ipv4String(fromUInt32: num)
+            }
+            if let num = addrObj["addr"] as? Int, num >= 0 {
+                return ipv4String(fromUInt32: UInt32(truncatingIfNeeded: num))
+            }
+            if let s = addrObj["addr"] as? String {
+                return normalizeDashString(s)
+            }
+        }
+        return ""
+    }
+
+    private static func ipv4String(fromUInt32 val: UInt32) -> String {
+        let a = (val >> 24) & 0xFF
+        let b = (val >> 16) & 0xFF
+        let c = (val >> 8) & 0xFF
+        let d = val & 0xFF
+        return "\(a).\(b).\(c).\(d)"
+    }
+}

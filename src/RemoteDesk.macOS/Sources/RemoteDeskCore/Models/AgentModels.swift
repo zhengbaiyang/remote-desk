@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum AgentIpcConstants {
     public static let serviceLabel = "com.remotedesk.agent"
@@ -11,8 +12,13 @@ public enum AgentIpcConstants {
     public static let agentVersion = "2.2.1"
 
     public static func getUserApplicationSupportDirectory() -> URL {
+        #if os(macOS)
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        #else
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #endif
         return base.appendingPathComponent("RemoteDesk", isDirectory: true)
     }
 
@@ -50,8 +56,13 @@ public enum AgentIpcConstants {
     }
 
     public static func getDefaultDownloadsReceiveDirectory() -> URL {
+        #if os(macOS)
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        #else
+        let downloads = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #endif
         return downloads.appendingPathComponent("RemoteDesk", isDirectory: true)
     }
 
@@ -64,7 +75,11 @@ public enum AgentIpcConstants {
         #else
         let arch = "unknown"
         #endif
+        #if os(iOS)
+        return "iOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) (\(arch))"
+        #else
         return "macOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) (\(arch))"
+        #endif
     }
 }
 

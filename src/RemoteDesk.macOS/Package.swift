@@ -5,6 +5,7 @@ let package = Package(
     name: "RemoteDeskMacOS",
     platforms: [
         .macOS(.v13),
+        .iOS(.v16),
     ],
     products: [
         .library(

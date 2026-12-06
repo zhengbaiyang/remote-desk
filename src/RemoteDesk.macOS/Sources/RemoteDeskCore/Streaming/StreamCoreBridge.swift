@@ -24,7 +24,11 @@ public enum StreamCoreError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .libraryNotFound(let searched):
+            #if os(iOS)
+            return "未在主程序符号表中找到 RemoteDesk.StreamCore 静态库符号（已探测：\(searched.joined(separator: ", "))）。"
+            #else
             return "未找到 libRemoteDesk.StreamCore.dylib 原生串流库（已搜索：\(searched.joined(separator: ", "))）。"
+            #endif
         case .missingSymbol(let sym):
             return "原生串流库缺少导出符号：\(sym)。"
         case .alreadyStarted:
@@ -127,6 +131,12 @@ public final class StreamCoreBridge: @unchecked Sendable {
         executableURL: URL? = Bundle.main.executableURL,
         currentDirectoryURL: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
     ) -> [String] {
+        #if os(iOS)
+        _ = environment
+        _ = executableURL
+        _ = currentDirectoryURL
+        return []
+        #else
         var candidates: [String] = []
         var seen = Set<String>()
 
@@ -162,6 +172,7 @@ public final class StreamCoreBridge: @unchecked Sendable {
         add("@rpath/\(dylibFileName)")
         add(dylibFileName)
         return candidates
+        #endif
     }
 
     public var isLoaded: Bool {
@@ -185,6 +196,36 @@ public final class StreamCoreBridge: @unchecked Sendable {
         defer { lock.unlock() }
         if handle != nil { return }
 
+        #if os(iOS)
+        _ = explicitPath
+        // On iOS, StreamCore is statically linked into the main executable (-Wl,-force_load).
+        // Never search for .dylib files; resolve exported rd_* C symbols from main binary / RTLD_DEFAULT.
+        var candidateHandles: [(ptr: UnsafeMutableRawPointer, label: String, shouldClose: Bool)] = []
+        if let mainHandle = dlopen(nil, RTLD_NOW) {
+            candidateHandles.append((mainHandle, "dlopen(nil)", true))
+        }
+        if let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2) {
+            candidateHandles.append((rtldDefault, "RTLD_DEFAULT", false))
+        }
+
+        var lastError: Error?
+        var probedLabels: [String] = []
+        for candidate in candidateHandles {
+            probedLabels.append(candidate.label)
+            do {
+                try resolveAllSymbols(from: candidate.ptr)
+                handle = candidate.ptr
+                loadedPath = candidate.label
+                return
+            } catch {
+                if candidate.shouldClose {
+                    dlclose(candidate.ptr)
+                }
+                lastError = error
+            }
+        }
+        throw lastError ?? StreamCoreError.libraryNotFound(probedLabels)
+        #else
         var candidates = Self.candidateLibraryPaths()
         if let explicitPath, !explicitPath.isEmpty {
             candidates.insert(explicitPath, at: 0)
@@ -209,22 +250,7 @@ public final class StreamCoreBridge: @unchecked Sendable {
         }
 
         do {
-            fnQuerySupportedCodecs = try resolveSymbol(h, "rd_stream_query_supported_codecs", as: FnQuerySupportedCodecs.self)
-            fnStreamStart = try resolveSymbol(h, "rd_stream_start", as: FnStreamStart.self)
-            fnStreamStop = try resolveSymbol(h, "rd_stream_stop", as: FnStreamStop.self)
-            fnStreamResize = try resolveSymbol(h, "rd_stream_resize", as: FnStreamResize.self)
-            fnStreamSetAudioMuted = try resolveSymbol(h, "rd_stream_set_audio_muted", as: FnStreamSetAudioMuted.self)
-            fnStreamSetSharpening = try resolveSymbol(h, "rd_stream_set_sharpening", as: FnStreamSetSharpening.self)
-            fnStreamSetFrameCallback = try resolveSymbol(h, "rd_stream_set_frame_callback", as: FnStreamSetFrameCallback.self)
-            fnStreamCopyLatestFrame = try resolveSymbol(h, "rd_stream_copy_latest_frame", as: FnStreamCopyLatestFrame.self)
-            fnInputMousePosition = try resolveSymbol(h, "rd_input_mouse_position", as: FnInputMousePosition.self)
-            fnInputMouseMove = try resolveSymbol(h, "rd_input_mouse_move", as: FnInputMouseMove.self)
-            fnInputMouseButton = try resolveSymbol(h, "rd_input_mouse_button", as: FnInputMouseButton.self)
-            fnInputScrollV = try resolveSymbol(h, "rd_input_scroll_v", as: FnInputScrollV.self)
-            fnInputScrollH = try resolveSymbol(h, "rd_input_scroll_h", as: FnInputScrollH.self)
-            fnInputKeyEvent = try resolveSymbol(h, "rd_input_key_event", as: FnInputKeyEvent.self)
-            fnInputUtf8Text = try resolveSymbol(h, "rd_input_utf8_text", as: FnInputUtf8Text.self)
-            fnInputSendHotkey = try resolveSymbol(h, "rd_input_send_hotkey", as: FnInputSendHotkey.self)
+            try resolveAllSymbols(from: h)
         } catch {
             dlclose(h)
             throw error
@@ -232,6 +258,26 @@ public final class StreamCoreBridge: @unchecked Sendable {
 
         handle = h
         loadedPath = chosenPath
+        #endif
+    }
+
+    private func resolveAllSymbols(from h: UnsafeMutableRawPointer) throws {
+        fnQuerySupportedCodecs = try resolveSymbol(h, "rd_stream_query_supported_codecs", as: FnQuerySupportedCodecs.self)
+        fnStreamStart = try resolveSymbol(h, "rd_stream_start", as: FnStreamStart.self)
+        fnStreamStop = try resolveSymbol(h, "rd_stream_stop", as: FnStreamStop.self)
+        fnStreamResize = try resolveSymbol(h, "rd_stream_resize", as: FnStreamResize.self)
+        fnStreamSetAudioMuted = try resolveSymbol(h, "rd_stream_set_audio_muted", as: FnStreamSetAudioMuted.self)
+        fnStreamSetSharpening = try resolveSymbol(h, "rd_stream_set_sharpening", as: FnStreamSetSharpening.self)
+        fnStreamSetFrameCallback = try resolveSymbol(h, "rd_stream_set_frame_callback", as: FnStreamSetFrameCallback.self)
+        fnStreamCopyLatestFrame = try resolveSymbol(h, "rd_stream_copy_latest_frame", as: FnStreamCopyLatestFrame.self)
+        fnInputMousePosition = try resolveSymbol(h, "rd_input_mouse_position", as: FnInputMousePosition.self)
+        fnInputMouseMove = try resolveSymbol(h, "rd_input_mouse_move", as: FnInputMouseMove.self)
+        fnInputMouseButton = try resolveSymbol(h, "rd_input_mouse_button", as: FnInputMouseButton.self)
+        fnInputScrollV = try resolveSymbol(h, "rd_input_scroll_v", as: FnInputScrollV.self)
+        fnInputScrollH = try resolveSymbol(h, "rd_input_scroll_h", as: FnInputScrollH.self)
+        fnInputKeyEvent = try resolveSymbol(h, "rd_input_key_event", as: FnInputKeyEvent.self)
+        fnInputUtf8Text = try resolveSymbol(h, "rd_input_utf8_text", as: FnInputUtf8Text.self)
+        fnInputSendHotkey = try resolveSymbol(h, "rd_input_send_hotkey", as: FnInputSendHotkey.self)
     }
 
     private func resolveSymbol<T>(_ handle: UnsafeMutableRawPointer, _ name: String, as type: T.Type) throws -> T {

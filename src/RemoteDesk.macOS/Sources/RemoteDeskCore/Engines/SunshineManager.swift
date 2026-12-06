@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 
@@ -751,3 +752,4 @@ private final class LocalSelfSignedTlsDelegate: NSObject, URLSessionDelegate, @u
         }
     }
 }
+#endif

@@ -47,6 +47,16 @@ final class GameStreamTests: XCTestCase {
         let secId = id1.resolveSecIdentity()
         XCTAssertNotNil(secId)
 
+        // Verify RFC 7292 PKCS#12 archive builder used on iOS produces a valid DER payload
+        if let keyDer = SecKeyCopyExternalRepresentation(id1.privateKey, nil) as Data? {
+            let p12 = try GameStreamIdentity.buildPkcs12Archive(
+                certificateDer: id1.certificateDer,
+                pkcs1PrivateKeyDer: keyDer,
+                password: "test-pass"
+            )
+            XCTAssertGreaterThan(p12.count, 200)
+        }
+
         // Corrupted identity files are regenerated cleanly
         try Data("not-valid-pem".utf8).write(to: idDir.appendingPathComponent("client.crt"))
         let id3 = try GameStreamIdentity.loadOrCreate(directory: idDir)

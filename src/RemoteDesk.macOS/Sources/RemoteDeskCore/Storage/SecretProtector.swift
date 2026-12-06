@@ -182,6 +182,7 @@ public enum SecretProtector {
         if let override = keyDirectoryOverride {
             return override.appendingPathComponent(secretKeyFileName)
         }
+        #if os(macOS)
         if scope == .currentUser {
             return AgentIpcConstants.getUserApplicationSupportDirectory().appendingPathComponent(secretKeyFileName)
         }
@@ -190,6 +191,10 @@ public enum SecretProtector {
             return sysKey
         }
         return AgentIpcConstants.getUserApplicationSupportDirectory().appendingPathComponent(secretKeyFileName)
+        #else
+        _ = scope
+        return AgentIpcConstants.getUserApplicationSupportDirectory().appendingPathComponent(secretKeyFileName)
+        #endif
     }
 
     private static func loadOrCreateMasterKey(at keyURL: URL, createIfMissing: Bool) throws -> Data {

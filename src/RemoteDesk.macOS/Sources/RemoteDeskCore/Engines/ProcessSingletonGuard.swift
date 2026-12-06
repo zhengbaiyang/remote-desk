@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 
@@ -186,3 +187,4 @@ public enum ProcessSingletonGuard {
         return pids.sorted()
     }
 }
+#endif

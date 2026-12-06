@@ -320,7 +320,7 @@ public enum DeviceIdentityHelper {
            peer.protocolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let localHostName, !localHostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            peer.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
-               .caseInsensitiveCompare(EasyTierManager.sanitizeHostname(localHostName)) == .orderedSame {
+               .caseInsensitiveCompare(EasyTierPeerHelpers.sanitizeHostname(localHostName)) == .orderedSame {
             return true
         }
 
@@ -334,7 +334,7 @@ public enum DeviceIdentityHelper {
         localDevices: [DeviceProfile]
     ) -> PeerClassification {
         if isSelf { return PeerClassification(state: .isSelf) }
-        if EasyTierManager.isRelayOnlyPeer(peer) { return PeerClassification(state: .relayOnly) }
+        if EasyTierPeerHelpers.isRelayOnlyPeer(peer) { return PeerClassification(state: .relayOnly) }
 
         let peerIp = peer.virtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines)
         if peerIp.isEmpty { return PeerClassification(state: .waitingIp) }

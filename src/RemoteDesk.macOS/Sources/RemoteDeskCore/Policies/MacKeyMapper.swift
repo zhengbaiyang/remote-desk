@@ -15,6 +15,7 @@ public struct MappedWindowsKey: Equatable, Sendable {
     }
 }
 
+#if os(macOS)
 /// Maps macOS hardware virtual key codes (`CGKeyCode` / Carbon kVK_*) and modifier flags
 /// to Windows Virtual-Key (VK_*) codes and Moonlight modifier masks.
 public enum MacKeyMapper {
@@ -174,3 +175,4 @@ public enum MacKeyMapper {
         }
     }
 }
+#endif

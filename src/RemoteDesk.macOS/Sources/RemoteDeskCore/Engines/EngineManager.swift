@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 public final class EngineManager: @unchecked Sendable {
@@ -555,3 +556,4 @@ public final class EngineManager: @unchecked Sendable {
         return String(data: outData, encoding: .utf8) ?? ""
     }
 }
+#endif
