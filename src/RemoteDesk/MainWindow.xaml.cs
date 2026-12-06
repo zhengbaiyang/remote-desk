@@ -258,13 +258,47 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
-            foreach (var win in activeStreamWindows.Values.ToArray())
+            var windows = activeStreamWindows.Values.ToArray();
+            foreach (var win in windows)
             {
                 try { win.Close(); } catch { }
             }
             activeStreamWindows.Clear();
             activeStreamDeviceKeys.Clear();
+
+            var teardownTasks = windows
+                .Select(w => w.TeardownTask)
+                .Where(t => t is not null && !t.IsCompleted)
+                .ToArray();
+
+            desiredLocalControllingState = false;
+            desiredLocalControllingSessionId = null;
             localHostPeerHost?.SetControllingState(false);
+
+            var clearControllingTask = OperatingSystem.IsWindows()
+                ? Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                        await AgentIpcClient.TrySetControllingStateAsync(false, cts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                })
+                : Task.CompletedTask;
+
+            try
+            {
+                var waitAll = teardownTasks.Length > 0
+                    ? Task.WhenAll(teardownTasks.Append(clearControllingTask))
+                    : clearControllingTask;
+                waitAll.Wait(TimeSpan.FromMilliseconds(2500));
+            }
+            catch
+            {
+            }
 
             localHostPeerHost?.Dispose();
             localHostPeerHost = null;
@@ -287,6 +321,17 @@ public partial class MainWindow : Window
         }
         catch (Exception)
         {
+        }
+
+        if (activeStreamWindows.Count == 0)
+        {
+            try
+            {
+                await UpdateLocalControllingStateAsync(isControlling: false, ipcTimeout: TimeSpan.FromMilliseconds(1500));
+            }
+            catch (Exception)
+            {
+            }
         }
 
         try

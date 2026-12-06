@@ -2,6 +2,10 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -17,6 +21,7 @@ internal sealed class HostSystemOperations : IDisposable
 
     private readonly bool _isSystemService;
     private readonly SemaphoreSlim _bridgeLaunchLock = new(1, 1);
+    private readonly SemaphoreSlim _sessionCleanupLock = new(1, 1);
     private readonly object _sunshineJobLock = new();
     private readonly Action<string>? _logger;
     private IntPtr _sunshineJobHandle = IntPtr.Zero;
@@ -27,7 +32,8 @@ internal sealed class HostSystemOperations : IDisposable
         _logger = logger;
     }
 
-    public AgentPeerFeatureHandlers CreatePeerFeatureHandlers() => new(
+    public AgentPeerFeatureHandlers CreatePeerFeatureHandlers(
+        Func<string, CancellationToken, Task>? onSessionEndedAsync = null) => new(
         GetClipboardAsync: GetClipboardAsync,
         SetClipboardAsync: SetClipboardAsync,
         ResolveUploadDirectoryAsync: ResolveUploadDirectoryAsync,
@@ -35,7 +41,129 @@ internal sealed class HostSystemOperations : IDisposable
         ApplyDisplayModeAsync: ApplyDisplayModeAsync,
         RestoreDisplayModeAsync: RestoreDisplayModeAsync,
         SetPrivacyScreenAsync: SetPrivacyScreenAsync,
-        ExecutePowerActionAsync: ExecutePowerActionAsync);
+        ExecutePowerActionAsync: ExecutePowerActionAsync,
+        OnSessionEndedAsync: onSessionEndedAsync);
+
+    public async Task CleanupSessionResourcesAsync(
+        string reason,
+        Func<(string Username, string Password)?>? getSunshineCredentials = null,
+        CancellationToken ct = default)
+    {
+        using var boundedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        boundedCts.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = boundedCts.Token;
+
+        var acquired = false;
+        try
+        {
+            await _sessionCleanupLock.WaitAsync(token).ConfigureAwait(false);
+            acquired = true;
+
+            try
+            {
+                await SetPrivacyScreenAsync(false, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.Invoke($"Host session cleanup ({reason}): disable privacy warning: {ex.Message}");
+            }
+
+            try
+            {
+                var restoreRes = await RestoreDisplayModeAsync(token).ConfigureAwait(false);
+                if (!restoreRes.Ok)
+                    _logger?.Invoke($"Host session cleanup ({reason}): restore display returned {restoreRes.Error ?? restoreRes.Message}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.Invoke($"Host session cleanup ({reason}): restore display warning: {ex.Message}");
+            }
+
+            var creds = getSunshineCredentials?.Invoke();
+            if (creds is { Username.Length: > 0, Password.Length: > 0 })
+            {
+                await TryCloseLocalSunshineSessionAsync(creds.Value.Username, creds.Value.Password, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _sessionCleanupLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    public async Task<bool> TryCloseLocalSunshineSessionAsync(
+        string username,
+        string password,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
+            return false;
+
+        try
+        {
+            var baseUri = new Uri($"https://127.0.0.1:{SunshineManager.DefaultControlPort}");
+            using var handler = new SocketsHttpHandler
+            {
+                UseProxy = false,
+                SslOptions = new SslClientAuthenticationOptions
+                {
+                    AllowTlsResume = false,
+                    RemoteCertificateValidationCallback = (sender, _, _, _) =>
+                        sender is SslStream ssl &&
+                        (string.Equals(ssl.TargetHostName, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(ssl.TargetHostName, "localhost", StringComparison.OrdinalIgnoreCase)),
+                },
+            };
+            using var client = new HttpClient(handler, disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(3),
+            };
+
+            var csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct).ConfigureAwait(false);
+            var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
+                req.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+                if (!string.IsNullOrWhiteSpace(csrfToken))
+                    req.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
+                req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+
+                using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                    return true;
+
+                if (resp.StatusCode == HttpStatusCode.BadRequest && attempt == 0)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    if (body.Contains("CSRF", StringComparison.OrdinalIgnoreCase))
+                    {
+                        csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(csrfToken))
+                            continue;
+                    }
+                }
+
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException)
+        {
+            _logger?.Invoke($"Best-effort Sunshine /api/apps/close skipped: {ex.Message}");
+        }
+
+        return false;
+    }
 
     public async Task CleanupOnStopAsync()
     {
@@ -62,6 +190,7 @@ internal sealed class HostSystemOperations : IDisposable
     {
         CloseTrackedSunshineJobObject();
         _bridgeLaunchLock.Dispose();
+        _sessionCleanupLock.Dispose();
     }
 
     private async Task<AgentClipboardDto> GetClipboardAsync(CancellationToken ct)

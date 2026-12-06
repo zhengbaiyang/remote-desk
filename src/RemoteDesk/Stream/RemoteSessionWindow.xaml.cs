@@ -26,12 +26,15 @@ internal sealed record RemoteSessionLockContext(
     string? SyncServerUrl,
     string? SyncSessionToken,
     string? SyncServerCertThumbprint,
-    Action<IReadOnlyList<SyncedDeviceInfo>>? OnSyncedDevicesUpdated);
+    Action<IReadOnlyList<SyncedDeviceInfo>>? OnSyncedDevicesUpdated,
+    Func<string, Task>? OnRenewLocalControllingLeaseAsync = null);
 
 public partial class RemoteSessionWindow : Window
 {
     private const int WmInputLangChange = 0x0051;
     private const int WmClipboardUpdate = 0x031D;
+    private static readonly TimeSpan ConnectStageWatchdogTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan FirstFrameWatchdogTimeout = TimeSpan.FromSeconds(10);
 
     private readonly DeviceProfile _device;
     private readonly string _targetHost;
@@ -56,7 +59,9 @@ public partial class RemoteSessionWindow : Window
     private RemoteOverlayWindow? _overlay;
     private HwndSource? _hwndSource;
     private CancellationTokenSource? _connectCts;
+    private CancellationTokenSource? _watchdogCts;
     private int _connectionGeneration;
+    private bool _firstFrameReceived;
 
     private bool _isFullscreen;
     private WindowState _savedWindowState = WindowState.Normal;
@@ -72,6 +77,7 @@ public partial class RemoteSessionWindow : Window
     private bool _clipboardSyncEnabled;
     private bool _privacyEnabled;
     private bool _displayOverrideApplied;
+    private bool _displayApplyAttempted;
     private bool _suppressLocalClipboardEvent;
     private bool _clipboardPollInFlight;
     private string? _lastClipboardSha256;
@@ -79,6 +85,9 @@ public partial class RemoteSessionWindow : Window
     private bool _syncLockAcquired;
     private bool _peerLockAcquired;
     private bool _sessionHeartbeatInFlight;
+
+    internal string SessionId => _sessionId;
+    internal Task TeardownTask { get; private set; } = Task.CompletedTask;
 
     public RemoteSessionWindow()
         : this(DeviceProfile.Create("远程主机", "127.0.0.1"), "127.0.0.1", "直连", null)
@@ -257,6 +266,7 @@ public partial class RemoteSessionWindow : Window
                 ToggleFullscreen();
         };
         _overlay.DisconnectRequested += () => Close();
+        _overlay.CancelConnectRequested += CancelConnectionAndClose;
         _overlay.RetryRequested += async () => await StartOrReconnectAsync(cancelExistingRemoteSession: false);
 
         _overlay.Show();
@@ -296,9 +306,167 @@ public partial class RemoteSessionWindow : Window
         _overlay.Height = Math.Max(1, bottomRightDip.Y - topLeftDip.Y);
     }
 
+    private void CancelConnectionAndClose()
+    {
+        if (_isClosing)
+            return;
+
+        Interlocked.Increment(ref _connectionGeneration);
+        CancelWatchdogs();
+        try { _connectCts?.Cancel(); } catch { }
+        Close();
+    }
+
+    private void CancelWatchdogs()
+    {
+        CancellationTokenSource? old;
+        lock (this)
+        {
+            old = _watchdogCts;
+            _watchdogCts = null;
+        }
+        if (old is not null)
+        {
+            try { old.Cancel(); } catch { }
+            old.Dispose();
+        }
+    }
+
+    private void StartWatchdog(int generation, TimeSpan timeout, string errorTitle, string errorDetail)
+    {
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? previous;
+        lock (this)
+        {
+            previous = _watchdogCts;
+            _watchdogCts = cts;
+        }
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch { }
+            previous.Dispose();
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(timeout, cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (cts.IsCancellationRequested || _isClosing || generation != Volatile.Read(ref _connectionGeneration))
+                return;
+
+            await Dispatcher.InvokeAsync(async () =>
+            {
+                if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
+                    return;
+
+                await HandleWatchdogTimeoutAsync(generation, errorTitle, errorDetail);
+            });
+        });
+    }
+
+    private async Task HandleWatchdogTimeoutAsync(int generation, string errorTitle, string errorDetail)
+    {
+        if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
+            return;
+
+        Interlocked.Increment(ref _connectionGeneration);
+        CancelWatchdogs();
+
+        CancellationTokenSource? oldCts;
+        NativeStreamSession? timedOutSession;
+        lock (this)
+        {
+            oldCts = _connectCts;
+            _connectCts = null;
+            timedOutSession = _activeSession;
+            _activeSession = null;
+            VideoHost.Session = null;
+        }
+
+        try { oldCts?.Cancel(); } catch { }
+        oldCts?.Dispose();
+
+        VideoHost.SetInputMode(ControlInputMode.OfficeFreePointer, null);
+        VideoHost.ReleaseCaptureForDeactivation();
+        ToolbarStatusDot.Fill = (Brush)FindResource("DangerBrush");
+        MiniStatsText.Text = "连接超时";
+        SetErrorStatus(errorTitle, errorDetail);
+
+        if (timedOutSession is not null)
+        {
+            await Task.Run(() =>
+            {
+                try { timedOutSession.Dispose(); } catch { }
+            });
+        }
+
+        await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: true);
+    }
+
+    private async Task CleanupAfterFailureOrDisconnectAsync(bool cancelRemoteStream)
+    {
+        _sessionHeartbeatTimer.Stop();
+        CancelWatchdogs();
+
+        if (cancelRemoteStream && _gsClient is { } gsClient)
+        {
+            try
+            {
+                using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                await gsClient.CancelSessionAsync(_targetHost, cancelCts.Token);
+            }
+            catch
+            {
+            }
+        }
+
+        if (_peerClient is not null && _peerContext is not null)
+        {
+            if (_privacyEnabled)
+            {
+                _privacyEnabled = false;
+                UpdatePrivacyUi();
+                try
+                {
+                    using var privCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                    await _peerClient.SetPrivacyScreenAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, false, privCts.Token);
+                }
+                catch
+                {
+                }
+            }
+
+            if (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution)
+            {
+                _displayOverrideApplied = false;
+                _displayApplyAttempted = false;
+                try
+                {
+                    using var dispCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(3000));
+                    await _peerClient.RestoreDisplayModeAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, dispCts.Token);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        await ReleasePeerLockAsync();
+        await ReleaseSyncLockAsync();
+    }
+
     private async Task StartOrReconnectAsync(bool cancelExistingRemoteSession)
     {
         var gen = Interlocked.Increment(ref _connectionGeneration);
+        CancelWatchdogs();
+        _firstFrameReceived = false;
 
         CancellationTokenSource? oldCts;
         NativeStreamSession? oldSession;
@@ -315,6 +483,7 @@ public partial class RemoteSessionWindow : Window
         oldCts?.Dispose();
 
         var ct = _connectCts.Token;
+        var launchedRemoteStream = false;
 
         SetConnectingStatus("正在初始化原生串流引擎…", $"目标主机 {_targetHost} · {_currentOptions.Width}×{_currentOptions.Height} @ {_currentOptions.Fps}fps");
 
@@ -337,6 +506,7 @@ public partial class RemoteSessionWindow : Window
                 var (syncOk, syncErr) = await AcquireSyncLockAsync(ct);
                 if (!syncOk)
                 {
+                    await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                     SetErrorStatus("该设备当前不可被远控", syncErr ?? "目标设备正处于远控会话中。");
                     return;
                 }
@@ -344,13 +514,14 @@ public partial class RemoteSessionWindow : Window
                 var (peerOk, peerErr) = await AcquirePeerLockAsync(ct);
                 if (!peerOk)
                 {
-                    await ReleaseSyncLockAsync();
+                    await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                     SetErrorStatus("该设备当前不可被远控", peerErr ?? "目标设备当前正处于远控会话中。");
                     return;
                 }
-
-                _sessionHeartbeatTimer.Start();
             }
+
+            if (!_sessionHeartbeatTimer.IsEnabled)
+                _sessionHeartbeatTimer.Start();
 
             if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 return;
@@ -364,6 +535,7 @@ public partial class RemoteSessionWindow : Window
             // Optional automatic resolution adaptation before Sunshine launches stream
             if (_peerContext is not null && _peerClient is not null && _autoMatchResolution)
             {
+                _displayApplyAttempted = true;
                 SetConnectingStatus("正在匹配远程显示器分辨率…", $"{_currentOptions.Width}×{_currentOptions.Height} @ {_currentOptions.Fps}Hz");
                 var dispRes = await _peerClient.ApplyDisplayModeAsync(
                     _targetHost,
@@ -374,12 +546,13 @@ public partial class RemoteSessionWindow : Window
                     _currentOptions.Fps,
                     _sessionId,
                     ct);
-                if (dispRes.Ok && dispRes.Changed)
+                if (dispRes.Ok && (dispRes.Changed || dispRes.Original is not null))
                 {
                     _displayOverrideApplied = true;
-                    if (!string.IsNullOrWhiteSpace(dispRes.Message))
+                    if (dispRes.Changed && !string.IsNullOrWhiteSpace(dispRes.Message))
                         _overlay?.ShowToast(dispRes.Message);
-                    await Task.Delay(350, ct);
+                    if (dispRes.Changed)
+                        await Task.Delay(350, ct);
                 }
             }
 
@@ -394,6 +567,7 @@ public partial class RemoteSessionWindow : Window
 
             if (_peerContext is null && !_syncLockAcquired && !cancelExistingRemoteSession && serverInfo.CurrentGameId != 0)
             {
+                await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                 SetErrorStatus("目标设备正被远控", "目标主机当前已存在活跃远控会话，暂不可被其他设备远控。");
                 return;
             }
@@ -419,6 +593,7 @@ public partial class RemoteSessionWindow : Window
 
                     if (pairRes.Status is AutoPairStatus.NeedSecurityPin or AutoPairStatus.InvalidSecurityPin)
                     {
+                        await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                         SetErrorStatus(
                             "需要输入目标电脑独立安全密码",
                             "请返回设备列表重新点击「一键高刷连接」，在密码框输入独立安全密码完成首次验证。");
@@ -427,6 +602,7 @@ public partial class RemoteSessionWindow : Window
 
                     if (!pairRes.IsSuccess)
                     {
+                        await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                         SetErrorStatus("自动配对失败", pairRes.Message);
                         return;
                     }
@@ -435,6 +611,7 @@ public partial class RemoteSessionWindow : Window
                 }
                 else
                 {
+                    await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                     SetErrorStatus(
                         "目标主机尚未配对",
                         "请返回设备列表选中该设备并点击「配对设备 (Pair)」。");
@@ -451,26 +628,71 @@ public partial class RemoteSessionWindow : Window
 
             if (targetApp is null)
             {
+                await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                 SetErrorStatus("未找到可串流的应用", "请检查目标电脑 Sunshine 配置，确保包含「Desktop」应用。");
                 return;
             }
 
-            var shouldResume = serverInfo.CurrentGameId == targetApp.Id;
+            var holdsExclusiveLock = _peerLockAcquired || _syncLockAcquired;
+            var shouldResume = !holdsExclusiveLock && serverInfo.CurrentGameId == targetApp.Id;
+            if (holdsExclusiveLock && serverInfo.CurrentGameId != 0)
+            {
+                SetConnectingStatus("正在清理上次残留会话…", $"重新启动 {targetApp.Title} 远控会话");
+                await _gsClient.CancelSessionAsync(_targetHost, ct);
+                shouldResume = false;
+            }
+
+            if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
+                return;
+
             SetConnectingStatus(
                 shouldResume ? $"正在恢复 {targetApp.Title}" : $"正在启动 {targetApp.Title}",
                 $"{_currentOptions.Width}×{_currentOptions.Height} @ {_currentOptions.Fps}fps · {_currentOptions.BitrateMbps} Mbps");
 
-            var launchResult = await _gsClient.LaunchOrResumeAsync(
-                _targetHost,
-                targetApp.Id,
-                _currentOptions.Width,
-                _currentOptions.Height,
-                _currentOptions.Fps,
-                shouldResume,
-                ct);
+            GameStreamLaunchResult launchResult;
+            if (shouldResume)
+            {
+                try
+                {
+                    launchResult = await _gsClient.LaunchOrResumeAsync(
+                        _targetHost,
+                        targetApp.Id,
+                        _currentOptions.Width,
+                        _currentOptions.Height,
+                        _currentOptions.Fps,
+                        resumeIfRunning: true,
+                        ct);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested && !_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+                {
+                    SetConnectingStatus("恢复会话失败，正在重新启动…", $"取消残留会话并启动 {targetApp.Title}");
+                    await _gsClient.CancelSessionAsync(_targetHost, ct);
+                    launchResult = await _gsClient.LaunchOrResumeAsync(
+                        _targetHost,
+                        targetApp.Id,
+                        _currentOptions.Width,
+                        _currentOptions.Height,
+                        _currentOptions.Fps,
+                        resumeIfRunning: false,
+                        ct);
+                }
+            }
+            else
+            {
+                launchResult = await _gsClient.LaunchOrResumeAsync(
+                    _targetHost,
+                    targetApp.Id,
+                    _currentOptions.Width,
+                    _currentOptions.Height,
+                    _currentOptions.Fps,
+                    resumeIfRunning: false,
+                    ct);
+            }
 
             if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 return;
+
+            launchedRemoteStream = true;
 
             var hwnd = VideoHost.ChildHwnd;
             if (hwnd == IntPtr.Zero)
@@ -481,7 +703,10 @@ public partial class RemoteSessionWindow : Window
             if (hwnd == IntPtr.Zero)
                 throw new InvalidOperationException("视频渲染窗口句柄尚未就绪。");
 
-            var supportedMask = NativeStreamBridge.QuerySupportedCodecs();
+            var supportedMask = await Task.Run(() => NativeStreamBridge.QuerySupportedCodecs(), ct);
+            if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
+                return;
+
             var (nativeCodecId, _, fellBack) = StreamViewportMapper.ResolveEffectiveCodec(_currentOptions.Codec, supportedMask);
             if (fellBack)
                 _overlay?.ShowToast("本机硬件不支持所选编码，已自动回退至 H.264");
@@ -493,7 +718,7 @@ public partial class RemoteSessionWindow : Window
             {
                 if (_isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 {
-                    session.Dispose();
+                    _ = Task.Run(() => { try { session.Dispose(); } catch { } });
                     return;
                 }
                 _activeSession = session;
@@ -504,20 +729,50 @@ public partial class RemoteSessionWindow : Window
 
             var (vpW, vpH) = VideoHost.GetCurrentPixelSize();
             var isRemoteNet = !_linkHint.Contains("局域网", StringComparison.Ordinal);
+            var optionsSnapshot = _currentOptions;
+            var mutedSnapshot = _isMuted;
 
             SetConnectingStatus("正在建立加密音视频通道…", "握手 RTSP / ENet 媒体传输流");
-            session.Start(
-                hwnd,
-                vpW,
-                vpH,
-                _targetHost,
-                serverInfo,
-                launchResult,
-                _currentOptions,
-                nativeCodecId,
-                isRemoteNet);
+            StartWatchdog(
+                gen,
+                ConnectStageWatchdogTimeout,
+                "连接媒体通道超时",
+                "建立 RTSP/UDP 音视频通道超过 20 秒未响应，请检查网络连通性或防火墙设置后重试。");
 
-            session.SetAudioMuted(_isMuted);
+            await Task.Run(() =>
+            {
+                if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
+                    return;
+
+                session.Start(
+                    hwnd,
+                    vpW,
+                    vpH,
+                    _targetHost,
+                    serverInfo,
+                    launchResult,
+                    optionsSnapshot,
+                    nativeCodecId,
+                    isRemoteNet);
+
+                session.SetAudioMuted(mutedSnapshot);
+            }, ct);
+
+            if (_isClosing || gen != Volatile.Read(ref _connectionGeneration))
+            {
+                NativeStreamSession? stale = null;
+                lock (this)
+                {
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        stale = session;
+                        _activeSession = null;
+                        VideoHost.Session = null;
+                    }
+                }
+                if (stale is not null)
+                    _ = Task.Run(() => { try { stale.Dispose(); } catch { } });
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
         {
@@ -525,19 +780,28 @@ public partial class RemoteSessionWindow : Window
         catch (TimeoutException ex)
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+            {
+                await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus("连接目标主机超时", ex.Message);
+            }
         }
         catch (OperationCanceledException)
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+            {
+                await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus(
                     "连接目标主机超时",
                     $"探测目标主机 {_targetHost} (47984/47989) 超时，未收到响应。请检查目标电脑是否已开启「允许本机被控」且 Sunshine 正在运行、Windows 防火墙是否放行 47984/47989 端口（或启用后台守护服务），以及两台设备网络是否互通。");
+            }
         }
         catch (Exception ex)
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
+            {
+                await CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus("远控连接失败", ex.Message);
+            }
         }
     }
 
@@ -560,6 +824,12 @@ public partial class RemoteSessionWindow : Window
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
                 _hasConnectedOnce = true;
+                _firstFrameReceived = false;
+                StartWatchdog(
+                    generation,
+                    FirstFrameWatchdogTimeout,
+                    "等待远程首帧画面超时",
+                    "已建立控制连接，但 10 秒内未收到远程画面帧（可能是编码器异常或防火墙拦截 UDP 视频流），请重试。");
                 ToolbarStatusDot.Fill = (Brush)FindResource("ReadyBrush");
                 MiniStatsText.Text = "已连接 · 等待首帧…";
                 _overlay?.HideStatusCard();
@@ -578,9 +848,21 @@ public partial class RemoteSessionWindow : Window
             {
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
-                _sessionHeartbeatTimer.Stop();
-                _ = ReleasePeerLockAsync();
-                _ = ReleaseSyncLockAsync();
+                CancelWatchdogs();
+                NativeStreamSession? ended = null;
+                lock (this)
+                {
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        ended = session;
+                        _activeSession = null;
+                        VideoHost.Session = null;
+                    }
+                }
+                if (ended is not null)
+                    _ = Task.Run(() => { try { ended.Dispose(); } catch { } });
+
+                _ = CleanupAfterFailureOrDisconnectAsync(cancelRemoteStream: false);
                 VideoHost.SetInputMode(ControlInputMode.OfficeFreePointer, null);
                 VideoHost.ReleaseCaptureForDeactivation();
                 ToolbarStatusDot.Fill = (Brush)FindResource("DangerBrush");
@@ -608,6 +890,13 @@ public partial class RemoteSessionWindow : Window
             {
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
+
+                if (!_firstFrameReceived &&
+                    (stats.RenderedFps > 0 || stats.ReceivedFps > 0 || (stats.VideoWidth > 0 && stats.VideoHeight > 0)))
+                {
+                    _firstFrameReceived = true;
+                    CancelWatchdogs();
+                }
 
                 var isPoor = stats.RttMs > 120 || stats.DroppedFrames > 20;
                 ToolbarStatusDot.Fill = (Brush)FindResource(isPoor ? "WarningBrush" : "ReadyBrush");
@@ -1074,16 +1363,27 @@ public partial class RemoteSessionWindow : Window
 
     private void UpdateCodecCapabilityHint()
     {
-        var mask = NativeStreamBridge.QuerySupportedCodecs();
-        CodecCapabilityHint.Text = StreamViewportMapper.FormatCapabilitySummary(mask);
-        var has10Bit = (mask & (StreamViewportMapper.CodecMaskHevc10Bit | StreamViewportMapper.CodecMaskAv110Bit)) != 0;
-        var has444 = (mask & (StreamViewportMapper.CodecMaskH264444 | StreamViewportMapper.CodecMaskHevc444 | StreamViewportMapper.CodecMaskAv1444)) != 0;
-        Popup10BitCheck.ToolTip = has10Bit
-            ? "优先协商 10-bit (Main10/P010) 色彩精度，支持 HDR 直通或色调映射"
-            : "当前本机解码器未检测到 P010 10-bit 输出；若主被控不支持将自动回退 8-bit";
-        PopupYuv444Check.ToolTip = has444
-            ? "优先协商 YUV 4:4:4 无色度抽样，彩色文字与代码边缘零模糊"
-            : "当前本机 MFT 未检测到 4:4:4 输出（如 AYUV/Y410）；若不支持将自动回退 4:2:0";
+        CodecCapabilityHint.Text = "正在检测本机硬件解码能力…";
+        _ = Task.Run(() => NativeStreamBridge.QuerySupportedCodecs()).ContinueWith(t =>
+        {
+            if (t.IsFaulted || t.IsCanceled)
+                return;
+            var mask = t.Result;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosing)
+                    return;
+                CodecCapabilityHint.Text = StreamViewportMapper.FormatCapabilitySummary(mask);
+                var has10Bit = (mask & (StreamViewportMapper.CodecMaskHevc10Bit | StreamViewportMapper.CodecMaskAv110Bit)) != 0;
+                var has444 = (mask & (StreamViewportMapper.CodecMaskH264444 | StreamViewportMapper.CodecMaskHevc444 | StreamViewportMapper.CodecMaskAv1444)) != 0;
+                Popup10BitCheck.ToolTip = has10Bit
+                    ? "优先协商 10-bit (Main10/P010) 色彩精度，支持 HDR 直通或色调映射"
+                    : "当前本机解码器未检测到 P010 10-bit 输出；若主被控不支持将自动回退 8-bit";
+                PopupYuv444Check.ToolTip = has444
+                    ? "优先协商 YUV 4:4:4 无色度抽样，彩色文字与代码边缘零模糊"
+                    : "当前本机 MFT 未检测到 4:4:4 输出（如 AYUV/Y410）；若不支持将自动回退 4:2:0";
+            });
+        }, TaskScheduler.Default);
     }
 
     private (int Width, int Height) GetLocalNativeScreenPixels()
@@ -1224,7 +1524,10 @@ public partial class RemoteSessionWindow : Window
         QualityPopup.IsOpen = false;
         var res = await _peerClient.RestoreDisplayModeAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey);
         if (res.Ok)
+        {
             _displayOverrideApplied = false;
+            _displayApplyAttempted = false;
+        }
         _overlay?.ShowToast(res.Message ?? "已发送恢复原分辨率请求");
     }
 
@@ -1416,6 +1719,7 @@ public partial class RemoteSessionWindow : Window
     {
         _isClosing = true;
         Interlocked.Increment(ref _connectionGeneration);
+        CancelWatchdogs();
         VideoHost.SetInputMode(ControlInputMode.OfficeFreePointer, null);
         VideoHost.ReleaseCaptureForDeactivation();
 
@@ -1430,83 +1734,41 @@ public partial class RemoteSessionWindow : Window
             _hwndSource = null;
         }
 
-        try { _connectCts?.Cancel(); } catch { }
-        _connectCts?.Dispose();
-        _connectCts = null;
-
-        var session = _activeSession;
-        _activeSession = null;
-        VideoHost.Session = null;
-
-        if (session is not null)
+        CancellationTokenSource? connectCts;
+        NativeStreamSession? session;
+        lock (this)
         {
-            try { session.Dispose(); } catch { }
+            connectCts = _connectCts;
+            _connectCts = null;
+            session = _activeSession;
+            _activeSession = null;
+            VideoHost.Session = null;
         }
 
+        try { connectCts?.Cancel(); } catch { }
+        connectCts?.Dispose();
+
         var gsClient = _gsClient;
-        if (gsClient is not null)
-            _ = Task.Run(() => gsClient.CancelSessionAsync(_targetHost, CancellationToken.None));
+        _gsClient = null;
+        var identity = _identity;
+        _identity = null;
 
         var peerClient = _peerClient;
         var peerCtx = _peerContext;
-        var restoreDisplay = _displayOverrideApplied;
-        var disablePrivacy = _privacyEnabled;
+        var shouldRestoreDisplay = peerCtx is not null && (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution);
+        var shouldDisablePrivacy = peerCtx is not null && (_privacyEnabled || _hasConnectedOnce || _peerLockAcquired);
         var releasePeerLock = _peerLockAcquired;
+        _displayOverrideApplied = false;
+        _displayApplyAttempted = false;
+        _privacyEnabled = false;
         _peerLockAcquired = false;
         _peerClient = null;
-
-        if (peerClient is not null)
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    if (peerCtx is not null && disablePrivacy)
-                        await peerClient.SetPrivacyScreenAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey, false).ConfigureAwait(false);
-                    if (peerCtx is not null && restoreDisplay)
-                        await peerClient.RestoreDisplayModeAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey).ConfigureAwait(false);
-                    if (peerCtx is not null && releasePeerLock)
-                        await peerClient.ReleaseSessionAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey, _sessionId).ConfigureAwait(false);
-                }
-                catch
-                {
-                }
-                finally
-                {
-                    peerClient.Dispose();
-                }
-            });
-        }
 
         var syncClient = _syncApiClient;
         var lockCtx = _lockContext;
         var releaseSyncLock = _syncLockAcquired;
         _syncLockAcquired = false;
         _syncApiClient = null;
-        if (syncClient is not null && lockCtx is not null && releaseSyncLock &&
-            !string.IsNullOrEmpty(lockCtx.SyncServerUrl) &&
-            !string.IsNullOrEmpty(lockCtx.SyncSessionToken))
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var rel = await syncClient.ReleaseRemoteSessionAsync(
-                        lockCtx.SyncServerUrl,
-                        lockCtx.SyncSessionToken,
-                        _sessionId,
-                        lockCtx.LocalDeviceKey,
-                        lockCtx.SyncServerCertThumbprint).ConfigureAwait(false);
-                    if (rel.Devices is not null && lockCtx.OnSyncedDevicesUpdated is not null)
-                    {
-                        _ = Application.Current?.Dispatcher.BeginInvoke(() => lockCtx.OnSyncedDevicesUpdated(rel.Devices));
-                    }
-                }
-                catch
-                {
-                }
-            });
-        }
 
         if (_overlay is not null)
         {
@@ -1514,8 +1776,99 @@ public partial class RemoteSessionWindow : Window
             _overlay = null;
         }
 
-        _identity?.Dispose();
-        _identity = null;
+        TeardownTask = Task.Run(async () =>
+        {
+            try
+            {
+                // 1. Stop native stream OFF the UI thread so WPF never blocks on native teardown.
+                if (session is not null)
+                {
+                    try { session.Dispose(); } catch { }
+                }
+
+                // 2. Cancel remote Sunshine session while _identity is still alive (bounded ~2.5s).
+                if (gsClient is not null)
+                {
+                    try
+                    {
+                        using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                        await gsClient.CancelSessionAsync(_targetHost, cancelCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // 3. Disable remote privacy screen if enabled or peer context active.
+                if (peerClient is not null && peerCtx is not null && shouldDisablePrivacy)
+                {
+                    try
+                    {
+                        using var privCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                        await peerClient.SetPrivacyScreenAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey, false, privCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // 4. Restore remote display mode whenever auto-match or override was applied/attempted.
+                if (peerClient is not null && peerCtx is not null && shouldRestoreDisplay)
+                {
+                    try
+                    {
+                        using var dispCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(3000));
+                        await peerClient.RestoreDisplayModeAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey, dispCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                // 5. Release peer & sync exclusive session locks.
+                if (peerClient is not null && peerCtx is not null && releasePeerLock)
+                {
+                    try
+                    {
+                        using var relCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                        await peerClient.ReleaseSessionAsync(_targetHost, peerCtx.AgentPort, peerCtx.AgentAuthKey, _sessionId, relCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (syncClient is not null && lockCtx is not null && releaseSyncLock &&
+                    !string.IsNullOrEmpty(lockCtx.SyncServerUrl) &&
+                    !string.IsNullOrEmpty(lockCtx.SyncSessionToken))
+                {
+                    try
+                    {
+                        using var syncCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                        var rel = await syncClient.ReleaseRemoteSessionAsync(
+                            lockCtx.SyncServerUrl,
+                            lockCtx.SyncSessionToken,
+                            _sessionId,
+                            lockCtx.LocalDeviceKey,
+                            lockCtx.SyncServerCertThumbprint,
+                            syncCts.Token).ConfigureAwait(false);
+                        if (rel.Devices is not null && lockCtx.OnSyncedDevicesUpdated is not null)
+                        {
+                            _ = Application.Current?.Dispatcher.BeginInvoke(() => lockCtx.OnSyncedDevicesUpdated(rel.Devices));
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            finally
+            {
+                // 6. Dispose peer client and GameStream identity AFTER all teardown calls complete.
+                try { peerClient?.Dispose(); } catch { }
+                try { identity?.Dispose(); } catch { }
+            }
+        });
     }
 
     private async Task<(bool Ok, string? Error)> AcquireSyncLockAsync(CancellationToken ct)
@@ -1633,6 +1986,29 @@ public partial class RemoteSessionWindow : Window
                         _sessionId,
                         localKey,
                         localName);
+                }
+                catch
+                {
+                }
+            }
+
+            // Renew local controlling-state lease every 15s (45s TTL) on daemon IPC & local peer host.
+            if (!_isClosing)
+            {
+                try
+                {
+                    if (_lockContext?.OnRenewLocalControllingLeaseAsync is not null)
+                    {
+                        await _lockContext.OnRenewLocalControllingLeaseAsync(_sessionId);
+                    }
+                    else if (OperatingSystem.IsWindows())
+                    {
+                        await AgentIpcClient.TrySetControllingStateAsync(
+                            isControlling: true,
+                            ownerPid: Environment.ProcessId,
+                            leaseTtlSeconds: PeerSessionLeaseTracker.DefaultLeaseTtlSeconds,
+                            sessionId: _sessionId);
+                    }
                 }
                 catch
                 {

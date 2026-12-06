@@ -28,6 +28,55 @@ public partial class MainWindow
         ShowStatus("已刷新本机被控服务、网卡与显卡编码状态。");
     }
 
+    private async void ResetHostSessionLocksClicked(object sender, RoutedEventArgs e)
+    {
+        ResetHostSessionLocksButton.IsEnabled = false;
+        try
+        {
+            var daemonReset = false;
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    daemonReset = await AgentIpcClient.TryResetSessionLocksAsync(cts.Token);
+                }
+                catch
+                {
+                }
+            }
+
+            if (localHostPeerHost is not null)
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await localHostPeerHost.ForceResetSessionLocksAsync(cts.Token);
+                }
+                catch
+                {
+                }
+            }
+
+            if (activeStreamWindows.Count == 0)
+            {
+                await UpdateLocalControllingStateAsync(isControlling: false, ipcTimeout: TimeSpan.FromMilliseconds(1500));
+            }
+
+            RefreshHostStatus();
+            if (IsAccountLoggedIn())
+                _ = SafeBackgroundSyncTickAsync();
+
+            ShowStatus(daemonReset
+                ? "已通过守护服务重置本机远控状态（已释放残留锁定、关闭防窥并恢复显示器分辨率）。"
+                : "已重置本机远控状态（已释放残留锁定、关闭防窥并恢复显示器分辨率）。");
+        }
+        finally
+        {
+            ResetHostSessionLocksButton.IsEnabled = true;
+        }
+    }
+
     private async void HostModeToggled(object sender, RoutedEventArgs e)
     {
         if (isSyncingHostToggle)

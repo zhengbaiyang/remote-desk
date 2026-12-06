@@ -32,6 +32,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _pipeLoopTask;
     private Task? _checkinLoopTask;
+    private Task? _sessionWatchdogTask;
     private int _sessionReconcileRunning;
     private int _sessionReconcileRequested;
     private string? _lastAppliedEasyTierFingerprint;
@@ -61,6 +62,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
         _ = Task.Run(() => EnsureSunshineCredentialsVerifiedAsync(_cts.Token), _cts.Token);
         _pipeLoopTask = Task.Run(() => RunPipeServerLoopAsync(_cts.Token), _cts.Token);
         _checkinLoopTask = Task.Run(() => RunHeartbeatLoopAsync(_cts.Token), _cts.Token);
+        _sessionWatchdogTask = Task.Run(() => RunSessionWatchdogLoopAsync(_cts.Token), _cts.Token);
     }
 
     public async Task StopAsync()
@@ -79,6 +81,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
         var tasks = new List<Task>();
         if (_pipeLoopTask is not null) tasks.Add(_pipeLoopTask);
         if (_checkinLoopTask is not null) tasks.Add(_checkinLoopTask);
+        if (_sessionWatchdogTask is not null) tasks.Add(_sessionWatchdogTask);
         if (tasks.Count > 0)
         {
             try
@@ -187,7 +190,11 @@ internal sealed class AgentDaemonRuntime : IDisposable
     private void StartPeerServer()
     {
         _peerServer?.Dispose();
-        _peerServer = new AgentPeerServer(BuildPeerServerState, HandleRemotePairPinAsync, _hostOps.CreatePeerFeatureHandlers(), _sessionTracker);
+        _peerServer = new AgentPeerServer(
+            BuildPeerServerState,
+            HandleRemotePairPinAsync,
+            _hostOps.CreatePeerFeatureHandlers(onSessionEndedAsync: HandlePeerSessionEndedAsync),
+            _sessionTracker);
         try
         {
             var port = _config.AgentPort > 0 ? _config.AgentPort : AgentIpcConstants.DefaultAgentPort;
@@ -573,7 +580,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
                     _configLock.Release();
                 }
             }
-            case "set_controlling_state":
+            case AgentIpcConstants.CommandSetControllingState:
             {
                 AgentSetControllingStatePayload? payload;
                 try
@@ -589,7 +596,18 @@ internal sealed class AgentDaemonRuntime : IDisposable
                 if (payload is null)
                     return new AgentIpcResponse(false, null, "缺少状态载荷。");
 
-                _sessionTracker.SetControllingOther(payload.IsControlling);
+                _sessionTracker.SetControllingOther(
+                    payload.IsControlling,
+                    payload.OwnerPid,
+                    payload.LeaseTtlSeconds,
+                    payload.SessionId);
+                return new AgentIpcResponse(true);
+            }
+            case AgentIpcConstants.CommandResetSessionLocks:
+            {
+                Log("Received reset_session_locks command via IPC; resetting session tracker and running host cleanup.");
+                _sessionTracker.ForceResetAll();
+                await CleanupHostSessionResourcesAsync("ipc_reset_session_locks", ct).ConfigureAwait(false);
                 return new AgentIpcResponse(true);
             }
             case "stop_self":
@@ -981,6 +999,60 @@ internal sealed class AgentDaemonRuntime : IDisposable
             SunshineRunningAsSystem = telemetry.RunningAsSystem,
             SunshineSessionId = telemetry.SessionId,
         };
+    }
+
+    private Task HandlePeerSessionEndedAsync(string sessionId, CancellationToken ct)
+    {
+        Log($"Incoming remote session ended ({sessionId}); running unified host cleanup.");
+        return CleanupHostSessionResourcesAsync($"session_release:{sessionId}", ct);
+    }
+
+    private Task CleanupHostSessionResourcesAsync(string reason, CancellationToken ct) =>
+        _hostOps.CleanupSessionResourcesAsync(reason, TryGetStoredSunshineCredentials, ct);
+
+    private (string Username, string Password)? TryGetStoredSunshineCredentials()
+    {
+        var cfg = _config;
+        if (!SecretProtector.TryUnprotect(cfg.ProtectedSunshineAdminPassword, out var pass) || string.IsNullOrEmpty(pass))
+            return null;
+
+        var user = string.IsNullOrWhiteSpace(cfg.SunshineAdminUser)
+            ? SunshineManager.DefaultAdminUser
+            : cfg.SunshineAdminUser;
+        return (user, pass);
+    }
+
+    private async Task RunSessionWatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            try
+            {
+                var expiredSessionId = _sessionTracker.PruneExpiredIncoming();
+                if (!string.IsNullOrEmpty(expiredSessionId))
+                {
+                    Log($"Incoming remote session lease expired ({expiredSessionId}); running host cleanup.");
+                    await CleanupHostSessionResourcesAsync($"lease_expired:{expiredSessionId}", ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log($"Session watchdog warning: {ex.Message}");
+            }
+        }
     }
 
     private async Task RunHeartbeatLoopAsync(CancellationToken ct)

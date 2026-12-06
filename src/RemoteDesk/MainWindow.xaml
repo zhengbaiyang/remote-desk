@@ -1301,6 +1301,15 @@
                                             <TextBlock Text="复制面板密码" VerticalAlignment="Center" />
                                         </StackPanel>
                                     </Button>
+                                    <Button x:Name="ResetHostSessionLocksButton" Click="ResetHostSessionLocksClicked"
+                                            Style="{StaticResource CompactQuietButton}" MinHeight="36" Margin="0,0,8,6"
+                                            ToolTip="强制清除本机残留的远控占用锁定、关闭防窥黑屏并恢复原显示器分辨率（无需重装守护服务）"
+                                            AutomationProperties.AutomationId="ResetHostSessionLocks">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="&#xE777;" Style="{StaticResource Icon}" FontSize="12" Margin="0,0,6,0" />
+                                            <TextBlock Text="重置远控状态" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Button>
                                     <Button Content="前往引擎中心" Click="ShowEnginesPage"
                                             Style="{StaticResource InlineLinkButton}" VerticalAlignment="Center" Margin="4,0,0,6" />
                                 </WrapPanel>

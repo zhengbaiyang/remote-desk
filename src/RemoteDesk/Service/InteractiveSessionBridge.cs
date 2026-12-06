@@ -34,13 +34,26 @@ internal sealed class DisplayModeController
     private const int DispChangeSuccessful = 0;
 
     private readonly object _lock = new();
+    private readonly string _statePath;
     private DEVMODEW? _originalDevMode;
     private DisplayModeInfo? _originalInfo;
     private bool _overrideActive;
 
+    public DisplayModeController(string? statePath = null)
+    {
+        _statePath = string.IsNullOrWhiteSpace(statePath)
+            ? DisplayOverrideStateStore.GetDefaultStatePath(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RemoteDesk"))
+            : statePath;
+    }
+
     public bool IsOverrideActive
     {
-        get { lock (_lock) return _overrideActive; }
+        get
+        {
+            lock (_lock)
+                return _overrideActive || DisplayOverrideStateStore.TryLoad(_statePath) is not null;
+        }
     }
 
     public AgentDisplayStateDto GetState()
@@ -50,7 +63,10 @@ internal sealed class DisplayModeController
             var currentDm = QueryCurrentMode();
             var current = ToModeInfo(currentDm);
             var supported = EnumerateSupportedModes();
-            return new AgentDisplayStateDto(current, supported, _overrideActive, _originalInfo);
+            var persisted = _overrideActive ? null : DisplayOverrideStateStore.TryLoad(_statePath);
+            var overrideActive = _overrideActive || persisted is not null;
+            var original = _originalInfo ?? persisted?.ToDisplayModeInfo();
+            return new AgentDisplayStateDto(current, supported, overrideActive, original);
         }
     }
 
@@ -63,6 +79,13 @@ internal sealed class DisplayModeController
                 var currentDm = QueryCurrentMode();
                 var currentInfo = ToModeInfo(currentDm);
                 var supported = EnumerateSupportedModes();
+                var persisted = _overrideActive ? null : DisplayOverrideStateStore.TryLoad(_statePath);
+                if (!_overrideActive && persisted is not null)
+                {
+                    _overrideActive = true;
+                    _originalInfo = persisted.ToDisplayModeInfo();
+                }
+
                 var selected = DisplayResolutionPlanner.SelectBestMode(
                     req.Width,
                     req.Height,
@@ -80,7 +103,8 @@ internal sealed class DisplayModeController
                         Message: "当前显示器分辨率已处于最佳匹配状态。");
                 }
 
-                if (!_overrideActive)
+                var wasOverridden = _overrideActive;
+                if (!wasOverridden)
                 {
                     _originalDevMode = currentDm;
                     _originalInfo = currentInfo;
@@ -96,7 +120,7 @@ internal sealed class DisplayModeController
                 var rc = ChangeDisplaySettingsExW(null, ref nextDm, IntPtr.Zero, 0, IntPtr.Zero);
                 if (rc != DispChangeSuccessful)
                 {
-                    if (!_overrideActive)
+                    if (!wasOverridden)
                     {
                         _originalDevMode = null;
                         _originalInfo = null;
@@ -111,6 +135,23 @@ internal sealed class DisplayModeController
                 }
 
                 _overrideActive = true;
+                if (!wasOverridden && _originalInfo is { } origToPersist)
+                {
+                    try
+                    {
+                        DisplayOverrideStateStore.SaveIfAbsent(
+                            _statePath,
+                            new DisplayOverrideSnapshot(
+                                origToPersist.Width,
+                                origToPersist.Height,
+                                origToPersist.RefreshRate,
+                                SessionId: req.SessionId));
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 return new AgentDisplayApplyResultDto(
                     Ok: true,
                     Changed: true,
@@ -133,7 +174,12 @@ internal sealed class DisplayModeController
     {
         lock (_lock)
         {
-            if (!_overrideActive || _originalDevMode is not { } origDm)
+            var persisted = DisplayOverrideStateStore.TryLoad(_statePath);
+            var originalSnapshot = _originalInfo is { } origInRam
+                ? new DisplayOverrideSnapshot(origInRam.Width, origInRam.Height, origInRam.RefreshRate)
+                : persisted;
+
+            if (!_overrideActive && originalSnapshot is null)
             {
                 return new AgentDisplayApplyResultDto(
                     Ok: true,
@@ -143,29 +189,77 @@ internal sealed class DisplayModeController
 
             try
             {
-                origDm.dmSize = (ushort)Marshal.SizeOf<DEVMODEW>();
-                var rc = ChangeDisplaySettingsExW(null, ref origDm, IntPtr.Zero, 0, IntPtr.Zero);
-                var origInfo = _originalInfo;
-                if (rc == DispChangeSuccessful)
+                var origInfo = originalSnapshot?.ToDisplayModeInfo();
+                try
+                {
+                    var currentInfo = ToModeInfo(QueryCurrentMode());
+                    if (origInfo is not null && currentInfo == origInfo)
+                    {
+                        _overrideActive = false;
+                        _originalDevMode = null;
+                        _originalInfo = null;
+                        DisplayOverrideStateStore.Clear(_statePath);
+                        return new AgentDisplayApplyResultDto(
+                            Ok: true,
+                            Changed: false,
+                            Applied: currentInfo,
+                            Original: origInfo,
+                            Message: $"显示器已处于原分辨率 {origInfo.Width}×{origInfo.Height} @ {origInfo.RefreshRate}Hz。");
+                    }
+                }
+                catch
+                {
+                }
+
+                var devModeTemplate = _originalDevMode;
+                var (succeeded, lastRc, _) = WindowsDisplayRestorePolicy.ExecuteRestoreSequence(
+                    originalSnapshot,
+                    attempt =>
+                    {
+                        if (attempt.UseNullDevMode)
+                            return ChangeDisplaySettingsExW(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+
+                        var dm = devModeTemplate ?? CreateDevMode();
+                        dm.dmSize = (ushort)Marshal.SizeOf<DEVMODEW>();
+                        dm.dmPelsWidth = (uint)attempt.Width;
+                        dm.dmPelsHeight = (uint)attempt.Height;
+                        if ((attempt.DmFieldsMask & WindowsDisplayRestorePolicy.DmDisplayFrequency) != 0 && attempt.RefreshRate > 0)
+                            dm.dmDisplayFrequency = (uint)attempt.RefreshRate;
+                        dm.dmFields = attempt.DmFieldsMask;
+                        return ChangeDisplaySettingsExW(null, ref dm, IntPtr.Zero, 0, IntPtr.Zero);
+                    });
+
+                if (succeeded)
                 {
                     _overrideActive = false;
                     _originalDevMode = null;
                     _originalInfo = null;
+                    DisplayOverrideStateStore.Clear(_statePath);
+
+                    DisplayModeInfo? restoredInfo = origInfo;
+                    try
+                    {
+                        restoredInfo = ToModeInfo(QueryCurrentMode());
+                    }
+                    catch
+                    {
+                    }
+
                     return new AgentDisplayApplyResultDto(
                         Ok: true,
                         Changed: true,
-                        Applied: origInfo,
+                        Applied: restoredInfo,
                         Original: origInfo,
-                        Message: origInfo is not null
-                            ? $"已恢复原分辨率 {origInfo.Width}×{origInfo.Height} @ {origInfo.RefreshRate}Hz"
+                        Message: restoredInfo is not null
+                            ? $"已恢复原分辨率 {restoredInfo.Width}×{restoredInfo.Height} @ {restoredInfo.RefreshRate}Hz"
                             : "已恢复原显示器设置。");
                 }
 
                 return new AgentDisplayApplyResultDto(
                     Ok: false,
                     Changed: false,
-                    Error: $"DISP_CHANGE_{rc}",
-                    Message: $"恢复原分辨率失败（Win32 状态码 {rc}）。");
+                    Error: $"DISP_CHANGE_{lastRc}",
+                    Message: $"恢复原分辨率失败（Win32 状态码 {lastRc}）。");
             }
             catch (Exception ex)
             {
@@ -252,6 +346,9 @@ internal sealed class DisplayModeController
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int ChangeDisplaySettingsExW(string? lpszDeviceName, ref DEVMODEW lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ChangeDisplaySettingsExW(string? lpszDeviceName, IntPtr lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
 }
 
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]

@@ -771,18 +771,66 @@ public partial class MainWindow
 
     private readonly Dictionary<string, RemoteSessionWindow> activeStreamWindows = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> activeStreamDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim localControllingStateLock = new(1, 1);
+    private volatile bool desiredLocalControllingState;
+    private volatile string? desiredLocalControllingSessionId;
 
     private bool IsHostControlledByLocal(string? hostAddress, string? deviceKey) =>
         (!string.IsNullOrWhiteSpace(hostAddress) && activeStreamWindows.ContainsKey(hostAddress)) ||
         (!string.IsNullOrWhiteSpace(deviceKey) && activeStreamDeviceKeys.Contains(deviceKey));
 
-    private void UpdateLocalControllingState(bool isControlling)
+    private void UpdateLocalControllingState(bool isControlling, string? sessionId = null) =>
+        _ = UpdateLocalControllingStateAsync(isControlling, sessionId);
+
+    private Task UpdateLocalControllingStateAsync(bool isControlling, string? sessionId = null, TimeSpan? ipcTimeout = null)
     {
         if (!OperatingSystem.IsWindows())
-            return;
+            return Task.CompletedTask;
 
-        localHostPeerHost?.SetControllingState(isControlling);
-        _ = AgentIpcClient.TrySetControllingStateAsync(isControlling);
+        var normalizedSessionId = isControlling && !string.IsNullOrWhiteSpace(sessionId) ? sessionId.Trim() : null;
+        desiredLocalControllingState = isControlling;
+        desiredLocalControllingSessionId = normalizedSessionId;
+
+        var ownerPid = isControlling ? Environment.ProcessId : (int?)null;
+        var leaseTtl = isControlling ? PeerSessionLeaseTracker.DefaultLeaseTtlSeconds : (long?)null;
+        localHostPeerHost?.SetControllingState(isControlling, ownerPid, leaseTtl, normalizedSessionId);
+
+        return Task.Run(async () =>
+        {
+            await localControllingStateLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var latestControlling = desiredLocalControllingState;
+                var latestSessionId = desiredLocalControllingSessionId;
+                var latestOwnerPid = latestControlling ? Environment.ProcessId : (int?)null;
+                var latestLeaseTtl = latestControlling ? PeerSessionLeaseTracker.DefaultLeaseTtlSeconds : (long?)null;
+
+                localHostPeerHost?.SetControllingState(latestControlling, latestOwnerPid, latestLeaseTtl, latestSessionId);
+
+                using var cts = new CancellationTokenSource(ipcTimeout ?? TimeSpan.FromSeconds(3));
+                await AgentIpcClient.TrySetControllingStateAsync(
+                    latestControlling,
+                    latestOwnerPid,
+                    latestLeaseTtl,
+                    latestSessionId,
+                    cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                localControllingStateLock.Release();
+            }
+        });
+    }
+
+    private Task RenewLocalControllingLeaseAsync(string sessionId)
+    {
+        if (!OperatingSystem.IsWindows() || !desiredLocalControllingState)
+            return Task.CompletedTask;
+
+        return UpdateLocalControllingStateAsync(isControlling: true, sessionId: sessionId);
     }
 
     private RemoteSessionLockContext BuildSessionLockContext(SyncedDeviceInfo? synced)
@@ -806,7 +854,8 @@ public partial class MainWindow
                 syncedDevices = updated;
                 var selectedKey = (DeviceList.SelectedItem as DeviceListItem)?.UniqueKey;
                 RefreshDevices(DeviceList.SelectedIndex, selectedKey, preserveTransientUi: true);
-            }));
+            }),
+            OnRenewLocalControllingLeaseAsync: RenewLocalControllingLeaseAsync);
     }
 
     private string ResolveLinkTypeHint(string targetHost, SyncedDeviceInfo? synced)
@@ -881,7 +930,7 @@ public partial class MainWindow
         activeStreamWindows[targetHost] = sessionWindow;
         if (!string.IsNullOrWhiteSpace(targetDeviceKey))
             activeStreamDeviceKeys.Add(targetDeviceKey);
-        UpdateLocalControllingState(isControlling: true);
+        UpdateLocalControllingState(isControlling: true, sessionId: sessionWindow.SessionId);
         RefreshDevices(DeviceList.SelectedIndex, SelectedListItem?.UniqueKey, preserveTransientUi: true);
 
         sessionWindow.Closed += (_, _) =>
@@ -889,7 +938,8 @@ public partial class MainWindow
             activeStreamWindows.Remove(targetHost);
             if (!string.IsNullOrWhiteSpace(targetDeviceKey))
                 activeStreamDeviceKeys.Remove(targetDeviceKey);
-            UpdateLocalControllingState(isControlling: activeStreamWindows.Count > 0);
+            var remainingSessionId = activeStreamWindows.Values.FirstOrDefault()?.SessionId;
+            UpdateLocalControllingState(isControlling: activeStreamWindows.Count > 0, sessionId: remainingSessionId);
             RefreshDevices(DeviceList.SelectedIndex, SelectedListItem?.UniqueKey, preserveTransientUi: true);
             if (IsAccountLoggedIn())
                 _ = SafeBackgroundSyncTickAsync();
@@ -993,6 +1043,20 @@ public partial class MainWindow
                     if (resolution.Succeeded && !string.IsNullOrWhiteSpace(resolution.ResolvedHost))
                     {
                         targetHost = resolution.ResolvedHost;
+                        if (resolution.PeerInfo is { } peerInfo && !IsHostControlledByLocal(targetHost, synced.DeviceKey))
+                        {
+                            if (peerInfo.IsBeingControlled)
+                            {
+                                var by = string.IsNullOrWhiteSpace(peerInfo.ControlledByName) ? "其他设备" : peerInfo.ControlledByName;
+                                ShowStatus($"「{synced.Name}」当前正被「{by}」远控，暂不可连接。", warning: true);
+                                return;
+                            }
+                            if (peerInfo.IsControllingOther)
+                            {
+                                ShowStatus($"「{synced.Name}」当前正在远控其他设备，暂不可被远控。", warning: true);
+                                return;
+                            }
+                        }
                         if (resolution.UsedLanFallback)
                             ShowStatus($"虚拟内网暂不可达，已自动切换同网段直连 ({targetHost})…");
                     }

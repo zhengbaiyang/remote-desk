@@ -56,6 +56,7 @@ public partial class RemoteOverlayWindow : Window
     internal event Action? TelemetryHudToggleRequested;
     internal event Action? ExitFullscreenRequested;
     internal event Action? DisconnectRequested;
+    internal event Action? CancelConnectRequested;
     internal event Action? RetryRequested;
 
     public FrameworkElement FullscreenMenuAnchor =>
@@ -215,7 +216,10 @@ public partial class RemoteOverlayWindow : Window
     {
         StatusTitleText.Text = title;
         StatusDetailText.Text = detail;
-        StatusActionRow.Visibility = Visibility.Collapsed;
+        StatusCancelBtn.Visibility = Visibility.Visible;
+        StatusRetryBtn.Visibility = Visibility.Collapsed;
+        StatusCloseBtn.Visibility = Visibility.Collapsed;
+        StatusActionRow.Visibility = Visibility.Visible;
         StatusCard.Visibility = Visibility.Visible;
         var dotBrush = (Brush)FindResource("WarningBrush");
         PullTabDot.Fill = dotBrush;
@@ -226,6 +230,9 @@ public partial class RemoteOverlayWindow : Window
     {
         StatusTitleText.Text = title;
         StatusDetailText.Text = detail;
+        StatusCancelBtn.Visibility = Visibility.Collapsed;
+        StatusRetryBtn.Visibility = Visibility.Visible;
+        StatusCloseBtn.Visibility = Visibility.Visible;
         StatusActionRow.Visibility = Visibility.Visible;
         StatusCard.Visibility = Visibility.Visible;
         var dotBrush = (Brush)FindResource("DangerBrush");
@@ -384,6 +391,7 @@ public partial class RemoteOverlayWindow : Window
     private void ToggleHudClicked(object sender, RoutedEventArgs e) => TelemetryHudToggleRequested?.Invoke();
     private void ExitFullscreenClicked(object sender, RoutedEventArgs e) => ExitFullscreenRequested?.Invoke();
     private void DisconnectClicked(object sender, RoutedEventArgs e) => DisconnectRequested?.Invoke();
+    private void CancelConnectClicked(object sender, RoutedEventArgs e) => CancelConnectRequested?.Invoke();
     private void RetryClicked(object sender, RoutedEventArgs e) => RetryRequested?.Invoke();
 
     private void OverlayDragOver(object sender, DragEventArgs e)

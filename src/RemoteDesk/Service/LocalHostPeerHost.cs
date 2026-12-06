@@ -23,6 +23,7 @@ internal sealed class LocalHostPeerHost : IDisposable
     private readonly PeerSessionLeaseTracker _sessionTracker = new();
 
     private AgentPeerServer? _server;
+    private CancellationTokenSource? _watchdogCts;
     private bool _hostModeEnabled;
     private string _deviceKey = "";
     private string _deviceName = Environment.MachineName;
@@ -34,7 +35,18 @@ internal sealed class LocalHostPeerHost : IDisposable
 
     public bool IsListening => _server is not null;
 
-    public void SetControllingState(bool isControlling) => _sessionTracker.SetControllingOther(isControlling);
+    public void SetControllingState(
+        bool isControlling,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null) =>
+        _sessionTracker.SetControllingOther(isControlling, ownerPid, leaseTtlSeconds, sessionId);
+
+    public async Task ForceResetSessionLocksAsync(CancellationToken ct = default)
+    {
+        _sessionTracker.ForceResetAll();
+        await CleanupHostSessionResourcesAsync("local_force_reset", ct).ConfigureAwait(false);
+    }
 
     public void Reconcile(
         bool shouldRun,
@@ -63,11 +75,16 @@ internal sealed class LocalHostPeerHost : IDisposable
 
         if (_server is null)
         {
-            var server = new AgentPeerServer(BuildState, HandlePairPinAsync, _hostOps.CreatePeerFeatureHandlers(), _sessionTracker);
+            var server = new AgentPeerServer(
+                BuildState,
+                HandlePairPinAsync,
+                _hostOps.CreatePeerFeatureHandlers(onSessionEndedAsync: HandlePeerSessionEndedAsync),
+                _sessionTracker);
             try
             {
                 server.Start(IPAddress.Any, AgentIpcConstants.DefaultAgentPort);
                 _server = server;
+                StartSessionWatchdog();
             }
             catch
             {
@@ -78,9 +95,70 @@ internal sealed class LocalHostPeerHost : IDisposable
 
     public void Stop()
     {
+        StopSessionWatchdog();
         var server = _server;
         _server = null;
         server?.Dispose();
+        if (server is not null)
+        {
+            _ = Task.Run(() => _hostOps.CleanupOnStopAsync());
+        }
+    }
+
+    private void StartSessionWatchdog()
+    {
+        StopSessionWatchdog();
+        var cts = new CancellationTokenSource();
+        _watchdogCts = cts;
+        _ = Task.Run(() => RunSessionWatchdogLoopAsync(cts.Token), cts.Token);
+    }
+
+    private void StopSessionWatchdog()
+    {
+        var cts = _watchdogCts;
+        _watchdogCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+    }
+
+    private Task HandlePeerSessionEndedAsync(string sessionId, CancellationToken ct) =>
+        CleanupHostSessionResourcesAsync($"session_release:{sessionId}", ct);
+
+    private Task CleanupHostSessionResourcesAsync(string reason, CancellationToken ct) =>
+        _hostOps.CleanupSessionResourcesAsync(reason, LoadStoredCreds, ct);
+
+    private async Task RunSessionWatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            try
+            {
+                var expiredSessionId = _sessionTracker.PruneExpiredIncoming();
+                if (!string.IsNullOrEmpty(expiredSessionId))
+                {
+                    await CleanupHostSessionResourcesAsync($"lease_expired:{expiredSessionId}", ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+            }
+        }
     }
 
     public void Dispose()
