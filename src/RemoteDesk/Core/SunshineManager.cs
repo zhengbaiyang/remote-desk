@@ -82,13 +82,17 @@ internal static class SunshineManager
         return nested;
     }
 
-    public static void EnsureSafeLocalConfig(string configPath, bool isManagedInstall = false)
+    public static void EnsureSafeLocalConfig(
+        string configPath,
+        bool isManagedInstall = false,
+        bool forSystemService = false)
     {
         if (string.IsNullOrWhiteSpace(configPath))
             throw new ArgumentException("Sunshine 配置文件路径无效。", nameof(configPath));
 
         var fullPath = Path.GetFullPath(configPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        var configDir = Path.GetDirectoryName(fullPath)!;
+        Directory.CreateDirectory(configDir);
 
         var existingLines = File.Exists(fullPath)
             ? File.ReadAllLines(fullPath, Encoding.UTF8)
@@ -107,6 +111,26 @@ internal static class SunshineManager
             InsertConfigKeyIfMissing(lines, "nvenc_spatial_aq", "enabled");
             InsertConfigKeyIfMissing(lines, "hevc_mode", "0");
             InsertConfigKeyIfMissing(lines, "av1_mode", "0");
+        }
+
+        if (forSystemService)
+        {
+            UpsertConfigKey(lines, "system_tray", "disabled");
+
+            if (OperatingSystem.IsWindows())
+            {
+                // LocalSystem requires DXGI Desktop Duplication (ddx); WGC fails under SYSTEM and cannot capture UAC/lock screen.
+                UpsertConfigKey(lines, "capture", "ddx");
+
+                // Pin state, certs, apps, and logs next to sunshine.conf so LocalSystem never falls back to systemprofile.
+                var credentialsDir = Path.Combine(configDir, "credentials");
+                Directory.CreateDirectory(credentialsDir);
+                InsertConfigKeyIfMissing(lines, "file_state", Path.Combine(configDir, "sunshine_state.json"));
+                InsertConfigKeyIfMissing(lines, "file_apps", Path.Combine(configDir, "apps.json"));
+                InsertConfigKeyIfMissing(lines, "pkey", Path.Combine(credentialsDir, "cakey.pem"));
+                InsertConfigKeyIfMissing(lines, "cert", Path.Combine(credentialsDir, "cacert.pem"));
+                InsertConfigKeyIfMissing(lines, "log_path", Path.Combine(configDir, "sunshine.log"));
+            }
         }
 
         if (File.Exists(fullPath) && existingLines.SequenceEqual(lines, StringComparer.Ordinal))
@@ -155,7 +179,8 @@ internal static class SunshineManager
     public static (bool Ok, string Message) ProvisionCredentialsSync(
         string sunshineExecutable,
         string username,
-        string password)
+        string password,
+        bool forSystemService = false)
     {
         if (!IsExecutable(sunshineExecutable))
             return (false, "找不到 Sunshine 可执行文件。");
@@ -163,7 +188,7 @@ internal static class SunshineManager
         try
         {
             var configPath = ResolveConfigPath(sunshineExecutable);
-            EnsureSafeLocalConfig(configPath, IsManagedSunshinePath(sunshineExecutable));
+            EnsureSafeLocalConfig(configPath, IsManagedSunshinePath(sunshineExecutable), forSystemService);
 
             HostServiceManager.TryStopSunshineService();
             HostServiceManager.StopSunshineHost();

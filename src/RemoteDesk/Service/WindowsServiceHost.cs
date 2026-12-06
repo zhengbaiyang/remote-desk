@@ -5,6 +5,13 @@ namespace RemoteDesk;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 internal static class WindowsServiceHost
 {
+    private const uint ServiceAcceptSessionChange = 0x00000080;
+    private const uint ServiceControlSessionChange = 0x0000000E;
+    private const uint WtsConsoleConnect = 0x1;
+    private const uint WtsConsoleDisconnect = 0x2;
+    private const uint WtsSessionLogon = 0x5;
+    private const uint WtsSessionLogoff = 0x6;
+
     private static IntPtr _statusHandle;
     private static WindowsServiceInterop.ServiceStatusNative _serviceStatus;
     private static AgentDaemonRuntime? _runtime;
@@ -82,7 +89,10 @@ internal static class WindowsServiceHost
         {
             _runtime.StartAsync().GetAwaiter().GetResult();
             _serviceStatus.CurrentState = WindowsServiceInterop.ServiceRunning;
-            _serviceStatus.ControlsAccepted = WindowsServiceInterop.ServiceAcceptStop | WindowsServiceInterop.ServiceAcceptShutdown;
+            _serviceStatus.ControlsAccepted =
+                WindowsServiceInterop.ServiceAcceptStop |
+                WindowsServiceInterop.ServiceAcceptShutdown |
+                ServiceAcceptSessionChange;
             _serviceStatus.CheckPoint = 0;
             _serviceStatus.WaitHint = 0;
             WindowsServiceInterop.SetServiceStatus(_statusHandle, ref _serviceStatus);
@@ -128,6 +138,13 @@ internal static class WindowsServiceHost
                 _serviceStatus.WaitHint = 5000;
                 WindowsServiceInterop.SetServiceStatus(_statusHandle, ref _serviceStatus);
                 _stopEvent?.Set();
+                return 0;
+
+            case ServiceControlSessionChange:
+                if (eventType is WtsConsoleConnect or WtsConsoleDisconnect or WtsSessionLogon or WtsSessionLogoff)
+                {
+                    _runtime?.NotifySessionChanged(eventType);
+                }
                 return 0;
 
             case WindowsServiceInterop.ServiceControlInterrogate:

@@ -21,6 +21,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
     private static readonly JsonSerializerOptions IpcJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly SemaphoreSlim _configLock = new(1, 1);
+    private readonly object _sunshineReconcileLock = new();
     private readonly SyncApiClient _syncClient = new();
     private readonly bool _isSystemService;
     private readonly HostSystemOperations _hostOps;
@@ -31,6 +32,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _pipeLoopTask;
     private Task? _checkinLoopTask;
+    private int _sessionReconcilePending;
     private string? _lastAppliedEasyTierFingerprint;
     private DateTimeOffset _lastSunshineStartUtc = DateTimeOffset.MinValue;
     private int _sunshineConsecutiveRestarts;
@@ -91,15 +93,70 @@ internal sealed class AgentDaemonRuntime : IDisposable
         EasyTierManager.StopMesh();
 
         var managedSunshineExe = ResolveSunshineExe(_config);
-        if (!string.IsNullOrEmpty(managedSunshineExe) &&
-            managedSunshineExe.Contains($"{Path.DirectorySeparatorChar}RemoteDesk{Path.DirectorySeparatorChar}engines{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-        {
-            var sunshineDir = Path.GetDirectoryName(managedSunshineExe);
-            if (!string.IsNullOrEmpty(sunshineDir))
-                HostServiceManager.StopProcessesUnderDirectory("sunshine", sunshineDir);
-        }
+        _hostOps.StopManagedSunshineProcesses(managedSunshineExe);
 
         Log("AgentDaemonRuntime stopped.");
+    }
+
+    public void NotifySessionChanged(uint wtsEventType)
+    {
+        var eventName = wtsEventType switch
+        {
+            0x1 => "WTS_CONSOLE_CONNECT",
+            0x2 => "WTS_CONSOLE_DISCONNECT",
+            0x5 => "WTS_SESSION_LOGON",
+            0x6 => "WTS_SESSION_LOGOFF",
+            _ => $"0x{wtsEventType:X}",
+        };
+        Log($"Received Windows session change event: {eventName}.");
+
+        var cts = _cts;
+        if (cts is null || cts.IsCancellationRequested)
+            return;
+
+        if (Interlocked.Exchange(ref _sessionReconcilePending, 1) == 0)
+        {
+            _ = Task.Run(() => RunCoalescedSessionReconcileAsync(cts.Token));
+        }
+    }
+
+    private async Task RunCoalescedSessionReconcileAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                Interlocked.Exchange(ref _sessionReconcilePending, 0);
+
+                // Allow Windows session switching to settle before reading WTSGetActiveConsoleSessionId().
+                await Task.Delay(350, ct).ConfigureAwait(false);
+
+                await _configLock.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (_config.HostModeEnabled)
+                        EnsureSunshineRunning();
+                }
+                finally
+                {
+                    _configLock.Release();
+                }
+
+                if (Volatile.Read(ref _sessionReconcilePending) == 0)
+                    break;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Log($"Session-change Sunshine reconciliation error: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _sessionReconcilePending, 0);
+        }
     }
 
     public void Dispose()
@@ -379,7 +436,7 @@ internal sealed class AgentDaemonRuntime : IDisposable
                     _config = _config with { HostModeEnabled = false };
                     SaveConfigToDisk(_config);
                     HostServiceManager.TryStopSunshineService();
-                    HostServiceManager.StopSunshineHost();
+                    _hostOps.StopManagedSunshineProcesses(ResolveSunshineExe(_config), stopAllRunningSunshine: true);
                     _sunshineConsecutiveRestarts = 0;
                     _sunshineCredsVerified = false;
                 }
@@ -651,103 +708,152 @@ internal sealed class AgentDaemonRuntime : IDisposable
 
     private (bool Ok, string Username, string Password, string? Error) ProvisionSunshineAndStartInternal(bool forceReprovision)
     {
-        var adminUser = string.IsNullOrWhiteSpace(_config.SunshineAdminUser)
-            ? SunshineManager.DefaultAdminUser
-            : _config.SunshineAdminUser;
-
-        var sunshineExe = ResolveSunshineExe(_config);
-        if (string.IsNullOrEmpty(sunshineExe))
-            return (false, adminUser, "", "未检测到 Sunshine 安装程序。");
-
-        try
+        lock (_sunshineReconcileLock)
         {
-            var configPath = SunshineManager.ResolveConfigPath(sunshineExe);
-            SunshineManager.EnsureSafeLocalConfig(configPath, SunshineManager.IsManagedSunshinePath(sunshineExe));
+            var adminUser = string.IsNullOrWhiteSpace(_config.SunshineAdminUser)
+                ? SunshineManager.DefaultAdminUser
+                : _config.SunshineAdminUser;
 
-            string? existingPass = null;
-            var hasCreds = !string.IsNullOrEmpty(_config.SunshineAdminUser) &&
-                           SecretProtector.TryUnprotect(_config.ProtectedSunshineAdminPassword, out existingPass) &&
-                           !string.IsNullOrEmpty(existingPass);
+            var sunshineExe = ResolveSunshineExe(_config);
+            if (string.IsNullOrEmpty(sunshineExe))
+                return (false, adminUser, "", "未检测到 Sunshine 安装程序。");
 
-            var effectivePass = existingPass ?? "";
-            if (forceReprovision || !hasCreds)
+            try
             {
-                var generatedPass = SunshineManager.GenerateRandomPassword();
-                var (ok, message) = SunshineManager.ProvisionCredentialsSync(sunshineExe, SunshineManager.DefaultAdminUser, generatedPass);
-                if (!ok)
+                var isManagedInstall = SunshineManager.IsManagedSunshinePath(sunshineExe);
+                var configPath = SunshineManager.ResolveConfigPath(sunshineExe);
+                SunshineManager.EnsureSafeLocalConfig(configPath, isManagedInstall, forSystemService: _isSystemService);
+
+                string? existingPass = null;
+                var hasCreds = !string.IsNullOrEmpty(_config.SunshineAdminUser) &&
+                               SecretProtector.TryUnprotect(_config.ProtectedSunshineAdminPassword, out existingPass) &&
+                               !string.IsNullOrEmpty(existingPass);
+
+                var effectivePass = existingPass ?? "";
+                if (forceReprovision || !hasCreds)
                 {
-                    _lastError = message;
-                    Log($"ProvisionCredentialsSync failed: {message}");
-                    return (false, SunshineManager.DefaultAdminUser, "", message);
+                    _hostOps.StopManagedSunshineProcesses(sunshineExe, stopAllRunningSunshine: true);
+                    var generatedPass = SunshineManager.GenerateRandomPassword();
+                    var (ok, message) = SunshineManager.ProvisionCredentialsSync(
+                        sunshineExe,
+                        SunshineManager.DefaultAdminUser,
+                        generatedPass,
+                        forSystemService: _isSystemService);
+                    if (!ok)
+                    {
+                        _lastError = message;
+                        Log($"ProvisionCredentialsSync failed: {message}");
+                        return (false, SunshineManager.DefaultAdminUser, "", message);
+                    }
+
+                    adminUser = SunshineManager.DefaultAdminUser;
+                    effectivePass = generatedPass;
+                    _config = _config with
+                    {
+                        SunshineAdminUser = adminUser,
+                        ProtectedSunshineAdminPassword = SecretProtector.ProtectLocalMachine(generatedPass),
+                    };
+                    SaveConfigToDisk(_config);
+                    Log(forceReprovision
+                        ? "Re-provisioned auto-managed Sunshine admin credentials."
+                        : "Initialized auto-managed Sunshine admin credentials.");
                 }
 
-                adminUser = SunshineManager.DefaultAdminUser;
-                effectivePass = generatedPass;
-                _config = _config with
+                var hostStatus = HostServiceManager.GetHostStatus(sunshineExe);
+                var externalServiceRunning = hostStatus.SunshineServiceRegistered && HostServiceManager.IsSunshineServiceRunning();
+                var activeConsoleSessionId = HostSystemOperations.GetActiveConsoleSessionId();
+                var runningProcesses = HostSystemOperations.InspectRunningSunshineProcesses();
+                var decision = SunshinePrivilegePolicy.Evaluate(new SunshineReconciliationInput(
+                    IsSystemService: _isSystemService,
+                    ExternalSunshineServiceRegistered: hostStatus.SunshineServiceRegistered,
+                    ExternalSunshineServiceRunning: externalServiceRunning,
+                    ActiveConsoleSessionId: activeConsoleSessionId,
+                    RunningProcesses: runningProcesses));
+
+                if (decision.Action == SunshineReconciliationAction.KeepRunning)
                 {
-                    SunshineAdminUser = adminUser,
-                    ProtectedSunshineAdminPassword = SecretProtector.ProtectLocalMachine(generatedPass),
-                };
-                SaveConfigToDisk(_config);
-                Log(forceReprovision
-                    ? "Re-provisioned auto-managed Sunshine admin credentials."
-                    : "Initialized auto-managed Sunshine admin credentials.");
-            }
-
-            var hostStatus = HostServiceManager.GetHostStatus(sunshineExe);
-            if (hostStatus.SunshineRunning)
-            {
-                if (_lastSunshineStartUtc != DateTimeOffset.MinValue &&
-                    DateTimeOffset.UtcNow - _lastSunshineStartUtc >= TimeSpan.FromSeconds(60))
-                {
-                    _sunshineConsecutiveRestarts = 0;
-                }
-                return (true, adminUser, effectivePass, null);
-            }
-
-            if (forceReprovision)
-            {
-                _sunshineConsecutiveRestarts = 0;
-                _lastSunshineStartUtc = DateTimeOffset.MinValue;
-            }
-
-            var backoffSeconds = Math.Min(300, 30 * (1 << Math.Min(_sunshineConsecutiveRestarts, 3)));
-            if (_sunshineConsecutiveRestarts > 0 &&
-                DateTimeOffset.UtcNow - _lastSunshineStartUtc < TimeSpan.FromSeconds(backoffSeconds))
-            {
-                return (false, adminUser, effectivePass, "Sunshine 正在重启退避冷却中，请稍后重试。");
-            }
-
-            _lastSunshineStartUtc = DateTimeOffset.UtcNow;
-            _sunshineConsecutiveRestarts++;
-
-            if (hostStatus.SunshineServiceRegistered && HostServiceManager.TryStartSunshineService())
-            {
-                Log("Started Sunshine Windows service.");
-                return (true, adminUser, effectivePass, null);
-            }
-
-            if (_isSystemService)
-            {
-                if (_hostOps.LaunchInteractiveExecutable(sunshineExe))
-                {
-                    Log("Started Sunshine host process in active console session.");
+                    if (_lastSunshineStartUtc != DateTimeOffset.MinValue &&
+                        DateTimeOffset.UtcNow - _lastSunshineStartUtc >= TimeSpan.FromSeconds(60))
+                    {
+                        _sunshineConsecutiveRestarts = 0;
+                    }
                     return (true, adminUser, effectivePass, null);
                 }
 
-                Log("Skipped starting Sunshine in Session 0 (no active console session available).");
-                return (false, adminUser, effectivePass, "当前处于无交互桌面会话，暂无法拉起 Sunshine。");
-            }
+                if (decision.Action == SunshineReconciliationAction.WaitForActiveConsoleSession)
+                {
+                    Log($"Skipped starting Sunshine in Session 0 ({decision.Reason}).");
+                    return (false, adminUser, effectivePass, "当前处于无交互控制台会话，等待会话恢复后自动拉起 Sunshine。");
+                }
 
-            HostServiceManager.StartSunshineHost(sunshineExe);
-            Log("Started Sunshine host process.");
-            return (true, adminUser, effectivePass, null);
-        }
-        catch (Exception ex) when (ex is IOException or Win32Exception or InvalidOperationException or ArgumentException)
-        {
-            _lastError = $"Sunshine 自动托管失败：{ex.Message}";
-            Log($"EnsureSunshineRunning error: {ex.Message}");
-            return (false, adminUser, "", _lastError);
+                if (forceReprovision)
+                {
+                    _sunshineConsecutiveRestarts = 0;
+                    _lastSunshineStartUtc = DateTimeOffset.MinValue;
+                }
+
+                var nowUtc = DateTimeOffset.UtcNow;
+                if (SunshinePrivilegePolicy.ShouldDelayRestart(
+                        decision,
+                        _sunshineConsecutiveRestarts,
+                        _lastSunshineStartUtc,
+                        nowUtc,
+                        forceReprovision))
+                {
+                    return (false, adminUser, effectivePass, "Sunshine 正在重启退避冷却中，请稍后重试。");
+                }
+
+                if (decision.CountTowardCrashBackoff)
+                {
+                    _lastSunshineStartUtc = nowUtc;
+                    _sunshineConsecutiveRestarts++;
+                }
+
+                if (decision.Action == SunshineReconciliationAction.StartExternalService)
+                {
+                    if (HostServiceManager.TryStartSunshineService())
+                    {
+                        Log("Started Sunshine Windows service.");
+                        return (true, adminUser, effectivePass, null);
+                    }
+
+                    return (false, adminUser, effectivePass, "外部 Sunshine 系统服务启动失败。");
+                }
+
+                if (decision.ShouldStopExisting)
+                {
+                    Log(decision.Reason);
+                    _hostOps.StopManagedSunshineProcesses(sunshineExe, stopAllRunningSunshine: true);
+                }
+
+                if (decision.Action is SunshineReconciliationAction.StartAsSystem
+                    or SunshineReconciliationAction.ReplaceNonSystemProcess
+                    or SunshineReconciliationAction.ReplaceStaleSessionProcess)
+                {
+                    var workingDir = Path.GetDirectoryName(sunshineExe);
+                    if (_hostOps.LaunchSystemInteractiveExecutable(sunshineExe, $"\"{configPath}\"", workingDir))
+                    {
+                        _lastSunshineStartUtc = DateTimeOffset.UtcNow;
+                        if (!decision.CountTowardCrashBackoff)
+                            _sunshineConsecutiveRestarts = 0;
+                        Log($"Started Sunshine host process as LocalSystem in console session {activeConsoleSessionId} ({decision.Action}).");
+                        return (true, adminUser, effectivePass, null);
+                    }
+
+                    Log($"Failed to start Sunshine as LocalSystem in console session {activeConsoleSessionId} ({decision.Action}).");
+                    return (false, adminUser, effectivePass, "未能以系统权限在当前控制台会话拉起 Sunshine。");
+                }
+
+                HostServiceManager.StartSunshineHost(sunshineExe);
+                Log("Started Sunshine host process.");
+                return (true, adminUser, effectivePass, null);
+            }
+            catch (Exception ex) when (ex is IOException or Win32Exception or InvalidOperationException or ArgumentException)
+            {
+                _lastError = $"Sunshine 自动托管失败：{ex.Message}";
+                Log($"EnsureSunshineRunning error: {ex.Message}");
+                return (false, adminUser, "", _lastError);
+            }
         }
     }
 
@@ -828,6 +934,13 @@ internal sealed class AgentDaemonRuntime : IDisposable
         var etCfg = UnprotectEasyTierConfig(cfg.EasyTier) ?? new EasyTierConfig();
         var etStatus = await EasyTierManager.QueryStatusAsync(coreExe, etCfg, ct).ConfigureAwait(false);
         var hostStatus = HostServiceManager.GetHostStatus(sunshineExe);
+        var externalServiceRunning = hostStatus.SunshineServiceRegistered && HostServiceManager.IsSunshineServiceRunning();
+        var activeConsoleSessionId = HostSystemOperations.GetActiveConsoleSessionId();
+        var runningProcesses = HostSystemOperations.InspectRunningSunshineProcesses();
+        var telemetry = SunshinePrivilegePolicy.SummarizeTelemetry(
+            runningProcesses,
+            activeConsoleSessionId,
+            externalSunshineServiceRunning: externalServiceRunning);
 
         var sunshineManagedReady = hostStatus.SunshineInstalled &&
                                    hostStatus.SunshineRunning &&
@@ -846,7 +959,11 @@ internal sealed class AgentDaemonRuntime : IDisposable
             HostModeEnabled: cfg.HostModeEnabled,
             SecurityPinRequired: cfg.SecurityPinRequired,
             LastCheckinUtc: _lastCheckinUtc,
-            LastError: _lastError);
+            LastError: _lastError)
+        {
+            SunshineRunningAsSystem = telemetry.RunningAsSystem,
+            SunshineSessionId = telemetry.SessionId,
+        };
     }
 
     private async Task RunHeartbeatLoopAsync(CancellationToken ct)

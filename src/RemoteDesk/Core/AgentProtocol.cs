@@ -197,7 +197,11 @@ internal sealed record AgentRuntimeStatus(
     bool HostModeEnabled,
     bool SecurityPinRequired,
     long? LastCheckinUtc,
-    string? LastError);
+    string? LastError)
+{
+    public bool SunshineRunningAsSystem { get; set; }
+    public int? SunshineSessionId { get; set; }
+}
 
 internal sealed record AgentIpcRequest(
     string Command,

@@ -633,12 +633,58 @@ internal static class HostServiceManager
         }
     }
 
+    public static void StopManagedSunshineProcesses(string? extraSunshineDir = null)
+    {
+        var localEnginesDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "RemoteDesk",
+            "engines");
+
+        StopProcessesUnderDirectory("sunshine", localEnginesDir);
+        StopProcessesUnderDirectory("sunshinesvc", localEnginesDir);
+
+        if (!string.IsNullOrEmpty(extraSunshineDir))
+        {
+            StopProcessesUnderDirectory("sunshine", extraSunshineDir);
+            StopProcessesUnderDirectory("sunshinesvc", extraSunshineDir);
+        }
+
+        // Also catch managed Sunshine instances running under another user's profile (e.g. Over-the-Shoulder UAC).
+        foreach (var processName in new[] { "sunshine", "sunshinesvc" })
+        {
+            foreach (var proc in Process.GetProcessesByName(processName))
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        if (proc.HasExited)
+                            continue;
+
+                        var modulePath = proc.MainModule?.FileName;
+                        if (string.IsNullOrEmpty(modulePath) || !SunshineManager.IsManagedSunshinePath(modulePath))
+                            continue;
+
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(2000);
+                    }
+                    catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException)
+                    {
+                    }
+                }
+            }
+        }
+    }
+
+    public static bool IsSunshineServiceRunning() =>
+        OperatingSystem.IsLinux()
+            ? IsLinuxSystemdServiceActive("sunshine")
+            : IsWindowsServiceRunning("SunshineService") || IsWindowsServiceRunning("sunshinesvc");
+
     private static bool IsSunshineRunning() =>
         IsProcessRunning("sunshine") ||
         IsProcessRunning("sunshinesvc") ||
-        (OperatingSystem.IsLinux()
-            ? IsLinuxSystemdServiceActive("sunshine")
-            : IsWindowsServiceRunning("SunshineService") || IsWindowsServiceRunning("sunshinesvc"));
+        IsSunshineServiceRunning();
 
     private static bool IsProcessRunning(string processName)
     {

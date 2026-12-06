@@ -131,8 +131,10 @@ internal static class WindowsServiceInstaller
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
             return 2;
 
-        // Avoid orphaned non-service easytier-core holding the RPC portal before service starts.
+        // Avoid orphaned non-service easytier-core holding the RPC portal before service starts,
+        // and stop any pre-existing user-mode managed sunshine.exe so RemoteDeskAgent takes over as LocalSystem.
         EasyTierManager.StopMesh();
+        StopManagedSunshineProcesses(TryReadConfiguredSunshineDirectory());
 
         var fullExePath = Path.GetFullPath(exePath);
         var binaryPath = $"\"{fullExePath}\" --service";
@@ -389,22 +391,8 @@ internal static class WindowsServiceInstaller
         return false;
     }
 
-    private static void StopManagedSunshineProcesses(string? extraSunshineDir)
-    {
-        var localEnginesDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "RemoteDesk",
-            "engines");
-
-        HostServiceManager.StopProcessesUnderDirectory("sunshine", localEnginesDir);
-        HostServiceManager.StopProcessesUnderDirectory("sunshinesvc", localEnginesDir);
-
-        if (!string.IsNullOrEmpty(extraSunshineDir))
-        {
-            HostServiceManager.StopProcessesUnderDirectory("sunshine", extraSunshineDir);
-            HostServiceManager.StopProcessesUnderDirectory("sunshinesvc", extraSunshineDir);
-        }
-    }
+    private static void StopManagedSunshineProcesses(string? extraSunshineDir) =>
+        HostServiceManager.StopManagedSunshineProcesses(extraSunshineDir);
 
     private static string? TryReadConfiguredSunshineDirectory()
     {

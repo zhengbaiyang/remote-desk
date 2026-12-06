@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -16,7 +17,9 @@ internal sealed class HostSystemOperations : IDisposable
 
     private readonly bool _isSystemService;
     private readonly SemaphoreSlim _bridgeLaunchLock = new(1, 1);
+    private readonly object _sunshineJobLock = new();
     private readonly Action<string>? _logger;
+    private IntPtr _sunshineJobHandle = IntPtr.Zero;
 
     public HostSystemOperations(bool isSystemService, Action<string>? logger = null)
     {
@@ -55,7 +58,11 @@ internal sealed class HostSystemOperations : IDisposable
         }
     }
 
-    public void Dispose() => _bridgeLaunchLock.Dispose();
+    public void Dispose()
+    {
+        CloseTrackedSunshineJobObject();
+        _bridgeLaunchLock.Dispose();
+    }
 
     private async Task<AgentClipboardDto> GetClipboardAsync(CancellationToken ct)
     {
@@ -279,6 +286,235 @@ internal sealed class HostSystemOperations : IDisposable
         }
     }
 
+    internal static uint GetActiveConsoleSessionId() => WtsGetActiveConsoleSessionId();
+
+    internal void CloseTrackedSunshineJobObject()
+    {
+        IntPtr handleToClose;
+        lock (_sunshineJobLock)
+        {
+            handleToClose = _sunshineJobHandle;
+            _sunshineJobHandle = IntPtr.Zero;
+        }
+
+        if (handleToClose != IntPtr.Zero)
+            CloseHandle(handleToClose);
+    }
+
+    internal void StopManagedSunshineProcesses(string? managedSunshineExe = null, bool stopAllRunningSunshine = false)
+    {
+        CloseTrackedSunshineJobObject();
+
+        if (stopAllRunningSunshine)
+        {
+            HostServiceManager.StopSunshineHost();
+        }
+        else if (!string.IsNullOrWhiteSpace(managedSunshineExe) && SunshineManager.IsManagedSunshinePath(managedSunshineExe))
+        {
+            HostServiceManager.StopManagedSunshineProcesses(Path.GetDirectoryName(managedSunshineExe));
+        }
+
+        if (stopAllRunningSunshine)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+            while (DateTime.UtcNow < deadline && HasAnyRunningSunshineProcess())
+                Thread.Sleep(100);
+        }
+    }
+
+    internal static IReadOnlyList<SunshineProcessSnapshot> InspectRunningSunshineProcesses()
+    {
+        var snapshots = new List<SunshineProcessSnapshot>();
+        foreach (var proc in Process.GetProcessesByName("sunshine"))
+        {
+            using (proc)
+            {
+                int pid;
+                uint sessionId;
+                try
+                {
+                    if (proc.HasExited)
+                        continue;
+                    pid = proc.Id;
+                    if (!ProcessIdToSessionId((uint)pid, out sessionId))
+                        sessionId = unchecked((uint)proc.SessionId);
+                }
+                catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                {
+                    continue;
+                }
+
+                var hProcess = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+                if (hProcess == IntPtr.Zero)
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    if (err == ErrorInvalidParameter)
+                        continue;
+
+                    snapshots.Add(new SunshineProcessSnapshot(pid, sessionId, IsLocalSystem: false, ExecutablePath: null));
+                    continue;
+                }
+
+                try
+                {
+                    var exePath = TryQueryProcessImagePath(hProcess);
+                    var isLocalSystem = IsProcessLocalSystem(hProcess);
+                    snapshots.Add(new SunshineProcessSnapshot(pid, sessionId, isLocalSystem, exePath));
+                }
+                finally
+                {
+                    CloseHandle(hProcess);
+                }
+            }
+        }
+
+        return snapshots;
+    }
+
+    internal bool LaunchSystemInteractiveExecutable(string exePath, string arguments = "", string? workingDirectory = null)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            return false;
+
+        var consoleSessionId = WtsGetActiveConsoleSessionId();
+        if (!SunshinePrivilegePolicy.IsInteractiveConsoleSession(consoleSessionId))
+        {
+            _logger?.Invoke($"LaunchSystemInteractiveExecutable aborted: no active interactive console session (sessionId=0x{consoleSessionId:X8}).");
+            return false;
+        }
+
+        if (!OpenProcessToken(GetCurrentProcess(), MaximumAllowed, out var currentToken))
+        {
+            _logger?.Invoke($"OpenProcessToken(current) failed: {Marshal.GetLastWin32Error()}");
+            return false;
+        }
+
+        var sysPrimaryToken = IntPtr.Zero;
+        var envBlock = IntPtr.Zero;
+        var jobHandle = IntPtr.Zero;
+        var processHandle = IntPtr.Zero;
+        var threadHandle = IntPtr.Zero;
+        try
+        {
+            if (!DuplicateTokenEx(currentToken, MaximumAllowed, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out sysPrimaryToken))
+            {
+                _logger?.Invoke($"DuplicateTokenEx(LocalSystem) failed: {Marshal.GetLastWin32Error()}");
+                return false;
+            }
+
+            if (!SetTokenInformationUInt32(sysPrimaryToken, TokenSessionId, ref consoleSessionId, sizeof(uint)))
+            {
+                _logger?.Invoke($"SetTokenInformation(TokenSessionId={consoleSessionId}) failed: {Marshal.GetLastWin32Error()}");
+                return false;
+            }
+
+            uint uiAccessOne = 1;
+            if (!SetTokenInformationUInt32(sysPrimaryToken, TokenUIAccess, ref uiAccessOne, sizeof(uint)))
+            {
+                _logger?.Invoke($"SetTokenInformation(TokenUIAccess=1) failed (err={Marshal.GetLastWin32Error()}); continuing with LocalSystem token.");
+            }
+
+            if (!CreateEnvironmentBlock(out envBlock, sysPrimaryToken, false))
+            {
+                _logger?.Invoke($"CreateEnvironmentBlock(LocalSystem) warning: {Marshal.GetLastWin32Error()}");
+                envBlock = IntPtr.Zero;
+            }
+
+            jobHandle = TryCreateKillOnCloseJobObject();
+
+            var si = new STARTUPINFOW
+            {
+                cb = Marshal.SizeOf<STARTUPINFOW>(),
+                lpDesktop = @"winsta0\default",
+            };
+
+            var cmdLine = string.IsNullOrWhiteSpace(arguments) ? $"\"{exePath}\"" : $"\"{exePath}\" {arguments}";
+            var effectiveWorkingDir = string.IsNullOrWhiteSpace(workingDirectory)
+                ? Path.GetDirectoryName(exePath)
+                : workingDirectory;
+            var baseFlags = CreateNoWindow | CreateSuspended | (envBlock != IntPtr.Zero ? CreateUnicodeEnvironment : 0u);
+
+            var ok = CreateProcessAsUserW(
+                sysPrimaryToken,
+                exePath,
+                cmdLine,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                baseFlags | CreateBreakawayFromJob,
+                envBlock,
+                effectiveWorkingDir,
+                ref si,
+                out var pi);
+
+            if (!ok && Marshal.GetLastWin32Error() == ErrorAccessDenied)
+            {
+                _logger?.Invoke("CreateProcessAsUserW with CREATE_BREAKAWAY_FROM_JOB returned ERROR_ACCESS_DENIED; retrying without breakaway.");
+                ok = CreateProcessAsUserW(
+                    sysPrimaryToken,
+                    exePath,
+                    cmdLine,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    baseFlags,
+                    envBlock,
+                    effectiveWorkingDir,
+                    ref si,
+                    out pi);
+            }
+
+            if (!ok)
+            {
+                _logger?.Invoke($"CreateProcessAsUserW(LocalSystem, session={consoleSessionId}) failed: {Marshal.GetLastWin32Error()}");
+                return false;
+            }
+
+            processHandle = pi.hProcess;
+            threadHandle = pi.hThread;
+
+            if (jobHandle != IntPtr.Zero)
+            {
+                if (AssignProcessToJobObject(jobHandle, processHandle))
+                {
+                    IntPtr previousJob;
+                    lock (_sunshineJobLock)
+                    {
+                        previousJob = _sunshineJobHandle;
+                        _sunshineJobHandle = jobHandle;
+                        jobHandle = IntPtr.Zero;
+                    }
+
+                    if (previousJob != IntPtr.Zero)
+                        CloseHandle(previousJob);
+                }
+                else
+                {
+                    _logger?.Invoke($"AssignProcessToJobObject warning: {Marshal.GetLastWin32Error()}");
+                }
+            }
+
+            if (ResumeThread(threadHandle) == unchecked((uint)-1))
+            {
+                _logger?.Invoke($"ResumeThread(pid={pi.dwProcessId}) failed: {Marshal.GetLastWin32Error()}");
+                CloseTrackedSunshineJobObject();
+                return false;
+            }
+
+            _logger?.Invoke($"Started LocalSystem interactive process '{Path.GetFileName(exePath)}' (pid={pi.dwProcessId}, session={consoleSessionId}).");
+            return true;
+        }
+        finally
+        {
+            if (threadHandle != IntPtr.Zero) CloseHandle(threadHandle);
+            if (processHandle != IntPtr.Zero) CloseHandle(processHandle);
+            if (jobHandle != IntPtr.Zero) CloseHandle(jobHandle);
+            if (envBlock != IntPtr.Zero) DestroyEnvironmentBlock(envBlock);
+            if (sysPrimaryToken != IntPtr.Zero) CloseHandle(sysPrimaryToken);
+            CloseHandle(currentToken);
+        }
+    }
+
     internal bool LaunchInteractiveExecutable(string exePath, string arguments = "")
     {
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
@@ -339,14 +575,110 @@ internal sealed class HostSystemOperations : IDisposable
         }
     }
 
+    private IntPtr TryCreateKillOnCloseJobObject()
+    {
+        var job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            _logger?.Invoke($"CreateJobObjectW warning: {Marshal.GetLastWin32Error()}");
+            return IntPtr.Zero;
+        }
+
+        var limits = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+            {
+                LimitFlags = JobObjectLimitKillOnJobClose | JobObjectLimitBreakawayOk,
+            },
+        };
+
+        if (!SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                ref limits,
+                (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
+        {
+            _logger?.Invoke($"SetInformationJobObject warning: {Marshal.GetLastWin32Error()}");
+            CloseHandle(job);
+            return IntPtr.Zero;
+        }
+
+        return job;
+    }
+
+    private static bool HasAnyRunningSunshineProcess()
+    {
+        var procs = Process.GetProcessesByName("sunshine");
+        var any = procs.Length > 0;
+        foreach (var proc in procs)
+            proc.Dispose();
+        return any;
+    }
+
+    private static string? TryQueryProcessImagePath(IntPtr hProcess)
+    {
+        var capacity = 1024u;
+        var buffer = new StringBuilder((int)capacity);
+        if (!QueryFullProcessImageNameW(hProcess, 0, buffer, ref capacity) || capacity == 0)
+            return null;
+
+        return buffer.ToString(0, (int)capacity);
+    }
+
+    private static bool IsProcessLocalSystem(IntPtr hProcess)
+    {
+        if (!OpenProcessToken(hProcess, TokenQuery, out var hToken))
+            return false;
+
+        var buffer = IntPtr.Zero;
+        try
+        {
+            GetTokenInformation(hToken, TokenUser, IntPtr.Zero, 0, out var neededBytes);
+            if (neededBytes == 0)
+                return false;
+
+            buffer = Marshal.AllocHGlobal((int)neededBytes);
+            if (!GetTokenInformation(hToken, TokenUser, buffer, neededBytes, out _))
+                return false;
+
+            var sidPtr = Marshal.ReadIntPtr(buffer);
+            if (sidPtr == IntPtr.Zero)
+                return false;
+
+            var sid = new SecurityIdentifier(sidPtr);
+            return sid.IsWellKnown(WellKnownSidType.LocalSystemSid);
+        }
+        catch (Exception ex) when (ex is ArgumentException or Win32Exception)
+        {
+            return false;
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            CloseHandle(hToken);
+        }
+    }
+
     private bool LaunchInActiveConsoleSession(string exePath) =>
         LaunchInteractiveExecutable(exePath, "--session-bridge");
 
     private const uint MaximumAllowed = 0x02000000;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint TokenQuery = 0x0008;
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
+    private const int TokenUser = 1;
+    private const int TokenSessionId = 12;
+    private const int TokenUIAccess = 26;
+    private const uint CreateSuspended = 0x00000004;
     private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const uint CreateBreakawayFromJob = 0x01000000;
     private const uint CreateNoWindow = 0x08000000;
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitBreakawayOk = 0x00000800;
+    private const uint JobObjectLimitKillOnJobClose = 0x00002000;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorInvalidParameter = 87;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFOW
@@ -380,12 +712,83 @@ internal sealed class HostSystemOperations : IDisposable
         public int dwThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
     [DllImport("kernel32.dll", EntryPoint = "WTSGetActiveConsoleSessionId")]
     private static extern uint WtsGetActiveConsoleSessionId();
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [DllImport("advapi32.dll", EntryPoint = "SetTokenInformation", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetTokenInformationUInt32(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        ref uint tokenInformation,
+        uint tokenInformationLength);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -419,6 +822,24 @@ internal sealed class HostSystemOperations : IDisposable
         string? lpCurrentDirectory,
         ref STARTUPINFOW lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetInformationJobObject(
+        IntPtr hJob,
+        int jobObjectInfoClass,
+        ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo,
+        uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr hThread);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
