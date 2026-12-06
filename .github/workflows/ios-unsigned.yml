@@ -1,0 +1,161 @@
+name: iOS arm64 Unsigned Build & Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Override release version (optional, e.g. 2.2.1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-unsigned:
+    name: Build & Package iOS arm64 Unsigned (.ipa)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show macOS and Xcode toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/RemoteDesk/RemoteDesk.csproj | head -n 1 | tr -d '[:space:]\r')"
+          fi
+          ver="${ver#v}"
+          if [[ -z "$ver" ]]; then
+            ver="2.2.1"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved iOS build version: $ver"
+
+      - name: Validate Xcode project generator
+        run: |
+          set -euo pipefail
+          python3 -m py_compile packaging/ios/generate_xcodeproj.py
+          python3 packaging/ios/generate_xcodeproj.py --dry-run --version "${{ steps.meta.outputs.version }}"
+
+      - name: Run SwiftPM unit tests (macOS regression & RemoteDeskCore)
+        run: |
+          set -euo pipefail
+          swift test --package-path src/RemoteDesk.macOS
+
+      - name: Setup Rust toolchain for iOS arm64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Ensure protoc is installed for easytier-proto
+        run: |
+          set -euo pipefail
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
+          protoc --version
+
+      - name: Cache Rust/Cargo and EasyTier build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+            third_party/easytier-*/target
+          key: ${{ runner.os }}-easytier-ios-${{ hashFiles('native/build_easytier_ios.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-easytier-ios-
+
+      - name: Build StreamCore static library for iphoneos arm64
+        run: |
+          set -euo pipefail
+          bash native/build_streamcore_ios.sh
+          lib="native/out/ios-arm64/libRemoteDesk.StreamCore.a"
+          test -f "$lib"
+          info="$(lipo -info "$lib")"
+          echo "$info"
+          grep -qw "arm64" <<<"$info"
+
+      - name: Build EasyTier FFI static library for aarch64-apple-ios
+        run: |
+          set -euo pipefail
+          bash native/build_easytier_ios.sh
+          lib="native/out/ios-arm64/libeasytier_ffi.a"
+          test -f "$lib"
+          info="$(lipo -info "$lib")"
+          echo "$info"
+          grep -qw "arm64" <<<"$info"
+
+      - name: Build and verify unsigned iOS .ipa
+        run: |
+          set -euo pipefail
+          bash packaging/ios/build_ios_unsigned_ipa.sh \
+            --skip-native \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify .ipa payload and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          ipa="dist/ios/RemoteDesk-${{ steps.meta.outputs.version }}-ios-arm64-unsigned.ipa"
+          test -f "$ipa"
+          unzip -l "$ipa" | grep -q "Payload/RemoteDesk.app/RemoteDesk"
+          if unzip -l "$ipa" | grep -qi "\.appex"; then
+            echo "Error: unexpected .appex bundle inside unsigned .ipa" >&2
+            exit 1
+          fi
+          (
+            cd dist/ios
+            shasum -a 256 -c "RemoteDesk-${{ steps.meta.outputs.version }}-ios-arm64-unsigned.ipa.sha256"
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload unsigned iOS .ipa artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotedesk-ios-unsigned
+          path: |
+            dist/ios/RemoteDesk-*-ios-arm64-unsigned.ipa
+            dist/ios/RemoteDesk-*-ios-arm64-unsigned.ipa.sha256
+            dist/ios/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          files=(
+            "dist/ios/RemoteDesk-${{ steps.meta.outputs.version }}-ios-arm64-unsigned.ipa"
+            "dist/ios/RemoteDesk-${{ steps.meta.outputs.version }}-ios-arm64-unsigned.ipa.sha256"
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "RemoteDesk $tag" --generate-notes
+          fi

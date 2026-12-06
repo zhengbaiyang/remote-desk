@@ -1,5 +1,6 @@
 #include "apple_video_decoder.h"
 
+#include <TargetConditionals.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -146,7 +147,7 @@ int FormatToPrefCodec(int videoFormat) {
 }
 
 bool IsAv1HardwareSupported() {
-    if (@available(macOS 14.0, *)) {
+    if (@available(macOS 14.0, iOS 17.0, *)) {
         return VTIsHardwareDecodeSupported(kRdCodecTypeAV1) != 0;
     }
     return false;
@@ -320,6 +321,7 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         return false;
     }
 
+#if !TARGET_OS_IPHONE
     CFMutableDictionaryRef decoderSpec = CFDictionaryCreateMutable(
         kCFAllocatorDefault,
         2,
@@ -332,6 +334,10 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         decoderSpec,
         kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
         allowHw ? kCFBooleanTrue : kCFBooleanFalse);
+#else
+    (void)allowHw;
+    CFDictionaryRef decoderSpec = nullptr;
+#endif
 
     CFMutableDictionaryRef destAttrs = CFDictionaryCreateMutable(
         kCFAllocatorDefault,
@@ -339,7 +345,9 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
     if (!destAttrs) {
+#if !TARGET_OS_IPHONE
         CFRelease(decoderSpec);
+#endif
         return false;
     }
 
@@ -387,7 +395,9 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         &newSession);
 
     CFRelease(destAttrs);
+#if !TARGET_OS_IPHONE
     CFRelease(decoderSpec);
+#endif
 
     if (status != noErr || !newSession) {
         return false;
@@ -395,6 +405,7 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
 
     (void)VTSessionSetProperty(newSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
 
+#if !TARGET_OS_IPHONE
     bool usingHw = false;
     CFBooleanRef hwProp = nullptr;
     if (VTSessionCopyProperty(
@@ -406,6 +417,9 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         usingHw = (CFGetTypeID(hwProp) == CFBooleanGetTypeID()) && CFBooleanGetValue(hwProp);
         CFRelease(hwProp);
     }
+#else
+    bool usingHw = true;
+#endif
 
     DestroySessionLocked(s);
     CFRetain(newFormatDesc);
