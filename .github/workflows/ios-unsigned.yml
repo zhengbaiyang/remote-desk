@@ -70,14 +70,22 @@ jobs:
         with:
           targets: aarch64-apple-ios
 
+      - name: Ensure protoc is installed for easytier-proto
+        run: |
+          set -euo pipefail
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
+          protoc --version
+
       - name: Cache Rust/Cargo and EasyTier build
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            third_party/easytier/target
-            native/build/easytier-ios
+            ~/.rustup/toolchains
+            third_party/easytier-*/target
           key: ${{ runner.os }}-easytier-ios-${{ hashFiles('native/build_easytier_ios.sh') }}
           restore-keys: |
             ${{ runner.os }}-easytier-ios-
