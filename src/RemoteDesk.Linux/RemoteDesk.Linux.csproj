@@ -4,7 +4,7 @@
     <OutputType>Exe</OutputType>
     <AssemblyName>remotedesk</AssemblyName>
     <RootNamespace>RemoteDesk.Linux</RootNamespace>
-    <Version>2.2.0</Version>
+    <Version>2.2.1</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <InvariantGlobalization>true</InvariantGlobalization>
