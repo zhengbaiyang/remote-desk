@@ -37,7 +37,8 @@ jobs:
           elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF_NAME#v}"
           else
-            ver="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/RemoteDesk/RemoteDesk.csproj | head -n 1 | tr -d '[:space:]\r')"
+            ver_matches="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/RemoteDesk/RemoteDesk.csproj)"
+            ver="$(head -n 1 <<< "$ver_matches" | tr -d '[:space:]\r')"
           fi
           ver="${ver#v}"
           if [[ -z "$ver" ]]; then
@@ -121,8 +122,9 @@ jobs:
           set -euo pipefail
           apk="dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk"
           test -f "$apk"
-          unzip -l "$apk" | grep -q "lib/arm64-v8a/libRemoteDesk.StreamCore.so"
-          unzip -l "$apk" | grep -q "lib/arm64-v8a/libeasytier_ffi.so"
+          apk_listing="$(unzip -l "$apk")"
+          grep -q "lib/arm64-v8a/libRemoteDesk.StreamCore.so" <<< "$apk_listing"
+          grep -q "lib/arm64-v8a/libeasytier_ffi.so" <<< "$apk_listing"
           apksigner_bin="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -type f -name 'apksigner' | sort -V | tail -n 1)"
           "$apksigner_bin" verify --print-certs "$apk"
           (

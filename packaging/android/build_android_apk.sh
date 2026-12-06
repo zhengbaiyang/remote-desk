@@ -67,7 +67,8 @@ done
 if [[ -z "$VERSION" ]]; then
   CSPROJ_PATH="$REPO_ROOT/src/RemoteDesk/RemoteDesk.csproj"
   if [[ -f "$CSPROJ_PATH" ]]; then
-    VERSION="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$CSPROJ_PATH" | head -n 1 | tr -d '[:space:]\r')"
+    VER_MATCHES="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$CSPROJ_PATH")"
+    VERSION="$(head -n 1 <<< "$VER_MATCHES" | tr -d '[:space:]\r')"
   fi
   if [[ -z "$VERSION" ]]; then
     VERSION="2.2.1"
@@ -151,7 +152,8 @@ popd >/dev/null
 RELEASE_APK_DIR="$ANDROID_DIR/app/build/outputs/apk/release"
 BUILT_APK="$RELEASE_APK_DIR/app-release.apk"
 if [[ ! -f "$BUILT_APK" ]]; then
-  BUILT_APK="$(find "$RELEASE_APK_DIR" -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1 || true)"
+  APK_CANDIDATES="$(find "$RELEASE_APK_DIR" -maxdepth 2 -type f -name '*.apk' ! -name '*-unsigned.apk' || true)"
+  BUILT_APK="$(head -n 1 <<< "$APK_CANDIDATES")"
 fi
 if [[ -z "$BUILT_APK" || ! -f "$BUILT_APK" ]]; then
   echo "Error: signed release APK not found in $RELEASE_APK_DIR" >&2
