@@ -74,6 +74,8 @@ internal sealed class LinuxSessionBridgeServer : IDisposable
         _listenerSocket = socket;
         _cts = new CancellationTokenSource();
         IsListening = true;
+        if (_hostOps.ReloadPersistedDisplayState())
+            _logger?.Invoke("Recovered persisted display override snapshot on session bridge startup.");
         _acceptLoopTask = Task.Run(() => AcceptLoopAsync(socket, _cts.Token));
         _logger?.Invoke($"LinuxSessionBridgeServer listening on {_socketPath}.");
     }

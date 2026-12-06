@@ -644,6 +644,7 @@
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <Button x:Name="ToggleDaemonServiceButton" Classes="primary" Content="启用系统守护服务" Click="ToggleDaemonServiceClicked" />
                                 <Button x:Name="RefreshHostStatusButton" Classes="quiet" Content="刷新状态" Click="RefreshHostStatusClicked" />
+                                <Button x:Name="ResetHostSessionLocksButton" Classes="quiet" Content="重置远控状态" Click="ResetHostSessionLocksClicked" />
                             </StackPanel>
                         </StackPanel>
                     </Border>

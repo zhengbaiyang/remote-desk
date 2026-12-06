@@ -73,13 +73,42 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            var teardownTasks = new List<Task>();
             foreach (var win in activeStreamWindows.Values.ToArray())
             {
                 try { win.Close(); } catch { }
+                if (win.TeardownTask is { IsCompleted: false } teardownTask)
+                    teardownTasks.Add(teardownTask);
             }
             activeStreamWindows.Clear();
             activeStreamDeviceKeys.Clear();
+            Volatile.Write(ref activeStreamCount, 0);
+
+            if (teardownTasks.Count > 0)
+            {
+                try
+                {
+                    Task.Run(() => Task.WhenAll(teardownTasks)).Wait(TimeSpan.FromMilliseconds(2500));
+                }
+                catch
+                {
+                }
+            }
+
             localHostPeerHost?.SetControllingState(false);
+            try
+            {
+                Task.Run(async () =>
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                    await LinuxAgentIpcClient.TrySetControllingStateAsync(false, cancellationToken: cts.Token)
+                        .ConfigureAwait(false);
+                }).Wait(TimeSpan.FromMilliseconds(1700));
+            }
+            catch
+            {
+            }
+
             localHostPeerHost?.Dispose();
             localHostPeerHost = null;
 
@@ -94,6 +123,18 @@ public partial class MainWindow : Window
 
     private async Task OnMainWindowLoadedAsync()
     {
+        if (activeStreamWindows.Count == 0)
+        {
+            Volatile.Write(ref activeStreamCount, 0);
+            try
+            {
+                await UpdateLocalControllingStateAsync(isControlling: false, timeout: TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+            }
+        }
+
         try
         {
             await TryAutoStartEasyTierOnLaunchAsync();

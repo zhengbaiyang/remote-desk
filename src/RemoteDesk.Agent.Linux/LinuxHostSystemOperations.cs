@@ -497,10 +497,11 @@ internal sealed class LinuxHostSystemOperations : IDisposable
     private readonly bool _isSystemService;
     private readonly Action<string>? _logger;
     private readonly string? _sessionBridgeSocketOverride;
+    private readonly string _displayStatePath;
 
     private readonly SemaphoreSlim _bridgeLaunchLock = new(1, 1);
+    private readonly SemaphoreSlim _displayOpLock = new(1, 1);
     private readonly object _clipboardLock = new();
-    private readonly object _displayLock = new();
     private readonly object _powerLock = new();
 
     private long _clipboardSequence;
@@ -509,6 +510,7 @@ internal sealed class LinuxHostSystemOperations : IDisposable
     private bool _displayOverrideActive;
     private string? _originalDisplayOutput;
     private DisplayModeInfo? _originalDisplayMode;
+    private string? _originalExactRefreshRate;
 
     private CancellationTokenSource? _pendingPowerCts;
     private bool _disposed;
@@ -516,11 +518,18 @@ internal sealed class LinuxHostSystemOperations : IDisposable
     public LinuxHostSystemOperations(
         bool isSystemService,
         Action<string>? logger = null,
-        string? sessionBridgeSocketOverride = null)
+        string? sessionBridgeSocketOverride = null,
+        string? displayStatePathOverride = null)
     {
         _isSystemService = isSystemService;
         _logger = logger;
         _sessionBridgeSocketOverride = sessionBridgeSocketOverride;
+        _displayStatePath = string.IsNullOrWhiteSpace(displayStatePathOverride)
+            ? DisplayOverrideStateStore.GetDefaultStatePath(AgentIpcConstants.GetProgramDataDirectory())
+            : Path.GetFullPath(displayStatePathOverride);
+
+        if (!_isSystemService)
+            HydrateDisplayOverrideFromStoreUnsafe();
     }
 
     public AgentPeerFeatureHandlers CreatePeerFeatureHandlers() => new(
@@ -539,7 +548,9 @@ internal sealed class LinuxHostSystemOperations : IDisposable
 
         try
         {
-            await RestoreDisplayModeAsync(CancellationToken.None).ConfigureAwait(false);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+            // Never spawn a new session bridge process during daemon shutdown.
+            await RestoreDisplayModeAsync(cts.Token, allowSpawnBridge: false).ConfigureAwait(false);
         }
         catch
         {
@@ -553,6 +564,24 @@ internal sealed class LinuxHostSystemOperations : IDisposable
         _disposed = true;
         CancelPendingPowerAction();
         _bridgeLaunchLock.Dispose();
+        _displayOpLock.Dispose();
+    }
+
+    internal bool ReloadPersistedDisplayState()
+    {
+        if (_isSystemService || _disposed)
+            return false;
+
+        _displayOpLock.Wait();
+        try
+        {
+            HydrateDisplayOverrideFromStoreUnsafe();
+            return _displayOverrideActive;
+        }
+        finally
+        {
+            _displayOpLock.Release();
+        }
     }
 
     internal async Task<AgentClipboardDto> GetClipboardAsync(CancellationToken ct)
@@ -655,11 +684,17 @@ internal sealed class LinuxHostSystemOperations : IDisposable
         return await ApplyLocalDisplayModeAsync(req, ct).ConfigureAwait(false);
     }
 
-    internal async Task<AgentDisplayApplyResultDto> RestoreDisplayModeAsync(CancellationToken ct)
+    internal Task<AgentDisplayApplyResultDto> RestoreDisplayModeAsync(CancellationToken ct) =>
+        RestoreDisplayModeAsync(ct, allowSpawnBridge: true);
+
+    internal async Task<AgentDisplayApplyResultDto> RestoreDisplayModeAsync(CancellationToken ct, bool allowSpawnBridge)
     {
         if (_isSystemService)
         {
-            var resp = await SendToSessionBridgeAsync(new SessionBridgeRequest("display_restore"), ct).ConfigureAwait(false);
+            var resp = await SendToSessionBridgeAsync(
+                new SessionBridgeRequest("display_restore"),
+                ct,
+                allowSpawn: allowSpawnBridge).ConfigureAwait(false);
             return TryDeserializePayload<AgentDisplayApplyResultDto>(resp.PayloadJson)
                 ?? new AgentDisplayApplyResultDto(Ok: true, Changed: false, Message: "桌面会话桥接不可用，无需恢复分辨率。");
         }
@@ -989,15 +1024,38 @@ internal sealed class LinuxHostSystemOperations : IDisposable
         }
     }
 
+    private void HydrateDisplayOverrideFromStoreUnsafe()
+    {
+        if (_displayOverrideActive && _originalDisplayOutput is not null && _originalDisplayMode is not null)
+            return;
+
+        var persisted = DisplayOverrideStateStore.TryLoad(_displayStatePath);
+        if (persisted is null || !persisted.IsValid)
+            return;
+
+        if (!LinuxXrandrParser.TryValidateOutputName(persisted.OutputName, out var safeOutput))
+            return;
+
+        _displayOverrideActive = true;
+        _originalDisplayOutput = safeOutput;
+        _originalDisplayMode = persisted.ToDisplayModeInfo();
+        _originalExactRefreshRate = LinuxXrandrParser.TryValidateExactRefreshRate(persisted.ExactRefreshRate, out var safeExactRate)
+            ? safeExactRate
+            : null;
+    }
+
     private async Task<AgentDisplayStateDto> GetLocalDisplayStateAsync(CancellationToken ct)
     {
-        var session = LinuxDesktopSessionInfo.DetectCurrent();
-        if (session.DisplayServer == LinuxDisplayServer.X11 && session.HasXrandr)
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
-            if (parsed.PrimaryOutput is not null && parsed.CurrentMode is not null)
+            HydrateDisplayOverrideFromStoreUnsafe();
+
+            var session = LinuxDesktopSessionInfo.DetectCurrent();
+            if (session.DisplayServer == LinuxDisplayServer.X11 && session.HasXrandr)
             {
-                lock (_displayLock)
+                var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
+                if (parsed.PrimaryOutput is not null && parsed.CurrentMode is not null)
                 {
                     return new AgentDisplayStateDto(
                         parsed.CurrentMode,
@@ -1006,142 +1064,165 @@ internal sealed class LinuxHostSystemOperations : IDisposable
                         _originalDisplayMode);
                 }
             }
-        }
 
-        lock (_displayLock)
-        {
             return new AgentDisplayStateDto(
                 new DisplayModeInfo(1920, 1080, 60),
                 [],
                 _displayOverrideActive,
                 _originalDisplayMode);
         }
+        finally
+        {
+            _displayOpLock.Release();
+        }
     }
 
     private async Task<AgentDisplayApplyResultDto> ApplyLocalDisplayModeAsync(AgentDisplayApplyRequestDto req, CancellationToken ct)
     {
-        var session = LinuxDesktopSessionInfo.DetectCurrent();
-        if (session.DisplayServer == LinuxDisplayServer.Wayland)
-        {
-            return new AgentDisplayApplyResultDto(
-                Ok: true,
-                Changed: false,
-                Error: "WAYLAND_DISPLAY_UNSUPPORTED",
-                Message: "当前为 Wayland 桌面会话，暂不支持远程自动切换显示器分辨率（已安全跳过并保持原分辨率；如需自适应分辨率请在登录界面切换为 Ubuntu on Xorg）。");
-        }
-
-        if (session.DisplayServer != LinuxDisplayServer.X11 || !session.HasXrandr)
-        {
-            return new AgentDisplayApplyResultDto(
-                Ok: true,
-                Changed: false,
-                Error: "XRANDR_UNAVAILABLE",
-                Message: "当前无可用 X11 显示器输出（未检测到 X11 会话或 xrandr 工具），已安全跳过分辨率调整。");
-        }
-
-        var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
-        if (parsed.PrimaryOutput is null || parsed.CurrentMode is null)
-        {
-            return new AgentDisplayApplyResultDto(
-                Ok: true,
-                Changed: false,
-                Error: "NO_CONNECTED_OUTPUT",
-                Message: "未检测到已连接的 X11 显示器输出，已安全跳过分辨率调整。");
-        }
-
-        var currentInfo = parsed.CurrentMode;
-        var selected = DisplayResolutionPlanner.SelectBestMode(
-            req.Width,
-            req.Height,
-            req.RefreshRate,
-            currentInfo,
-            parsed.SupportedModes);
-
-        if (selected == currentInfo)
-        {
-            DisplayModeInfo? orig;
-            lock (_displayLock)
-                orig = _originalDisplayMode;
-
-            return new AgentDisplayApplyResultDto(
-                Ok: true,
-                Changed: false,
-                Applied: currentInfo,
-                Original: orig,
-                Message: "当前显示器分辨率已处于最佳匹配状态。");
-        }
-
-        string[] applyArgs;
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            applyArgs = LinuxXrandrParser.BuildXrandrApplyArguments(
-                parsed.PrimaryOutput,
-                selected.Width,
-                selected.Height,
-                selected.RefreshRate);
-        }
-        catch (ArgumentException ex)
-        {
-            return new AgentDisplayApplyResultDto(
-                Ok: false,
-                Changed: false,
-                Applied: currentInfo,
-                Error: "INVALID_DISPLAY_MODE",
-                Message: ex.Message);
-        }
+            HydrateDisplayOverrideFromStoreUnsafe();
 
-        var wasOverriding = false;
-        lock (_displayLock)
-        {
-            wasOverriding = _displayOverrideActive;
+            var session = LinuxDesktopSessionInfo.DetectCurrent();
+            if (session.DisplayServer == LinuxDisplayServer.Wayland)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "WAYLAND_DISPLAY_UNSUPPORTED",
+                    Message: "当前为 Wayland 桌面会话，暂不支持远程自动切换显示器分辨率（已安全跳过并保持原分辨率；如需自适应分辨率请在登录界面切换为 Ubuntu on Xorg）。");
+            }
+
+            if (session.DisplayServer != LinuxDisplayServer.X11 || !session.HasXrandr)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "XRANDR_UNAVAILABLE",
+                    Message: "当前无可用 X11 显示器输出（未检测到 X11 会话或 xrandr 工具），已安全跳过分辨率调整。");
+            }
+
+            var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
+            if (parsed.PrimaryOutput is null || parsed.CurrentMode is null)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "NO_CONNECTED_OUTPUT",
+                    Message: "未检测到已连接的 X11 显示器输出，已安全跳过分辨率调整。");
+            }
+
+            var currentInfo = parsed.CurrentMode;
+            var selected = DisplayResolutionPlanner.SelectBestMode(
+                req.Width,
+                req.Height,
+                req.RefreshRate,
+                currentInfo,
+                parsed.SupportedModes);
+
+            if (selected == currentInfo)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Applied: currentInfo,
+                    Original: _originalDisplayMode,
+                    Message: "当前显示器分辨率已处于最佳匹配状态。");
+            }
+
+            string[] applyArgs;
+            try
+            {
+                applyArgs = LinuxXrandrParser.BuildXrandrApplyArguments(
+                    parsed.PrimaryOutput,
+                    selected.Width,
+                    selected.Height,
+                    selected.RefreshRate);
+            }
+            catch (ArgumentException ex)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: false,
+                    Changed: false,
+                    Applied: currentInfo,
+                    Error: "INVALID_DISPLAY_MODE",
+                    Message: ex.Message);
+            }
+
+            var ok = await TryRunExitCodeAsync("xrandr", applyArgs, ct).ConfigureAwait(false);
+            if (!ok)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Applied: currentInfo,
+                    Original: _originalDisplayMode,
+                    Error: "XRANDR_APPLY_FAILED",
+                    Message: $"xrandr 切换分辨率 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz 失败，已保持原分辨率。");
+            }
+
             if (!_displayOverrideActive)
             {
-                _originalDisplayOutput = parsed.PrimaryOutput;
-                _originalDisplayMode = currentInfo;
-            }
-        }
+                var snapshot = new DisplayOverrideSnapshot(
+                    Width: currentInfo.Width,
+                    Height: currentInfo.Height,
+                    RefreshRate: currentInfo.RefreshRate,
+                    ExactRefreshRate: parsed.CurrentExactRefreshRate,
+                    OutputName: parsed.PrimaryOutput,
+                    SessionId: req.SessionId);
 
-        var ok = await TryRunExitCodeAsync("xrandr", applyArgs, ct).ConfigureAwait(false);
-        if (!ok)
-        {
-            lock (_displayLock)
-            {
-                if (!wasOverriding)
+                try
                 {
-                    _originalDisplayOutput = null;
-                    _originalDisplayMode = null;
+                    if (!DisplayOverrideStateStore.SaveIfAbsent(_displayStatePath, snapshot))
+                    {
+                        var existing = DisplayOverrideStateStore.TryLoad(_displayStatePath);
+                        if (existing is { IsValid: true } &&
+                            LinuxXrandrParser.TryValidateOutputName(existing.OutputName, out var existingOutput))
+                        {
+                            _originalDisplayOutput = existingOutput;
+                            _originalDisplayMode = existing.ToDisplayModeInfo();
+                            _originalExactRefreshRate = LinuxXrandrParser.TryValidateExactRefreshRate(existing.ExactRefreshRate, out var existingRate)
+                                ? existingRate
+                                : null;
+                            _displayOverrideActive = true;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger?.Invoke($"Failed to persist display override snapshot: {ex.Message}");
+                }
+
+                if (!_displayOverrideActive)
+                {
+                    _originalDisplayOutput = parsed.PrimaryOutput;
+                    _originalDisplayMode = currentInfo;
+                    _originalExactRefreshRate = parsed.CurrentExactRefreshRate;
+                    _displayOverrideActive = true;
                 }
             }
 
             return new AgentDisplayApplyResultDto(
                 Ok: true,
-                Changed: false,
-                Applied: currentInfo,
-                Error: "XRANDR_APPLY_FAILED",
-                Message: $"xrandr 切换分辨率 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz 失败，已保持原分辨率。");
+                Changed: true,
+                Applied: selected,
+                Original: _originalDisplayMode,
+                Message: $"已自动适配远程分辨率至 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz");
         }
-
-        DisplayModeInfo? originalSnapshot;
-        lock (_displayLock)
+        finally
         {
-            _displayOverrideActive = true;
-            originalSnapshot = _originalDisplayMode;
+            _displayOpLock.Release();
         }
-
-        return new AgentDisplayApplyResultDto(
-            Ok: true,
-            Changed: true,
-            Applied: selected,
-            Original: originalSnapshot,
-            Message: $"已自动适配远程分辨率至 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz");
     }
 
     private async Task<AgentDisplayApplyResultDto> RestoreLocalDisplayModeAsync(CancellationToken ct)
     {
-        string? output;
-        DisplayModeInfo? origMode;
-        lock (_displayLock)
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
+            HydrateDisplayOverrideFromStoreUnsafe();
+
             if (!_displayOverrideActive || _originalDisplayOutput is null || _originalDisplayMode is null)
             {
                 return new AgentDisplayApplyResultDto(
@@ -1150,29 +1231,35 @@ internal sealed class LinuxHostSystemOperations : IDisposable
                     Message: "显示器未处于临时适配状态，无需恢复。");
             }
 
-            output = _originalDisplayOutput;
-            origMode = _originalDisplayMode;
-        }
+            var output = _originalDisplayOutput;
+            var origMode = _originalDisplayMode;
+            var rateForRestore = LinuxXrandrParser.TryValidateExactRefreshRate(_originalExactRefreshRate, out var validExact)
+                ? validExact
+                : origMode.RefreshRate.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-        try
-        {
-            var args = LinuxXrandrParser.BuildXrandrApplyArguments(output, origMode.Width, origMode.Height, origMode.RefreshRate);
-            var ok = await TryRunExitCodeAsync("xrandr", args, ct).ConfigureAwait(false);
-            if (ok)
+            var restoreChain = LinuxXrandrParser.BuildRestoreArgumentChain(
+                output,
+                origMode.Width,
+                origMode.Height,
+                rateForRestore);
+
+            foreach (var args in restoreChain)
             {
-                lock (_displayLock)
+                if (await TryRunExitCodeAsync("xrandr", args, ct).ConfigureAwait(false))
                 {
+                    DisplayOverrideStateStore.Clear(_displayStatePath);
                     _displayOverrideActive = false;
                     _originalDisplayOutput = null;
                     _originalDisplayMode = null;
-                }
+                    _originalExactRefreshRate = null;
 
-                return new AgentDisplayApplyResultDto(
-                    Ok: true,
-                    Changed: true,
-                    Applied: origMode,
-                    Original: origMode,
-                    Message: $"已恢复原分辨率 {origMode.Width}×{origMode.Height} @ {origMode.RefreshRate}Hz");
+                    return new AgentDisplayApplyResultDto(
+                        Ok: true,
+                        Changed: true,
+                        Applied: origMode,
+                        Original: origMode,
+                        Message: $"已恢复原分辨率 {origMode.Width}×{origMode.Height} @ {origMode.RefreshRate}Hz");
+                }
             }
 
             return new AgentDisplayApplyResultDto(
@@ -1188,6 +1275,10 @@ internal sealed class LinuxHostSystemOperations : IDisposable
                 Changed: false,
                 Error: "DISPLAY_RESTORE_FAILED",
                 Message: $"恢复原分辨率异常：{ex.Message}");
+        }
+        finally
+        {
+            _displayOpLock.Release();
         }
     }
 
@@ -1262,7 +1353,10 @@ internal sealed class LinuxHostSystemOperations : IDisposable
         }
     }
 
-    private async Task<SessionBridgeResponse> SendToSessionBridgeAsync(SessionBridgeRequest request, CancellationToken ct)
+    private async Task<SessionBridgeResponse> SendToSessionBridgeAsync(
+        SessionBridgeRequest request,
+        CancellationToken ct,
+        bool allowSpawn = true)
     {
         var candidates = LinuxUserSessionDiscovery.DiscoverBridgeSocketCandidates(_sessionBridgeSocketOverride);
         foreach (var socketPath in candidates)
@@ -1272,7 +1366,7 @@ internal sealed class LinuxHostSystemOperations : IDisposable
                 return first;
         }
 
-        if (_isSystemService && string.IsNullOrWhiteSpace(_sessionBridgeSocketOverride))
+        if (allowSpawn && _isSystemService && string.IsNullOrWhiteSpace(_sessionBridgeSocketOverride))
         {
             var launchedSocket = await EnsureSessionBridgeLaunchedAsync(ct).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(launchedSocket))

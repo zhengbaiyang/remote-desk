@@ -6,7 +6,8 @@ namespace RemoteDesk;
 internal sealed record XrandrParseResult(
     string? PrimaryOutput,
     DisplayModeInfo? CurrentMode,
-    DisplayModeInfo[] SupportedModes);
+    DisplayModeInfo[] SupportedModes,
+    string? CurrentExactRefreshRate = null);
 
 internal static partial class LinuxXrandrParser
 {
@@ -23,6 +24,9 @@ internal static partial class LinuxXrandrParser
     [GeneratedRegex(@"^(\d+(?:\.\d+)?)", RegexOptions.CultureInvariant)]
     private static partial Regex RateNumberRegex();
 
+    [GeneratedRegex(@"^\d+(?:\.\d+)?$", RegexOptions.CultureInvariant)]
+    private static partial Regex ExactRefreshRateRegex();
+
     /// <summary>
     /// Parses <c>xrandr --query</c> stdout into the primary (or first connected) output name,
     /// its active mode, and a deduplicated list of supported modes sorted by pixel area descending
@@ -35,16 +39,19 @@ internal static partial class LinuxXrandrParser
 
         string? primaryName = null;
         DisplayModeInfo? primaryCurrent = null;
+        string? primaryCurrentExactRate = null;
         List<DisplayModeInfo>? primaryModes = null;
 
         string? firstConnectedName = null;
         DisplayModeInfo? firstCurrent = null;
+        string? firstCurrentExactRate = null;
         List<DisplayModeInfo>? firstModes = null;
 
         string? activeSectionOutput = null;
         var activeSectionIsPrimary = false;
         DisplayModeInfo? activeSectionHeaderFallback = null;
         DisplayModeInfo? activeSectionCurrent = null;
+        string? activeSectionCurrentExactRate = null;
         var activeSectionModes = new List<DisplayModeInfo>();
 
         void CommitSection()
@@ -53,16 +60,19 @@ internal static partial class LinuxXrandrParser
                 return;
 
             var effectiveCurrent = activeSectionCurrent ?? activeSectionHeaderFallback;
+            var effectiveExactRate = activeSectionCurrent is not null ? activeSectionCurrentExactRate : null;
             if (activeSectionIsPrimary && primaryName is null)
             {
                 primaryName = activeSectionOutput;
                 primaryCurrent = effectiveCurrent;
+                primaryCurrentExactRate = effectiveExactRate;
                 primaryModes = activeSectionModes;
             }
             if (firstConnectedName is null)
             {
                 firstConnectedName = activeSectionOutput;
                 firstCurrent = effectiveCurrent;
+                firstCurrentExactRate = effectiveExactRate;
                 firstModes = activeSectionModes;
             }
         }
@@ -83,6 +93,7 @@ internal static partial class LinuxXrandrParser
                 activeSectionIsPrimary = false;
                 activeSectionHeaderFallback = null;
                 activeSectionCurrent = null;
+                activeSectionCurrentExactRate = null;
                 activeSectionModes = [];
 
                 var match = ConnectedOutputHeaderRegex().Match(rawLine);
@@ -109,13 +120,14 @@ internal static partial class LinuxXrandrParser
             if (activeSectionOutput is null)
                 continue;
 
-            ParseModeLine(rawLine, activeSectionModes, ref activeSectionCurrent);
+            ParseModeLine(rawLine, activeSectionModes, ref activeSectionCurrent, ref activeSectionCurrentExactRate);
         }
 
         CommitSection();
 
         var chosenOutput = primaryName ?? firstConnectedName;
         var chosenCurrent = primaryName is not null ? primaryCurrent : firstCurrent;
+        var chosenExactRate = primaryName is not null ? primaryCurrentExactRate : firstCurrentExactRate;
         var chosenModes = primaryName is not null ? primaryModes : firstModes;
 
         if (chosenOutput is null)
@@ -123,9 +135,12 @@ internal static partial class LinuxXrandrParser
 
         var deduplicated = DeduplicateAndSortModes(chosenModes ?? []);
         if (chosenCurrent is null && deduplicated.Length > 0)
+        {
             chosenCurrent = deduplicated[0];
+            chosenExactRate = null;
+        }
 
-        return new XrandrParseResult(chosenOutput, chosenCurrent, deduplicated);
+        return new XrandrParseResult(chosenOutput, chosenCurrent, deduplicated, chosenExactRate);
     }
 
     public static string ValidateOutputName(string? output)
@@ -156,6 +171,29 @@ internal static partial class LinuxXrandrParser
         return true;
     }
 
+    public static bool TryValidateExactRefreshRate(string? exactRefreshRate, out string normalized)
+    {
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(exactRefreshRate))
+            return false;
+
+        var trimmed = exactRefreshRate.Trim();
+        if (trimmed.Length > 16 || !ExactRefreshRateRegex().IsMatch(trimmed))
+            return false;
+
+        if (!double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ||
+            double.IsNaN(parsed) ||
+            double.IsInfinity(parsed) ||
+            parsed <= 0 ||
+            parsed > MaxRefreshRate)
+        {
+            return false;
+        }
+
+        normalized = trimmed;
+        return true;
+    }
+
     /// <summary>
     /// Builds safe argument tokens for <c>xrandr</c> without shell interpolation.
     /// </summary>
@@ -180,10 +218,42 @@ internal static partial class LinuxXrandrParser
         ];
     }
 
+    /// <summary>
+    /// Builds an ordered fallback sequence of safe <c>xrandr</c> argument lists for restoring a display mode:
+    /// 1) exact mode + exact fractional refresh rate (when <paramref name="exactRefreshRate"/> passes strict validation),
+    /// 2) exact mode without <c>--rate</c>,
+    /// 3) output <c>--preferred</c> mode.
+    /// </summary>
+    public static IReadOnlyList<string[]> BuildRestoreArgumentChain(
+        string outputName,
+        int width,
+        int height,
+        string? exactRefreshRate)
+    {
+        var safeOutput = ValidateOutputName(outputName);
+        if (width <= 0 || width > MaxDimension)
+            throw new ArgumentOutOfRangeException(nameof(width), "分辨率宽度必须为正整数。");
+        if (height <= 0 || height > MaxDimension)
+            throw new ArgumentOutOfRangeException(nameof(height), "分辨率高度必须为正整数。");
+
+        var modeToken = $"{width.ToString(CultureInfo.InvariantCulture)}x{height.ToString(CultureInfo.InvariantCulture)}";
+        var chain = new List<string[]>(3);
+
+        if (TryValidateExactRefreshRate(exactRefreshRate, out var safeRate))
+        {
+            chain.Add(["--output", safeOutput, "--mode", modeToken, "--rate", safeRate]);
+        }
+
+        chain.Add(["--output", safeOutput, "--mode", modeToken]);
+        chain.Add(["--output", safeOutput, "--preferred"]);
+        return chain;
+    }
+
     private static void ParseModeLine(
         string rawLine,
         List<DisplayModeInfo> modes,
-        ref DisplayModeInfo? currentMode)
+        ref DisplayModeInfo? currentMode,
+        ref string? currentExactRefreshRate)
     {
         var tokens = rawLine.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (tokens.Length < 2)
@@ -210,7 +280,8 @@ internal static partial class LinuxXrandrParser
             if (!rateMatch.Success)
                 continue;
 
-            if (!double.TryParse(rateMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedRate))
+            var rawRateText = rateMatch.Groups[1].Value;
+            if (!double.TryParse(rawRateText, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedRate))
                 continue;
 
             var hz = (int)Math.Round(parsedRate, MidpointRounding.AwayFromZero);
@@ -223,7 +294,12 @@ internal static partial class LinuxXrandrParser
             var isCurrent = token.Contains('*', StringComparison.Ordinal) ||
                             (i + 1 < tokens.Length && tokens[i + 1].Contains('*', StringComparison.Ordinal));
             if (isCurrent)
+            {
                 currentMode = info;
+                currentExactRefreshRate = TryValidateExactRefreshRate(rawRateText, out var safeExactRate)
+                    ? safeExactRate
+                    : null;
+            }
         }
     }
 

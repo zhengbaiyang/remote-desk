@@ -281,6 +281,7 @@
             <StackPanel Spacing="12" HorizontalAlignment="Center">
                 <TextBlock x:Name="StatusCardTitle" Text="正在连接…" Foreground="#F5F5F7" FontSize="17" FontWeight="Bold" HorizontalAlignment="Center" TextWrapping="Wrap" />
                 <TextBlock x:Name="StatusCardDetail" Text="" Foreground="#98989D" FontSize="12.5" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+                <Button x:Name="CancelConnectButton" Classes="capsule-btn" Content="取消连接" HorizontalAlignment="Center" IsVisible="False" Click="CancelConnectClicked" />
                 <StackPanel x:Name="StatusCardActions" Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" IsVisible="False">
                     <Button Classes="primary" Content="重试连接" Click="RetryConnectClicked" />
                     <Button Classes="capsule-btn" Content="关闭窗口" Click="DisconnectBtnClicked" />

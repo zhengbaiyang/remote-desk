@@ -2,6 +2,9 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,8 +21,10 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
 
     private static readonly JsonSerializerOptions IpcJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(25);
+    private static readonly TimeSpan SessionWatchdogInterval = TimeSpan.FromSeconds(5);
 
     private readonly SemaphoreSlim _configLock = new(1, 1);
+    private readonly SemaphoreSlim _hostCleanupLock = new(1, 1);
     private readonly SyncApiClient _syncClient = new();
     private readonly bool _isSystemService;
     private readonly string _ipcSocketPath;
@@ -35,6 +40,7 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _ipcLoopTask;
     private Task? _checkinLoopTask;
+    private Task? _watchdogLoopTask;
     private string? _lastAppliedEasyTierFingerprint;
     private DateTimeOffset _lastSunshineStartUtc = DateTimeOffset.MinValue;
     private int _sunshineConsecutiveRestarts;
@@ -89,6 +95,7 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
 
         _ = Task.Run(() => EnsureSunshineCredentialsVerifiedAsync(_cts.Token), _cts.Token);
         _checkinLoopTask = Task.Run(() => RunHeartbeatLoopAsync(_cts.Token), _cts.Token);
+        _watchdogLoopTask = Task.Run(() => RunSessionWatchdogLoopAsync(_cts.Token), _cts.Token);
     }
 
     public async Task StopAsync()
@@ -111,6 +118,7 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
         var tasks = new List<Task>();
         if (_ipcLoopTask is not null) tasks.Add(_ipcLoopTask);
         if (_checkinLoopTask is not null) tasks.Add(_checkinLoopTask);
+        if (_watchdogLoopTask is not null) tasks.Add(_watchdogLoopTask);
         if (tasks.Count > 0)
         {
             try
@@ -149,12 +157,17 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
         _hostOps.Dispose();
         _cts?.Dispose();
         _configLock.Dispose();
+        _hostCleanupLock.Dispose();
     }
 
     private void StartPeerServer()
     {
         _peerServer?.Dispose();
-        _peerServer = new AgentPeerServer(BuildPeerServerState, HandleRemotePairPinAsync, _hostOps.CreatePeerFeatureHandlers(), _sessionTracker);
+        var handlers = _hostOps.CreatePeerFeatureHandlers() with
+        {
+            OnSessionEndedAsync = (sessionId, ct) => RunHostSessionEndedCleanupAsync($"session-release:{sessionId}", ct),
+        };
+        _peerServer = new AgentPeerServer(BuildPeerServerState, HandleRemotePairPinAsync, handlers, _sessionTracker);
         try
         {
             var port = _peerPortOverride ?? (_config.AgentPort > 0 ? _config.AgentPort : AgentIpcConstants.DefaultAgentPort);
@@ -501,7 +514,7 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
                     _configLock.Release();
                 }
             }
-            case "set_controlling_state":
+            case AgentIpcConstants.CommandSetControllingState:
             {
                 AgentSetControllingStatePayload? payload;
                 try
@@ -517,7 +530,18 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
                 if (payload is null)
                     return new AgentIpcResponse(false, null, "缺少状态载荷。");
 
-                _sessionTracker.SetControllingOther(payload.IsControlling);
+                _sessionTracker.SetControllingOther(
+                    payload.IsControlling,
+                    ownerPid: payload.OwnerPid,
+                    leaseTtlSeconds: payload.LeaseTtlSeconds,
+                    sessionId: payload.SessionId);
+                return new AgentIpcResponse(true);
+            }
+            case AgentIpcConstants.CommandResetSessionLocks:
+            {
+                Log("Received reset_session_locks command via IPC.");
+                _sessionTracker.ForceResetAll();
+                await RunHostSessionEndedCleanupAsync("ipc-reset-session-locks", ct).ConfigureAwait(false);
                 return new AgentIpcResponse(true);
             }
             case "stop_self":
@@ -1079,6 +1103,125 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
             SecurityPinRequired: cfg.SecurityPinRequired,
             LastCheckinUtc: _lastCheckinUtc,
             LastError: _lastError);
+    }
+
+    private async Task RunSessionWatchdogLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(SessionWatchdogInterval, ct).ConfigureAwait(false);
+                var expiredSessionId = _sessionTracker.PruneExpiredIncoming();
+                if (!string.IsNullOrEmpty(expiredSessionId))
+                {
+                    Log($"Incoming session lease '{expiredSessionId}' expired; running unified host cleanup.");
+                    await RunHostSessionEndedCleanupAsync($"lease-expired:{expiredSessionId}", ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log($"Session watchdog error: {ex.Message}");
+            }
+        }
+    }
+
+    private async Task RunHostSessionEndedCleanupAsync(string reason, CancellationToken ct)
+    {
+        if (_disposed)
+            return;
+
+        using var cleanupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cleanupCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        var acquired = false;
+        try
+        {
+            await _hostCleanupLock.WaitAsync(cleanupCts.Token).ConfigureAwait(false);
+            acquired = true;
+
+            try
+            {
+                var dispRes = await _hostOps.RestoreDisplayModeAsync(cleanupCts.Token).ConfigureAwait(false);
+                if (dispRes.Changed || !dispRes.Ok)
+                    Log($"Host cleanup ({reason}) display restore: ok={dispRes.Ok}, changed={dispRes.Changed}, msg={dispRes.Message}");
+            }
+            catch (Exception ex)
+            {
+                Log($"Host cleanup ({reason}) display restore warning: {ex.Message}");
+            }
+
+            try
+            {
+                await TryCancelOrphanedSunshineStreamAsync(cleanupCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"Host cleanup ({reason}) Sunshine close warning: {ex.Message}");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _hostCleanupLock.Release(); } catch { }
+            }
+        }
+    }
+
+    private async Task TryCancelOrphanedSunshineStreamAsync(CancellationToken ct)
+    {
+        var cfg = _config;
+        if (!SecretProtector.TryUnprotect(cfg.ProtectedSunshineAdminPassword, out var password) ||
+            string.IsNullOrEmpty(password))
+        {
+            return;
+        }
+
+        var username = string.IsNullOrWhiteSpace(cfg.SunshineAdminUser)
+            ? SunshineManager.DefaultAdminUser
+            : cfg.SunshineAdminUser;
+
+        var baseUri = new Uri($"https://127.0.0.1:{SunshineManager.DefaultControlPort}");
+        using var handler = new SocketsHttpHandler
+        {
+            UseProxy = false,
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                AllowTlsResume = false,
+                RemoteCertificateValidationCallback = (sender, _, _, _) =>
+                    sender is SslStream ssl &&
+                    (string.Equals(ssl.TargetHostName, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(ssl.TargetHostName, "localhost", StringComparison.OrdinalIgnoreCase)),
+            },
+        };
+        using var client = new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = TimeSpan.FromSeconds(3),
+        };
+
+        var csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct)
+            .ConfigureAwait(false);
+        var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+        if (!string.IsNullOrWhiteSpace(csrfToken))
+            request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
+        request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+
+        using var response = await client.SendAsync(request, ct).ConfigureAwait(false);
+        Log($"Sunshine /api/apps/close returned HTTP {(int)response.StatusCode}.");
     }
 
     private async Task RunHeartbeatLoopAsync(CancellationToken ct)

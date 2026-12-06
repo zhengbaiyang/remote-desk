@@ -1,6 +1,10 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Text;
 using System.Text.Json;
 using Avalonia.Controls;
@@ -18,10 +22,22 @@ internal sealed class LinuxLocalPeerHost : IDisposable
         WriteIndented = true,
     };
 
+    private static readonly TimeSpan WatchdogInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan XrandrCommandTimeout = TimeSpan.FromSeconds(3);
+    private const string PrivacyUnsupportedError = "LINUX_PRIVACY_UNSUPPORTED";
+    private const string PrivacyUnsupportedMessage =
+        "Ubuntu 桌面暂不支持硬件级防窥黑屏（Linux X11/Wayland 缺少类似 Windows WDA_EXCLUDEFROMCAPTURE 的硬件排除捕获接口），为防止远控画面变黑已安全跳过。";
+
     private readonly SemaphoreSlim _provisionLock = new(1, 1);
+    private readonly SemaphoreSlim _displayOpLock = new(1, 1);
+    private readonly SemaphoreSlim _hostCleanupLock = new(1, 1);
     private readonly PeerSessionLeaseTracker _sessionTracker = new();
+    private readonly string _displayStatePath =
+        DisplayOverrideStateStore.GetDefaultStatePath(AgentIpcConstants.GetLinuxUserDataDirectory());
 
     private AgentPeerServer? _server;
+    private CancellationTokenSource? _watchdogCts;
+    private Task? _watchdogTask;
     private bool _hostModeEnabled;
     private string _deviceKey = "";
     private string _deviceName = Environment.MachineName;
@@ -31,9 +47,31 @@ internal sealed class LinuxLocalPeerHost : IDisposable
     private string? _securityPinSalt;
     private string? _securityPinHash;
 
+    private bool _displayOverrideActive;
+    private string? _originalDisplayOutput;
+    private DisplayModeInfo? _originalDisplayMode;
+    private string? _originalExactRefreshRate;
+    private bool _disposed;
+
+    public LinuxLocalPeerHost()
+    {
+        HydrateDisplayOverrideFromStoreUnsafe();
+    }
+
     public bool IsListening => _server is not null;
 
-    public void SetControllingState(bool isControlling) => _sessionTracker.SetControllingOther(isControlling);
+    public void SetControllingState(
+        bool isControlling,
+        int? ownerPid = null,
+        long? leaseTtlSeconds = null,
+        string? sessionId = null) =>
+        _sessionTracker.SetControllingOther(isControlling, ownerPid, leaseTtlSeconds, sessionId);
+
+    public async Task ForceResetLocksAsync(CancellationToken ct = default)
+    {
+        _sessionTracker.ForceResetAll();
+        await RunHostSessionEndedCleanupAsync("manual-reset", ct).ConfigureAwait(false);
+    }
 
     public void Reconcile(
         bool shouldRun,
@@ -62,11 +100,23 @@ internal sealed class LinuxLocalPeerHost : IDisposable
 
         if (_server is null)
         {
-            var server = new AgentPeerServer(BuildState, HandlePairPinAsync, new AgentPeerFeatureHandlers(), _sessionTracker);
+            var handlers = new AgentPeerFeatureHandlers(
+                GetDisplayStateAsync: GetLocalDisplayStateAsync,
+                ApplyDisplayModeAsync: ApplyLocalDisplayModeAsync,
+                RestoreDisplayModeAsync: RestoreLocalDisplayModeAsync,
+                SetPrivacyScreenAsync: (_, _) => Task.FromResult(new AgentPrivacyResultDto(
+                    Ok: false,
+                    Enabled: false,
+                    Error: PrivacyUnsupportedError,
+                    Message: PrivacyUnsupportedMessage)),
+                OnSessionEndedAsync: (sessionId, ct) => RunHostSessionEndedCleanupAsync($"session-release:{sessionId}", ct));
+
+            var server = new AgentPeerServer(BuildState, HandlePairPinAsync, handlers, _sessionTracker);
             try
             {
                 server.Start(IPAddress.Any, AgentIpcConstants.DefaultAgentPort);
                 _server = server;
+                StartWatchdog();
             }
             catch
             {
@@ -77,15 +127,453 @@ internal sealed class LinuxLocalPeerHost : IDisposable
 
     public void Stop()
     {
+        StopWatchdog();
+
         var server = _server;
         _server = null;
         server?.Dispose();
+
+        try
+        {
+            Task.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
+                await RestoreLocalDisplayModeAsync(cts.Token).ConfigureAwait(false);
+            }).Wait(TimeSpan.FromMilliseconds(2200));
+        }
+        catch
+        {
+        }
     }
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
         Stop();
         _provisionLock.Dispose();
+        _displayOpLock.Dispose();
+        _hostCleanupLock.Dispose();
+    }
+
+    private void StartWatchdog()
+    {
+        StopWatchdog();
+        _watchdogCts = new CancellationTokenSource();
+        var ct = _watchdogCts.Token;
+        _watchdogTask = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(WatchdogInterval, ct).ConfigureAwait(false);
+                    var expiredSessionId = _sessionTracker.PruneExpiredIncoming();
+                    if (!string.IsNullOrEmpty(expiredSessionId))
+                        await RunHostSessionEndedCleanupAsync($"lease-expired:{expiredSessionId}", ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                }
+            }
+        }, ct);
+    }
+
+    private void StopWatchdog()
+    {
+        var cts = _watchdogCts;
+        _watchdogCts = null;
+        try { cts?.Cancel(); } catch { }
+        try { cts?.Dispose(); } catch { }
+        _watchdogTask = null;
+    }
+
+    private async Task RunHostSessionEndedCleanupAsync(string reason, CancellationToken ct)
+    {
+        _ = reason;
+        if (_disposed)
+            return;
+
+        using var cleanupCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cleanupCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        var acquired = false;
+        try
+        {
+            await _hostCleanupLock.WaitAsync(cleanupCts.Token).ConfigureAwait(false);
+            acquired = true;
+
+            try
+            {
+                await RestoreLocalDisplayModeAsync(cleanupCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                await TryCancelOrphanedSunshineStreamAsync(cleanupCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _hostCleanupLock.Release(); } catch { }
+            }
+        }
+    }
+
+    private static async Task TryCancelOrphanedSunshineStreamAsync(CancellationToken ct)
+    {
+        var stored = LoadStoredCreds();
+        if (stored is null || string.IsNullOrEmpty(stored.Value.Password))
+            return;
+
+        var (username, password) = stored.Value;
+        var baseUri = new Uri($"https://127.0.0.1:{SunshineManager.DefaultControlPort}");
+        using var handler = new SocketsHttpHandler
+        {
+            UseProxy = false,
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                AllowTlsResume = false,
+                RemoteCertificateValidationCallback = (sender, _, _, _) =>
+                    sender is SslStream ssl &&
+                    (string.Equals(ssl.TargetHostName, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(ssl.TargetHostName, "localhost", StringComparison.OrdinalIgnoreCase)),
+            },
+        };
+        using var client = new HttpClient(handler, disposeHandler: false)
+        {
+            Timeout = TimeSpan.FromSeconds(3),
+        };
+
+        var csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct)
+            .ConfigureAwait(false);
+        var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+        if (!string.IsNullOrWhiteSpace(csrfToken))
+            request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
+        request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+
+        using var _ = await client.SendAsync(request, ct).ConfigureAwait(false);
+    }
+
+    private void HydrateDisplayOverrideFromStoreUnsafe()
+    {
+        if (_displayOverrideActive && _originalDisplayOutput is not null && _originalDisplayMode is not null)
+            return;
+
+        var persisted = DisplayOverrideStateStore.TryLoad(_displayStatePath);
+        if (persisted is null || !persisted.IsValid)
+            return;
+
+        if (!LinuxXrandrParser.TryValidateOutputName(persisted.OutputName, out var safeOutput))
+            return;
+
+        _displayOverrideActive = true;
+        _originalDisplayOutput = safeOutput;
+        _originalDisplayMode = persisted.ToDisplayModeInfo();
+        _originalExactRefreshRate = LinuxXrandrParser.TryValidateExactRefreshRate(persisted.ExactRefreshRate, out var safeRate)
+            ? safeRate
+            : null;
+    }
+
+    private async Task<AgentDisplayStateDto> GetLocalDisplayStateAsync(CancellationToken ct)
+    {
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            HydrateDisplayOverrideFromStoreUnsafe();
+
+            var session = LinuxDesktopSessionInfo.DetectCurrent();
+            if (session.DisplayServer == LinuxDisplayServer.X11 && session.HasXrandr)
+            {
+                var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
+                if (parsed.PrimaryOutput is not null && parsed.CurrentMode is not null)
+                    return new AgentDisplayStateDto(parsed.CurrentMode, parsed.SupportedModes, _displayOverrideActive, _originalDisplayMode);
+            }
+
+            return new AgentDisplayStateDto(new DisplayModeInfo(1920, 1080, 60), [], _displayOverrideActive, _originalDisplayMode);
+        }
+        finally
+        {
+            _displayOpLock.Release();
+        }
+    }
+
+    private async Task<AgentDisplayApplyResultDto> ApplyLocalDisplayModeAsync(AgentDisplayApplyRequestDto req, CancellationToken ct)
+    {
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            HydrateDisplayOverrideFromStoreUnsafe();
+
+            var session = LinuxDesktopSessionInfo.DetectCurrent();
+            if (session.DisplayServer == LinuxDisplayServer.Wayland)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "WAYLAND_DISPLAY_UNSUPPORTED",
+                    Message: "当前为 Wayland 桌面会话，暂不支持远程自动切换显示器分辨率（已安全跳过并保持原分辨率）。");
+            }
+
+            if (session.DisplayServer != LinuxDisplayServer.X11 || !session.HasXrandr)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "XRANDR_UNAVAILABLE",
+                    Message: "当前无可用 X11 显示器输出或 xrandr 工具，已安全跳过分辨率调整。");
+            }
+
+            var parsed = await QueryXrandrAsync(ct).ConfigureAwait(false);
+            if (parsed.PrimaryOutput is null || parsed.CurrentMode is null)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Error: "NO_CONNECTED_OUTPUT",
+                    Message: "未检测到已连接的 X11 显示器输出，已安全跳过分辨率调整。");
+            }
+
+            var currentInfo = parsed.CurrentMode;
+            var selected = DisplayResolutionPlanner.SelectBestMode(
+                req.Width,
+                req.Height,
+                req.RefreshRate,
+                currentInfo,
+                parsed.SupportedModes);
+
+            if (selected == currentInfo)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Applied: currentInfo,
+                    Original: _originalDisplayMode,
+                    Message: "当前显示器分辨率已处于最佳匹配状态。");
+            }
+
+            string[] applyArgs;
+            try
+            {
+                applyArgs = LinuxXrandrParser.BuildXrandrApplyArguments(
+                    parsed.PrimaryOutput,
+                    selected.Width,
+                    selected.Height,
+                    selected.RefreshRate);
+            }
+            catch (ArgumentException ex)
+            {
+                return new AgentDisplayApplyResultDto(false, false, Applied: currentInfo, Error: "INVALID_DISPLAY_MODE", Message: ex.Message);
+            }
+
+            var ok = await TryRunXrandrAsync(applyArgs, ct).ConfigureAwait(false);
+            if (!ok)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Applied: currentInfo,
+                    Original: _originalDisplayMode,
+                    Error: "XRANDR_APPLY_FAILED",
+                    Message: $"xrandr 切换分辨率 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz 失败，已保持原分辨率。");
+            }
+
+            if (!_displayOverrideActive)
+            {
+                var snapshot = new DisplayOverrideSnapshot(
+                    Width: currentInfo.Width,
+                    Height: currentInfo.Height,
+                    RefreshRate: currentInfo.RefreshRate,
+                    ExactRefreshRate: parsed.CurrentExactRefreshRate,
+                    OutputName: parsed.PrimaryOutput,
+                    SessionId: req.SessionId);
+
+                try
+                {
+                    if (!DisplayOverrideStateStore.SaveIfAbsent(_displayStatePath, snapshot))
+                    {
+                        var existing = DisplayOverrideStateStore.TryLoad(_displayStatePath);
+                        if (existing is { IsValid: true } &&
+                            LinuxXrandrParser.TryValidateOutputName(existing.OutputName, out var existingOutput))
+                        {
+                            _originalDisplayOutput = existingOutput;
+                            _originalDisplayMode = existing.ToDisplayModeInfo();
+                            _originalExactRefreshRate = LinuxXrandrParser.TryValidateExactRefreshRate(existing.ExactRefreshRate, out var existingRate)
+                                ? existingRate
+                                : null;
+                            _displayOverrideActive = true;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                if (!_displayOverrideActive)
+                {
+                    _originalDisplayOutput = parsed.PrimaryOutput;
+                    _originalDisplayMode = currentInfo;
+                    _originalExactRefreshRate = parsed.CurrentExactRefreshRate;
+                    _displayOverrideActive = true;
+                }
+            }
+
+            return new AgentDisplayApplyResultDto(
+                Ok: true,
+                Changed: true,
+                Applied: selected,
+                Original: _originalDisplayMode,
+                Message: $"已自动适配远程分辨率至 {selected.Width}×{selected.Height} @ {selected.RefreshRate}Hz");
+        }
+        finally
+        {
+            _displayOpLock.Release();
+        }
+    }
+
+    private async Task<AgentDisplayApplyResultDto> RestoreLocalDisplayModeAsync(CancellationToken ct)
+    {
+        if (_disposed)
+            return new AgentDisplayApplyResultDto(Ok: true, Changed: false, Message: "宿主已停止。");
+
+        await _displayOpLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            HydrateDisplayOverrideFromStoreUnsafe();
+
+            if (!_displayOverrideActive || _originalDisplayOutput is null || _originalDisplayMode is null)
+            {
+                return new AgentDisplayApplyResultDto(
+                    Ok: true,
+                    Changed: false,
+                    Message: "显示器未处于临时适配状态，无需恢复。");
+            }
+
+            var output = _originalDisplayOutput;
+            var origMode = _originalDisplayMode;
+            var rateForRestore = LinuxXrandrParser.TryValidateExactRefreshRate(_originalExactRefreshRate, out var validExact)
+                ? validExact
+                : origMode.RefreshRate.ToString(CultureInfo.InvariantCulture);
+
+            var restoreChain = LinuxXrandrParser.BuildRestoreArgumentChain(
+                output,
+                origMode.Width,
+                origMode.Height,
+                rateForRestore);
+
+            foreach (var args in restoreChain)
+            {
+                if (await TryRunXrandrAsync(args, ct).ConfigureAwait(false))
+                {
+                    DisplayOverrideStateStore.Clear(_displayStatePath);
+                    _displayOverrideActive = false;
+                    _originalDisplayOutput = null;
+                    _originalDisplayMode = null;
+                    _originalExactRefreshRate = null;
+
+                    return new AgentDisplayApplyResultDto(
+                        Ok: true,
+                        Changed: true,
+                        Applied: origMode,
+                        Original: origMode,
+                        Message: $"已恢复原分辨率 {origMode.Width}×{origMode.Height} @ {origMode.RefreshRate}Hz");
+                }
+            }
+
+            return new AgentDisplayApplyResultDto(
+                Ok: false,
+                Changed: false,
+                Error: "XRANDR_RESTORE_FAILED",
+                Message: "xrandr 恢复原分辨率失败。");
+        }
+        catch (Exception ex)
+        {
+            return new AgentDisplayApplyResultDto(
+                Ok: false,
+                Changed: false,
+                Error: "DISPLAY_RESTORE_FAILED",
+                Message: $"恢复原分辨率异常：{ex.Message}");
+        }
+        finally
+        {
+            _displayOpLock.Release();
+        }
+    }
+
+    private static async Task<XrandrParseResult> QueryXrandrAsync(CancellationToken ct)
+    {
+        try
+        {
+            var si = new ProcessStartInfo("xrandr")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            si.ArgumentList.Add("--query");
+            using var proc = Process.Start(si);
+            if (proc is null)
+                return new XrandrParseResult(null, null, []);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(XrandrCommandTimeout);
+            var stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            return proc.ExitCode == 0 ? LinuxXrandrParser.Parse(stdout) : new XrandrParseResult(null, null, []);
+        }
+        catch
+        {
+            return new XrandrParseResult(null, null, []);
+        }
+    }
+
+    private static async Task<bool> TryRunXrandrAsync(string[] args, CancellationToken ct)
+    {
+        try
+        {
+            var si = new ProcessStartInfo("xrandr")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var arg in args)
+                si.ArgumentList.Add(arg);
+
+            using var proc = Process.Start(si);
+            if (proc is null)
+                return false;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(XrandrCommandTimeout);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public async Task<(bool Ok, string Message)> EnsureProvisionedAndStartedAsync(
@@ -372,6 +860,56 @@ public partial class MainWindow
     {
         RefreshHostAndNetworkInfo();
         ShowStatus("已刷新本机守护服务、Sunshine、网卡与 GPU 编码器状态。");
+    }
+
+    private async void ResetHostSessionLocksClicked(object? sender, RoutedEventArgs e)
+    {
+        ResetHostSessionLocksButton.IsEnabled = false;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            if (activeStreamWindows.Count == 0)
+            {
+                Volatile.Write(ref activeStreamCount, 0);
+                await UpdateLocalControllingStateAsync(isControlling: false, timeout: TimeSpan.FromSeconds(2));
+            }
+
+            var daemonResetOk = false;
+            if (isSystemdDaemonActive)
+            {
+                try
+                {
+                    daemonResetOk = await LinuxAgentIpcClient.TryResetSessionLocksAsync(cts.Token);
+                }
+                catch
+                {
+                }
+            }
+
+            if (localHostPeerHost is not null)
+            {
+                try
+                {
+                    await localHostPeerHost.ForceResetLocksAsync(cts.Token);
+                }
+                catch
+                {
+                }
+            }
+
+            await RefreshHostStatusAsync();
+            if (IsAccountLoggedIn())
+                _ = SafeBackgroundSyncTickAsync();
+
+            ShowStatus(isSystemdDaemonActive && !daemonResetOk
+                ? "已重置本地远控状态，但守护服务 IPC 暂未响应，请确认 remotedesk-agent 正在运行。"
+                : "已重置本机远控状态、清理残留会话锁并尝试恢复显示器分辨率。",
+                warning: isSystemdDaemonActive && !daemonResetOk);
+        }
+        finally
+        {
+            ResetHostSessionLocksButton.IsEnabled = true;
+        }
     }
 
     private async Task RefreshHostStatusAsync()

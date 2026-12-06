@@ -275,6 +275,89 @@ internal static class LinuxSupportChecks
             Throws<ArgumentOutOfRangeException>(() => LinuxXrandrParser.BuildXrandrApplyArguments("DP-2", 1920, 1080, 0));
         }),
 
+        ("LinuxXrandrParser preserves fractional refresh rates, rejects malformed rates, and builds 3-step restore chain", () =>
+        {
+            const string fixture5995 = """
+                Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+                HDMI-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 527mm x 296mm
+                   1920x1080     60.00 +  59.95*   50.00
+                   1280x720      60.00
+                """;
+            var parsed5995 = LinuxXrandrParser.Parse(fixture5995);
+            Equal("HDMI-1", parsed5995.PrimaryOutput);
+            Equal(new DisplayModeInfo(1920, 1080, 60), parsed5995.CurrentMode);
+            Equal("59.95", parsed5995.CurrentExactRefreshRate);
+
+            const string fixture14398 = """
+                Screen 0: minimum 320 x 200, current 2560 x 1440, maximum 16384 x 16384
+                DP-2 connected primary 2560x1440+0+0 (normal left inverted right x axis y axis) 597mm x 336mm
+                   2560x1440    143.98*+  60.00
+                """;
+            var parsed14398 = LinuxXrandrParser.Parse(fixture14398);
+            Equal("DP-2", parsed14398.PrimaryOutput);
+            Equal(new DisplayModeInfo(2560, 1440, 144), parsed14398.CurrentMode);
+            Equal("143.98", parsed14398.CurrentExactRefreshRate);
+
+            // Valid fractional & integer refresh rates pass strict regex validation.
+            Equal(true, LinuxXrandrParser.TryValidateExactRefreshRate("59.95", out var norm5995));
+            Equal("59.95", norm5995);
+            Equal(true, LinuxXrandrParser.TryValidateExactRefreshRate(" 143.98 ", out var norm14398));
+            Equal("143.98", norm14398);
+            Equal(true, LinuxXrandrParser.TryValidateExactRefreshRate("60", out var norm60));
+            Equal("60", norm60);
+
+            // Malformed, out-of-range, and command-injection strings must be rejected.
+            string?[] badRates =
+            [
+                null,
+                "",
+                "   ",
+                "0",
+                "0.00",
+                "-60",
+                "1000.01",
+                "60.1.2",
+                "60.",
+                ".95",
+                "59.95Hz",
+                "59.95;rm -rf /",
+                "59.95 && id",
+                "59.95\n--off",
+                "NaN",
+                "Infinity",
+            ];
+            foreach (var bad in badRates)
+                Equal(false, LinuxXrandrParser.TryValidateExactRefreshRate(bad, out _));
+
+            // 3-step fallback chain when exact fractional refresh rate is valid.
+            var chain14398 = LinuxXrandrParser.BuildRestoreArgumentChain("DP-2", 2560, 1440, "143.98");
+            Equal(3, chain14398.Count);
+            Equal("--output|DP-2|--mode|2560x1440|--rate|143.98", string.Join('|', chain14398[0]));
+            Equal("--output|DP-2|--mode|2560x1440", string.Join('|', chain14398[1]));
+            Equal("--output|DP-2|--preferred", string.Join('|', chain14398[2]));
+
+            var chain5995 = LinuxXrandrParser.BuildRestoreArgumentChain("HDMI-1", 1920, 1080, "59.95");
+            Equal(3, chain5995.Count);
+            Equal("--output|HDMI-1|--mode|1920x1080|--rate|59.95", string.Join('|', chain5995[0]));
+            Equal("--output|HDMI-1|--mode|1920x1080", string.Join('|', chain5995[1]));
+            Equal("--output|HDMI-1|--preferred", string.Join('|', chain5995[2]));
+
+            // Invalid/injected rate omits --rate step and safely falls back to 2-step chain.
+            var chainInjected = LinuxXrandrParser.BuildRestoreArgumentChain("DP-2", 2560, 1440, "59.95; rm -rf /");
+            Equal(2, chainInjected.Count);
+            Equal("--output|DP-2|--mode|2560x1440", string.Join('|', chainInjected[0]));
+            Equal("--output|DP-2|--preferred", string.Join('|', chainInjected[1]));
+
+            var chainNull = LinuxXrandrParser.BuildRestoreArgumentChain("DP-2", 2560, 1440, null);
+            Equal(2, chainNull.Count);
+            Equal("--output|DP-2|--mode|2560x1440", string.Join('|', chainNull[0]));
+            Equal("--output|DP-2|--preferred", string.Join('|', chainNull[1]));
+
+            Throws<ArgumentException>(() => LinuxXrandrParser.BuildRestoreArgumentChain("DP-2;id", 1920, 1080, "59.95"));
+            Throws<ArgumentOutOfRangeException>(() => LinuxXrandrParser.BuildRestoreArgumentChain("DP-2", 0, 1080, "59.95"));
+            Throws<ArgumentOutOfRangeException>(() => LinuxXrandrParser.BuildRestoreArgumentChain("DP-2", 1920, -1, "59.95"));
+        }),
+
         ("LinuxKeyMapper.TryMapKey maps A-Z, D0-D9, F1-F12, modifiers, navigation, and arrows", () =>
         {
             for (var i = 0; i < 26; i++)

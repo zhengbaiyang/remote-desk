@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../RemoteDesk.Core/RemoteDesk.Core.csproj" />
+    <Compile Include="../RemoteDesk.Agent.Linux/LinuxXrandrParser.cs" Link="Agent/LinuxXrandrParser.cs" />
   </ItemGroup>
 
   <ItemGroup>

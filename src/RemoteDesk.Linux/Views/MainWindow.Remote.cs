@@ -211,6 +211,8 @@ public partial class MainWindow
 {
     private readonly Dictionary<string, RemoteSessionWindow> activeStreamWindows = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> activeStreamDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim controllingStateIpcLock = new(1, 1);
+    private int activeStreamCount;
 
     private DeviceProfile? editingDevice;
     private DeviceListItem? pendingSecurityPinItem;
@@ -1140,6 +1142,24 @@ public partial class MainWindow
 
                     if (resolution.Succeeded && !string.IsNullOrWhiteSpace(resolution.ResolvedHost))
                     {
+                        if (resolution.PeerInfo is { } peerInfo)
+                        {
+                            if (!item.IsControlledByLocal && peerInfo.IsBeingControlled)
+                            {
+                                var holder = string.IsNullOrWhiteSpace(peerInfo.ControlledByName)
+                                    ? "其他设备"
+                                    : peerInfo.ControlledByName;
+                                ShowStatus($"目标设备「{synced.Name}」当前正被「{holder}」远控，暂不可连接。", warning: true);
+                                return;
+                            }
+
+                            if (peerInfo.IsControllingOther)
+                            {
+                                ShowStatus($"目标设备「{synced.Name}」当前正在远控其他设备，暂不可被远控。", warning: true);
+                                return;
+                            }
+                        }
+
                         targetHost = resolution.ResolvedHost;
                         if (resolution.UsedLanFallback)
                             ShowStatus($"虚拟内网暂不可达，已自动切换同网段直连 ({targetHost})…");
@@ -1270,10 +1290,51 @@ public partial class MainWindow
         (!string.IsNullOrWhiteSpace(hostAddress) && activeStreamWindows.ContainsKey(hostAddress)) ||
         (!string.IsNullOrWhiteSpace(deviceKey) && activeStreamDeviceKeys.Contains(deviceKey));
 
-    private void UpdateLocalControllingState(bool isControlling)
+    private void UpdateLocalControllingState(bool isControlling, string? sessionId = null) =>
+        _ = UpdateLocalControllingStateAsync(isControlling, sessionId);
+
+    private async Task UpdateLocalControllingStateAsync(
+        bool isControlling,
+        string? sessionId = null,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
-        localHostPeerHost?.SetControllingState(isControlling);
-        _ = LinuxAgentIpcClient.TrySetControllingStateAsync(isControlling);
+        using var linkedCts = timeout is { } t
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (linkedCts is not null && timeout is { } limit)
+            linkedCts.CancelAfter(limit);
+        var effectiveCt = linkedCts?.Token ?? cancellationToken;
+
+        var acquired = false;
+        try
+        {
+            await controllingStateIpcLock.WaitAsync(effectiveCt).ConfigureAwait(false);
+            acquired = true;
+
+            var effectiveControlling = isControlling && Volatile.Read(ref activeStreamCount) > 0;
+            var ownerPid = effectiveControlling ? Environment.ProcessId : (int?)null;
+            var leaseTtlSeconds = effectiveControlling ? 45L : (long?)null;
+            var effectiveSessionId = effectiveControlling ? sessionId : null;
+
+            localHostPeerHost?.SetControllingState(effectiveControlling, ownerPid, leaseTtlSeconds, effectiveSessionId);
+            await LinuxAgentIpcClient.TrySetControllingStateAsync(
+                effectiveControlling,
+                ownerPid: ownerPid,
+                leaseTtlSeconds: leaseTtlSeconds,
+                sessionId: effectiveSessionId,
+                cancellationToken: effectiveCt).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { controllingStateIpcLock.Release(); } catch { }
+            }
+        }
     }
 
     private RemoteSessionLockContext BuildSessionLockContext(SyncedDeviceInfo? synced)
@@ -1297,7 +1358,9 @@ public partial class MainWindow
                 syncedDevices = updated;
                 var selectedKey = SelectedListItem?.UniqueKey;
                 RefreshDevices(DeviceList.SelectedIndex, selectedKey, preserveTransientUi: true);
-            }));
+            }),
+            OnRenewLocalControllingLeaseAsync: (sessionId, ct) =>
+                UpdateLocalControllingStateAsync(isControlling: true, sessionId: sessionId, cancellationToken: ct));
     }
 
     private string ResolveLinkTypeHint(string targetHost, SyncedDeviceInfo? synced)
@@ -1373,7 +1436,8 @@ public partial class MainWindow
         activeStreamWindows[targetHost] = sessionWindow;
         if (!string.IsNullOrWhiteSpace(targetDeviceKey))
             activeStreamDeviceKeys.Add(targetDeviceKey);
-        UpdateLocalControllingState(isControlling: true);
+        Volatile.Write(ref activeStreamCount, activeStreamWindows.Count);
+        UpdateLocalControllingState(isControlling: true, sessionId: sessionWindow.SessionId);
         RefreshDevices(DeviceList.SelectedIndex, SelectedListItem?.UniqueKey, preserveTransientUi: true);
 
         sessionWindow.Closed += (_, _) =>
@@ -1381,7 +1445,10 @@ public partial class MainWindow
             activeStreamWindows.Remove(targetHost);
             if (!string.IsNullOrWhiteSpace(targetDeviceKey))
                 activeStreamDeviceKeys.Remove(targetDeviceKey);
-            UpdateLocalControllingState(isControlling: activeStreamWindows.Count > 0);
+            Volatile.Write(ref activeStreamCount, activeStreamWindows.Count);
+            UpdateLocalControllingState(
+                isControlling: activeStreamWindows.Count > 0,
+                sessionId: activeStreamWindows.Values.FirstOrDefault()?.SessionId);
             RefreshDevices(DeviceList.SelectedIndex, SelectedListItem?.UniqueKey, preserveTransientUi: true);
             if (IsAccountLoggedIn())
                 _ = SafeBackgroundSyncTickAsync();
