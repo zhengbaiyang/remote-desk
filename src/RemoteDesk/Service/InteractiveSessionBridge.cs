@@ -392,12 +392,21 @@ internal sealed class PrivacyCurtainController : IDisposable
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
     }
 
-    public bool IsEnabled { get; private set; }
+    private volatile bool _isEnabled;
+
+    public bool IsEnabled
+    {
+        get => _isEnabled;
+        private set => _isEnabled = value;
+    }
 
     public AgentPrivacyResultDto SetEnabled(bool enabled)
     {
         if (_disposed)
             return new AgentPrivacyResultDto(false, false, "DISPOSED", "会话桥接已释放。");
+
+        if (!enabled && !IsEnabled)
+            return new AgentPrivacyResultDto(true, false, null, "防窥黑屏未开启。");
 
         return _dispatcher.Invoke(() => enabled ? EnableOnUiThread() : DisableOnUiThread());
     }

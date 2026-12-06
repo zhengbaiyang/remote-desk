@@ -101,16 +101,16 @@ internal sealed class LocalHostPeerHost : IDisposable
         server?.Dispose();
         if (server is not null)
         {
-            try
+            var isUiThread = SynchronizationContext.Current is not null ||
+                System.Windows.Application.Current?.Dispatcher.CheckAccess() == true;
+            var cleanupTask = Task.Run(async () =>
             {
-                Task.Run(async () =>
-                {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
-                    await _hostOps.CleanupOnStopAsync(cts.Token).ConfigureAwait(false);
-                }).Wait(TimeSpan.FromMilliseconds(2000));
-            }
-            catch
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
+                await _hostOps.CleanupOnStopAsync(cts.Token).ConfigureAwait(false);
+            });
+            if (!isUiThread)
             {
+                try { cleanupTask.Wait(TimeSpan.FromMilliseconds(2000)); } catch { }
             }
         }
     }

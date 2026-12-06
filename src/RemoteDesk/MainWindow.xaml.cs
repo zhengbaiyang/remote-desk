@@ -286,10 +286,10 @@ public partial class MainWindow : Window
             {
             }
 
-            localHostPeerHost?.Dispose();
-            localHostPeerHost = null;
             sessionBridgeServer?.Dispose();
             sessionBridgeServer = null;
+            localHostPeerHost?.Dispose();
+            localHostPeerHost = null;
             accountSyncTimer.Stop();
             updateTimer.Stop();
             updateCts?.Cancel();
