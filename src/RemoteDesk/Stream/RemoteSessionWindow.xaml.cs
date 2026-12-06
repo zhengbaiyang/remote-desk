@@ -500,7 +500,7 @@ public partial class RemoteSessionWindow : Window
             _identity ??= GameStreamIdentity.LoadOrCreate();
             _gsClient ??= new GameStreamClient(_identity);
 
-            if (!cancelExistingRemoteSession)
+            if (!cancelExistingRemoteSession || (!_syncLockAcquired && !_peerLockAcquired))
             {
                 SetConnectingStatus("正在锁定远控独占会话…", $"核验 {_device.Name} 当前未被其他设备远控");
                 var (syncOk, syncErr) = await AcquireSyncLockAsync(ct);
@@ -891,8 +891,7 @@ public partial class RemoteSessionWindow : Window
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
 
-                if (!_firstFrameReceived &&
-                    (stats.RenderedFps > 0 || stats.ReceivedFps > 0 || (stats.VideoWidth > 0 && stats.VideoHeight > 0)))
+                if (!_firstFrameReceived && (stats.RenderedFps > 0 || stats.ReceivedFps > 0))
                 {
                     _firstFrameReceived = true;
                     CancelWatchdogs();

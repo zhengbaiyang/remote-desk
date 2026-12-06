@@ -101,7 +101,17 @@ internal sealed class LocalHostPeerHost : IDisposable
         server?.Dispose();
         if (server is not null)
         {
-            _ = Task.Run(() => _hostOps.CleanupOnStopAsync());
+            try
+            {
+                Task.Run(async () =>
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
+                    await _hostOps.CleanupOnStopAsync(cts.Token).ConfigureAwait(false);
+                }).Wait(TimeSpan.FromMilliseconds(2000));
+            }
+            catch
+            {
+            }
         }
     }
 

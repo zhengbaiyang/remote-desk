@@ -51,7 +51,8 @@ internal sealed class LinuxLocalPeerHost : IDisposable
     private string? _originalDisplayOutput;
     private DisplayModeInfo? _originalDisplayMode;
     private string? _originalExactRefreshRate;
-    private bool _disposed;
+    private int _disposeStarted;
+    private volatile bool _disposed;
 
     public LinuxLocalPeerHost()
     {
@@ -83,6 +84,9 @@ internal sealed class LinuxLocalPeerHost : IDisposable
         string? securityPinSalt,
         string? securityPinHash)
     {
+        if (_disposed || Volatile.Read(ref _disposeStarted) != 0)
+            return;
+
         _hostModeEnabled = shouldRun;
         _deviceKey = string.IsNullOrWhiteSpace(deviceKey) ? Environment.MachineName : deviceKey;
         _deviceName = string.IsNullOrWhiteSpace(deviceName) ? Environment.MachineName : deviceName;
@@ -148,10 +152,10 @@ internal sealed class LinuxLocalPeerHost : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
             return;
-        _disposed = true;
         Stop();
+        _disposed = true;
         _provisionLock.Dispose();
         _displayOpLock.Dispose();
         _hostCleanupLock.Dispose();
@@ -265,13 +269,32 @@ internal sealed class LinuxLocalPeerHost : IDisposable
             .ConfigureAwait(false);
         var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
-        if (!string.IsNullOrWhiteSpace(csrfToken))
-            request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
-        request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+            if (!string.IsNullOrWhiteSpace(csrfToken))
+                request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
+            request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
 
-        using var _ = await client.SendAsync(request, ct).ConfigureAwait(false);
+            using var response = await client.SendAsync(request, ct).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
+                return;
+
+            if (response.StatusCode == HttpStatusCode.BadRequest && attempt == 0)
+            {
+                var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (body.Contains("CSRF", StringComparison.OrdinalIgnoreCase))
+                {
+                    csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(csrfToken))
+                        continue;
+                }
+            }
+
+            return;
+        }
     }
 
     private void HydrateDisplayOverrideFromStoreUnsafe()
@@ -515,7 +538,7 @@ internal sealed class LinuxLocalPeerHost : IDisposable
         }
         finally
         {
-            _displayOpLock.Release();
+            try { _displayOpLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 

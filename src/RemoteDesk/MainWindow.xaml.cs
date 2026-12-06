@@ -271,23 +271,9 @@ public partial class MainWindow : Window
                 .Where(t => t is not null && !t.IsCompleted)
                 .ToArray();
 
-            desiredLocalControllingState = false;
-            desiredLocalControllingSessionId = null;
-            localHostPeerHost?.SetControllingState(false);
-
-            var clearControllingTask = OperatingSystem.IsWindows()
-                ? Task.Run(async () =>
-                {
-                    try
-                    {
-                        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
-                        await AgentIpcClient.TrySetControllingStateAsync(false, cts.Token).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
-                })
-                : Task.CompletedTask;
+            var clearControllingTask = UpdateLocalControllingStateAsync(
+                isControlling: false,
+                ipcTimeout: TimeSpan.FromMilliseconds(1500));
 
             try
             {

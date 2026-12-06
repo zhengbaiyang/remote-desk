@@ -165,13 +165,13 @@ internal sealed class HostSystemOperations : IDisposable
         return false;
     }
 
-    public async Task CleanupOnStopAsync()
+    public async Task CleanupOnStopAsync(CancellationToken ct = default)
     {
         try
         {
             await SendBridgeDirectOnceAsync(
                 new SessionBridgeRequest("privacy_set", JsonSerializer.Serialize(new AgentPrivacyRequestDto(false), JsonOptions)),
-                CancellationToken.None).ConfigureAwait(false);
+                ct).ConfigureAwait(false);
         }
         catch
         {
@@ -179,7 +179,7 @@ internal sealed class HostSystemOperations : IDisposable
 
         try
         {
-            await SendBridgeDirectOnceAsync(new SessionBridgeRequest("display_restore"), CancellationToken.None).ConfigureAwait(false);
+            await SendBridgeDirectOnceAsync(new SessionBridgeRequest("display_restore"), ct).ConfigureAwait(false);
         }
         catch
         {

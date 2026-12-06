@@ -98,12 +98,10 @@ public partial class MainWindow : Window
             localHostPeerHost?.SetControllingState(false);
             try
             {
-                Task.Run(async () =>
-                {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
-                    await LinuxAgentIpcClient.TrySetControllingStateAsync(false, cancellationToken: cts.Token)
-                        .ConfigureAwait(false);
-                }).Wait(TimeSpan.FromMilliseconds(1700));
+                Task.Run(() => UpdateLocalControllingStateAsync(
+                    isControlling: false,
+                    timeout: TimeSpan.FromMilliseconds(1500)))
+                    .Wait(TimeSpan.FromMilliseconds(1700));
             }
             catch
             {

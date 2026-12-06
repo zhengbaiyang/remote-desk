@@ -226,6 +226,7 @@ public partial class RemoteSessionWindow : Window
         oldCts?.Dispose();
 
         var ct = _connectCts.Token;
+        var launchedRemoteStream = false;
 
         SetConnectingStatus("正在初始化原生串流引擎…", $"目标主机 {_targetHost} · {_currentOptions.Width}×{_currentOptions.Height} @ {_currentOptions.Fps}fps");
 
@@ -437,6 +438,8 @@ public partial class RemoteSessionWindow : Window
             if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 return;
 
+            launchedRemoteStream = true;
+
             var supportedMask = await Task.Run(LinuxNativeStreamBridge.QuerySupportedCodecs, ct);
             if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 return;
@@ -513,7 +516,7 @@ public partial class RemoteSessionWindow : Window
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
             {
-                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true);
+                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true, cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus("连接目标主机超时", ex.Message);
             }
         }
@@ -521,7 +524,7 @@ public partial class RemoteSessionWindow : Window
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
             {
-                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true);
+                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true, cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus("连接目标主机超时", $"探测目标主机 {_targetHost} (47984/47989) 超时，未收到响应。");
             }
         }
@@ -529,7 +532,7 @@ public partial class RemoteSessionWindow : Window
         {
             if (!_isClosing && gen == Volatile.Read(ref _connectionGeneration))
             {
-                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true);
+                await CleanupFailedOrEndedSessionAsync(restoreDisplay: true, cancelRemoteStream: launchedRemoteStream);
                 SetErrorStatus("远控连接失败", ex.Message);
             }
         }
@@ -599,28 +602,28 @@ public partial class RemoteSessionWindow : Window
             });
         }
 
-        if (_gsClient is { } gs)
+        await CleanupFailedOrEndedSessionAsync(restoreDisplay: true, cancelRemoteStream: true);
+        if (!_isClosing)
+            SetErrorStatus(title, detail);
+    }
+
+    private async Task CleanupFailedOrEndedSessionAsync(bool restoreDisplay, bool cancelRemoteStream = false)
+    {
+        _connectWatchdogTimer.Stop();
+        _firstFrameWatchdogTimer.Stop();
+        _sessionHeartbeatTimer.Stop();
+
+        if (cancelRemoteStream && _gsClient is { } gsClient)
         {
             try
             {
-                using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2000));
-                await gs.CancelSessionAsync(_targetHost, cancelCts.Token);
+                using var cancelCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(2500));
+                await gsClient.CancelSessionAsync(_targetHost, cancelCts.Token);
             }
             catch
             {
             }
         }
-
-        await CleanupFailedOrEndedSessionAsync(restoreDisplay: true);
-        if (!_isClosing)
-            SetErrorStatus(title, detail);
-    }
-
-    private async Task CleanupFailedOrEndedSessionAsync(bool restoreDisplay)
-    {
-        _connectWatchdogTimer.Stop();
-        _firstFrameWatchdogTimer.Stop();
-        _sessionHeartbeatTimer.Stop();
 
         if (restoreDisplay &&
             _peerContext is not null &&
@@ -704,6 +707,26 @@ public partial class RemoteSessionWindow : Window
             {
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
+                _connectWatchdogTimer.Stop();
+                _firstFrameWatchdogTimer.Stop();
+                LinuxNativeStreamSession? ended = null;
+                lock (this)
+                {
+                    if (ReferenceEquals(_activeSession, session))
+                    {
+                        ended = session;
+                        _activeSession = null;
+                        VideoSurface.Session = null;
+                    }
+                }
+                if (ended is not null)
+                {
+                    _ = Task.Run(() =>
+                    {
+                        try { ended.Dispose(); } catch { }
+                    });
+                }
+
                 VideoSurface.SetInputMode(ControlInputMode.OfficeFreePointer, null);
                 VideoSurface.ReleaseCaptureForDeactivation();
                 ToolbarStatusDot.Fill = Brush.Parse("#FF453A");

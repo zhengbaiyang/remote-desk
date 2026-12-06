@@ -210,27 +210,31 @@ internal sealed class PeerSessionLeaseTracker
         }
     }
 
-    private static bool DefaultIsProcessAlive(int pid)
+    internal static bool DefaultIsProcessAlive(int pid) =>
+        EvaluateProcessLiveness(pid, static id =>
+        {
+            using var process = Process.GetProcessById(id);
+            return !process.HasExited;
+        });
+
+    internal static bool EvaluateProcessLiveness(int pid, Func<int, bool> probe)
     {
         if (pid <= 0)
             return false;
 
         try
         {
-            using var process = Process.GetProcessById(pid);
-            try
-            {
-                return !process.HasExited;
-            }
-            catch (Win32Exception)
-            {
-                // Access denied inspecting another session/elevated process still confirms the PID exists.
-                return true;
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
+            return probe(pid);
+        }
+        catch (Win32Exception)
+        {
+            // Access denied inspecting another session/elevated process still confirms the PID exists.
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Hardened Linux (/proc hidepid / AppArmor / cross-user) or Windows ACL denied access: assume alive.
+            return true;
         }
         catch (ArgumentException)
         {

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -219,6 +220,43 @@ internal static class SessionLockAndDisplayRestoreChecks
             tracker.SetControllingOther(true, ownerPid: 4242, nowUtc: 6010);
             Equal(false, tracker.ForceResetAll());
             Equal(false, tracker.GetSnapshot(nowUtc: 6011).IsControllingOther);
+        }),
+
+        ("PeerSessionLeaseTracker process liveness treats access-denied exceptions as alive and handles invalid/dead PIDs safely", () =>
+        {
+            // DefaultIsProcessAlive handles invalid PIDs and live current PID safely.
+            Equal(false, PeerSessionLeaseTracker.DefaultIsProcessAlive(0));
+            Equal(false, PeerSessionLeaseTracker.DefaultIsProcessAlive(-42));
+            Equal(true, PeerSessionLeaseTracker.DefaultIsProcessAlive(Environment.ProcessId));
+
+            // Access-denied exceptions (e.g. hardened Linux /proc hidepid / AppArmor or cross-session Windows ACL)
+            // must be treated as alive and never escape.
+            Equal(true, PeerSessionLeaseTracker.EvaluateProcessLiveness(1234, _ => throw new Win32Exception(5, "Access is denied")));
+            Equal(true, PeerSessionLeaseTracker.EvaluateProcessLiveness(1234, _ => throw new UnauthorizedAccessException("Access denied")));
+
+            // Missing/exited process exceptions must be treated as dead.
+            Equal(false, PeerSessionLeaseTracker.EvaluateProcessLiveness(1234, _ => throw new ArgumentException("Process not running")));
+            Equal(false, PeerSessionLeaseTracker.EvaluateProcessLiveness(1234, _ => throw new InvalidOperationException("No process associated")));
+
+            // Non-positive PIDs short-circuit without invoking probe.
+            var probeCalled = false;
+            Equal(false, PeerSessionLeaseTracker.EvaluateProcessLiveness(0, _ =>
+            {
+                probeCalled = true;
+                return true;
+            }));
+            Equal(false, probeCalled);
+
+            // End-to-end tracker integration: access-denied liveness probe keeps active lease intact without throwing.
+            var accessDeniedTracker = new PeerSessionLeaseTracker(
+                leaseTtlSeconds: 30,
+                isProcessAlive: pid => PeerSessionLeaseTracker.EvaluateProcessLiveness(
+                    pid,
+                    _ => throw new UnauthorizedAccessException("hidepid")));
+            accessDeniedTracker.SetControllingOther(true, ownerPid: 7777, leaseTtlSeconds: 30, sessionId: "out-acl", nowUtc: 1000);
+            Equal(true, accessDeniedTracker.GetSnapshot(nowUtc: 1010).IsControllingOther);
+            Equal("HOST_IS_CONTROLLING", accessDeniedTracker.TryClaim("in-acl", "dev-x", "PC-X", nowUtc: 1010).ErrorCode);
+            Equal(false, accessDeniedTracker.GetSnapshot(nowUtc: 1031).IsControllingOther);
         }),
 
         ("AgentPeerServer /agent/v1/session/release triggers idempotent host teardown and tolerates handler failures", () =>

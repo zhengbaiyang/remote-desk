@@ -797,9 +797,14 @@ public partial class MainWindow
 
         return Task.Run(async () =>
         {
-            await localControllingStateLock.WaitAsync().ConfigureAwait(false);
+            var effectiveTimeout = ipcTimeout ?? TimeSpan.FromSeconds(3);
+            var acquired = false;
             try
             {
+                using var lockCts = new CancellationTokenSource(effectiveTimeout);
+                await localControllingStateLock.WaitAsync(lockCts.Token).ConfigureAwait(false);
+                acquired = true;
+
                 var latestControlling = desiredLocalControllingState;
                 var latestSessionId = desiredLocalControllingSessionId;
                 var latestOwnerPid = latestControlling ? Environment.ProcessId : (int?)null;
@@ -807,20 +812,21 @@ public partial class MainWindow
 
                 localHostPeerHost?.SetControllingState(latestControlling, latestOwnerPid, latestLeaseTtl, latestSessionId);
 
-                using var cts = new CancellationTokenSource(ipcTimeout ?? TimeSpan.FromSeconds(3));
+                using var ipcCts = new CancellationTokenSource(effectiveTimeout);
                 await AgentIpcClient.TrySetControllingStateAsync(
                     latestControlling,
                     latestOwnerPid,
                     latestLeaseTtl,
                     latestSessionId,
-                    cts.Token).ConfigureAwait(false);
+                    ipcCts.Token).ConfigureAwait(false);
             }
             catch
             {
             }
             finally
             {
-                localControllingStateLock.Release();
+                if (acquired)
+                    localControllingStateLock.Release();
             }
         });
     }

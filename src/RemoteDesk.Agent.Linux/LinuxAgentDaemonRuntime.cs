@@ -1214,14 +1214,33 @@ internal sealed class LinuxAgentDaemonRuntime : IDisposable
             .ConfigureAwait(false);
         var basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
-        if (!string.IsNullOrWhiteSpace(csrfToken))
-            request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
-        request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/apps/close"));
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", basic);
+            if (!string.IsNullOrWhiteSpace(csrfToken))
+                request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrfToken);
+            request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
 
-        using var response = await client.SendAsync(request, ct).ConfigureAwait(false);
-        Log($"Sunshine /api/apps/close returned HTTP {(int)response.StatusCode}.");
+            using var response = await client.SendAsync(request, ct).ConfigureAwait(false);
+            Log($"Sunshine /api/apps/close returned HTTP {(int)response.StatusCode}.");
+            if (response.IsSuccessStatusCode)
+                return;
+
+            if (response.StatusCode == HttpStatusCode.BadRequest && attempt == 0)
+            {
+                var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (body.Contains("CSRF", StringComparison.OrdinalIgnoreCase))
+                {
+                    csrfToken = await SunshineManager.TryFetchCsrfTokenAsync(username, password, baseUri, client, ct)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(csrfToken))
+                        continue;
+                }
+            }
+
+            return;
+        }
     }
 
     private async Task RunHeartbeatLoopAsync(CancellationToken ct)
