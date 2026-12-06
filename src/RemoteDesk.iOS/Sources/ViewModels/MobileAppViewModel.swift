@@ -1,0 +1,1584 @@
+import Foundation
+import SwiftUI
+import UIKit
+import Metal
+import CoreMedia
+import VideoToolbox
+import Combine
+import RemoteDeskCore
+
+// MARK: - Unified Device & Peer Row Models
+
+public struct UnifiedDeviceItem: Identifiable, Equatable, Sendable {
+    public let uniqueKey: String
+    public let isCloudSynced: Bool
+    public let syncedDevice: SyncedDeviceInfo?
+    public let manualProfile: DeviceProfile?
+    public let displayName: String
+    public let primaryHost: String
+    public let targetSubtitle: String
+    public let osBadge: String?
+    public let isOnline: Bool
+    public let linkBadgeText: String
+    public let linkBadgeTone: RDStatusBadge.Tone
+    public let isBusy: Bool
+    public let busyDetail: String?
+    public let streamOptions: StreamOptions
+    public let streamAppName: String
+    public let securityPinRequired: Bool
+    public let deviceKey: String?
+
+    public var id: String { uniqueKey }
+
+    public func toDeviceProfile(overrideHost: String? = nil) -> DeviceProfile {
+        if let manualProfile, overrideHost == nil {
+            return manualProfile
+        }
+        let host = overrideHost ?? primaryHost
+        return (try? DeviceProfile.create(
+            name: displayName,
+            hostAddress: host.isEmpty ? "127.0.0.1" : host,
+            stream: streamOptions,
+            streamAppName: streamAppName
+        )) ?? (try! DeviceProfile.create(name: "远程设备", hostAddress: "127.0.0.1"))
+    }
+}
+
+public struct EasyTierPeerRow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let peer: EasyTierPeerInfo
+    public let isSelf: Bool
+    public let classification: PeerClassification
+    public let displayHostname: String
+    public let displayVirtualIpv4: String
+    public let connectionBadgeText: String
+    public let connectionBadgeTone: RDStatusBadge.Tone
+    public let latencyText: String
+    public let protocolText: String
+
+    public var canAddAsDevice: Bool { classification.state == .canAdd }
+    public var isAlreadyAdded: Bool {
+        classification.state == .alreadySynced || classification.state == .alreadyLocal
+    }
+}
+
+public struct AgentPeerSessionContext: Sendable {
+    public let agentPort: Int
+    public let agentAuthKey: String
+
+    public init(agentPort: Int, agentAuthKey: String) {
+        self.agentPort = agentPort
+        self.agentAuthKey = agentAuthKey
+    }
+}
+
+public struct RemoteSessionLockContext: Sendable {
+    public let localDeviceKey: String
+    public let localDeviceName: String
+    public let targetDeviceKey: String?
+    public let syncServerUrl: String?
+    public let syncSessionToken: String?
+    public let syncServerCertThumbprint: String?
+    public let onSyncedDevicesUpdated: (@Sendable ([SyncedDeviceInfo]) -> Void)?
+
+    public init(
+        localDeviceKey: String,
+        localDeviceName: String,
+        targetDeviceKey: String?,
+        syncServerUrl: String?,
+        syncSessionToken: String?,
+        syncServerCertThumbprint: String?,
+        onSyncedDevicesUpdated: (@Sendable ([SyncedDeviceInfo]) -> Void)?
+    ) {
+        self.localDeviceKey = localDeviceKey
+        self.localDeviceName = localDeviceName
+        self.targetDeviceKey = targetDeviceKey
+        self.syncServerUrl = syncServerUrl
+        self.syncSessionToken = syncSessionToken
+        self.syncServerCertThumbprint = syncServerCertThumbprint
+        self.onSyncedDevicesUpdated = onSyncedDevicesUpdated
+    }
+}
+
+public struct ActiveMobileSessionLaunch: Identifiable, Sendable {
+    public let id: String = UUID().uuidString
+    public let device: DeviceProfile
+    public let targetHost: String
+    public let linkHint: String
+    public let usingEasyTierTunnel: Bool
+    public let targetVirtualIp: String?
+    public let targetSunshinePort: Int
+    public let targetAgentPort: Int
+    public let peerContext: AgentPeerSessionContext?
+    public let lockContext: RemoteSessionLockContext?
+}
+
+public struct TlsFingerprintMismatchPrompt: Identifiable, Equatable, Sendable {
+    public let id: String = UUID().uuidString
+    public let expectedThumbprint: String
+    public let actualThumbprint: String
+}
+
+// MARK: - Main iOS App ViewModel
+
+@MainActor
+public final class MobileAppViewModel: ObservableObject {
+    public static let appVersion = AgentIpcConstants.agentVersion
+
+    private static let themeModeDefaultsKey = "com.remotedesk.ios.themeMode"
+    private static let touchModeDefaultsKey = "com.remotedesk.ios.defaultTouchMode"
+    private static let hudVisibleDefaultsKey = "com.remotedesk.ios.hudVisibleByDefault"
+    private static let preferLandscapeDefaultsKey = "com.remotedesk.ios.preferLandscapeSession"
+    private static let trackpadSensDefaultsKey = "com.remotedesk.ios.trackpadSensitivity"
+
+    // MARK: - Core Services
+    private let settingsStore = SettingsStore()
+    private let syncApi = SyncApiClient()
+    private let peerClient = AgentPeerClient()
+    private let autoPairOrchestrator: AutoPairOrchestrator
+    private let easyTierBridge = EasyTierFfiBridge.shared
+    private var cachedIdentity: GameStreamIdentity?
+
+    // MARK: - Navigation & Theme
+    @Published public var themeMode: AppThemeMode = .light {
+        didSet {
+            UserDefaults.standard.set(themeMode.rawValue, forKey: Self.themeModeDefaultsKey)
+            settings.useDarkTheme = (themeMode == .dark)
+            MobileThemeApplier.apply(themeMode)
+            persistSettingsQuietly()
+        }
+    }
+    @Published public var bannerMessage: String?
+    @Published public var bannerTone: RDStatusBadge.Tone = .accent
+
+    // MARK: - Settings & Capabilities
+    @Published public var settings: AppSettings = AppSettings()
+    @Published public var streamCoreAvailable: Bool = false
+    @Published public var easyTierAvailable: Bool = false
+    @Published public var supportedCodecMask: UInt32 = StreamViewportMapper.codecMaskH264
+    @Published public var codecCapabilityHint: String = "本机解码支持：检测中…"
+
+    @Published public var defaultTouchMode: IOSTouchMode = .trackpad {
+        didSet {
+            UserDefaults.standard.set(defaultTouchMode.rawValue, forKey: Self.touchModeDefaultsKey)
+        }
+    }
+    @Published public var hudVisibleByDefault: Bool = false {
+        didSet {
+            UserDefaults.standard.set(hudVisibleByDefault, forKey: Self.hudVisibleDefaultsKey)
+        }
+    }
+    @Published public var preferLandscapeSession: Bool = true {
+        didSet {
+            UserDefaults.standard.set(preferLandscapeSession, forKey: Self.preferLandscapeDefaultsKey)
+        }
+    }
+    @Published public var trackpadSensitivity: Double = 1.25 {
+        didSet {
+            UserDefaults.standard.set(trackpadSensitivity, forKey: Self.trackpadSensDefaultsKey)
+        }
+    }
+
+    // MARK: - Devices & Pairing State
+    @Published public var syncedDevices: [SyncedDeviceInfo] = []
+    @Published public var unifiedDevices: [UnifiedDeviceItem] = []
+    @Published public var selectedDeviceKey: String?
+    @Published public var deviceSearchText: String = ""
+    @Published public var activeStreamOptions: StreamOptions = StreamOptions.fromPreset(.high2K)
+
+    @Published public var isPresentingDeviceSheet: Bool = false
+    @Published public var editingManualDevice: DeviceProfile?
+    @Published public var pendingDeleteDevice: UnifiedDeviceItem?
+
+    @Published public var renamingDeviceItem: UnifiedDeviceItem?
+    @Published public var renameDeviceInput: String = ""
+
+    @Published public var securityPinPromptDevice: UnifiedDeviceItem?
+    @Published public var securityPinPromptHint: String = "目标设备已启用独立安全密码，请输入安全密码后继续连接："
+    @Published public var connectSecurityPinInput: String = ""
+
+    @Published public var manualPairPin: String?
+    @Published public var manualPairDeviceName: String?
+    @Published public var isConnectingOrPairing: Bool = false
+    @Published public var connectingStatusMessage: String?
+
+    @Published public var activeSessionLaunch: ActiveMobileSessionLaunch?
+
+    // MARK: - Network & Account Sync
+    @Published public var isRegisterMode: Bool = false
+    @Published public var syncServerUrlInput: String = ""
+    @Published public var syncUsernameInput: String = ""
+    @Published public var syncPasswordInput: String = ""
+    @Published public var syncInviteCodeInput: String = ""
+    @Published public var isAuthBusy: Bool = false
+    @Published public var isSyncingDevices: Bool = false
+    @Published public var syncAccountFeedback: String?
+    @Published public var syncAccountFeedbackIsError: Bool = false
+    @Published public var showResetTlsTrustButton: Bool = false
+    @Published public var pendingTlsMismatchPrompt: TlsFingerprintMismatchPrompt?
+
+    // MARK: - EasyTier No-Tun Mesh State
+    @Published public var easyTierRunning: Bool = false
+    @Published public var easyTierVirtualIpv4: String?
+    @Published public var easyTierDetailMessage: String = "EasyTier no-tun 隧道待命"
+    @Published public var easyTierPeerRows: [EasyTierPeerRow] = []
+    @Published public var manualEasyTierPeerUrl: String = ""
+    @Published public var manualEasyTierNetworkName: String = ""
+    @Published public var manualEasyTierSecret: String = ""
+    @Published public var manualEasyTierVirtualIpv4: String = ""
+    @Published public var manualEasyTierAutoAssign: Bool = true
+    @Published public var easyTierFeedback: String?
+    @Published public var localNetworkInfo: LocalNetworkInfo = LocalNetworkInfo(hostName: UIDevice.current.name, ipv4Addresses: [], ipv6Addresses: [])
+    @Published public var localHostRenameInput: String = ""
+
+    private var activeTunnelTargetIp: String?
+    private var activeTunnelSunshinePort: Int = 47989
+    private var activeTunnelAgentPort: Int = AgentIpcConstants.defaultAgentPort
+    private var heartbeatTimer: Timer?
+
+    public init() {
+        self.autoPairOrchestrator = AutoPairOrchestrator(peerClient: peerClient)
+        loadInitialState()
+    }
+
+    deinit {
+        heartbeatTimer?.invalidate()
+    }
+
+    // MARK: - Computed Properties
+
+    public var isLoggedIn: Bool {
+        guard let acct = settings.account,
+              !acct.serverUrl.isEmpty,
+              !acct.username.isEmpty,
+              let token = SecretProtector.tryUnprotect(acct.protectedSessionToken),
+              !token.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    public var hasUnreadableLegacySession: Bool {
+        guard let acct = settings.account,
+              !acct.serverUrl.isEmpty,
+              !acct.username.isEmpty,
+              !acct.protectedSessionToken.isEmpty else {
+            return false
+        }
+        return SecretProtector.tryUnprotect(acct.protectedSessionToken)?.isEmpty ?? true
+    }
+
+    public var localDeviceKey: String {
+        if let existing = settings.localDeviceKey?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return existing
+        }
+        let generated = CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16))
+        settings.localDeviceKey = generated
+        persistSettingsQuietly()
+        return generated
+    }
+
+    public var localDisplayName: String {
+        DeviceIdentityHelper.getEffectiveLocalDeviceName(
+            configuredLocalName: settings.localDeviceName,
+            osHostName: UIDevice.current.name
+        )
+    }
+
+    public var effectiveLocalVirtualIpv4: String? {
+        if let v4 = easyTierVirtualIpv4, !v4.isEmpty {
+            return v4
+        }
+        if let assigned = settings.account?.assignedVirtualIpv4, !assigned.isEmpty {
+            return assigned
+        }
+        return nil
+    }
+
+    public var remoteSyncedDevices: [SyncedDeviceInfo] {
+        let myKey = localDeviceKey
+        return syncedDevices
+            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .sorted { a, b in
+                if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+    }
+
+    public var onlineRemoteDeviceCount: Int {
+        remoteSyncedDevices.filter(\.isOnline).count
+    }
+
+    public var filteredDevices: [UnifiedDeviceItem] {
+        let query = deviceSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return unifiedDevices }
+        return unifiedDevices.filter {
+            $0.displayName.localizedCaseInsensitiveContains(query) ||
+            $0.primaryHost.localizedCaseInsensitiveContains(query) ||
+            $0.targetSubtitle.localizedCaseInsensitiveContains(query) ||
+            ($0.osBadge?.localizedCaseInsensitiveContains(query) == true)
+        }
+    }
+
+    public var selectedDevice: UnifiedDeviceItem? {
+        guard let key = selectedDeviceKey else { return nil }
+        return unifiedDevices.first(where: { $0.uniqueKey == key })
+    }
+
+    // MARK: - Startup & Lifecycle
+
+    private func loadInitialState() {
+        do {
+            settings = try settingsStore.load()
+        } catch {
+            settings = AppSettings()
+            showBanner("读取本地配置失败，已使用默认配置。", tone: .warning)
+        }
+
+        if settings.localDeviceKey == nil || settings.localDeviceKey?.isEmpty == true {
+            settings.localDeviceKey = CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16))
+            persistSettingsQuietly()
+        }
+
+        if let savedRaw = UserDefaults.standard.string(forKey: Self.themeModeDefaultsKey),
+           let savedMode = AppThemeMode(rawValue: savedRaw) {
+            themeMode = savedMode
+        } else {
+            themeMode = settings.useDarkTheme ? .dark : .light
+        }
+        MobileThemeApplier.apply(themeMode)
+
+        if let touchRaw = UserDefaults.standard.string(forKey: Self.touchModeDefaultsKey),
+           let touch = IOSTouchMode(rawValue: touchRaw) {
+            defaultTouchMode = touch
+        }
+        if UserDefaults.standard.object(forKey: Self.hudVisibleDefaultsKey) != nil {
+            hudVisibleByDefault = UserDefaults.standard.bool(forKey: Self.hudVisibleDefaultsKey)
+        }
+        if UserDefaults.standard.object(forKey: Self.preferLandscapeDefaultsKey) != nil {
+            preferLandscapeSession = UserDefaults.standard.bool(forKey: Self.preferLandscapeDefaultsKey)
+        }
+        let savedSens = UserDefaults.standard.double(forKey: Self.trackpadSensDefaultsKey)
+        if savedSens >= 0.4 && savedSens <= 3.0 {
+            trackpadSensitivity = savedSens
+        }
+
+        activeStreamOptions = StreamOptions.normalize(settings.defaultStream)
+        localHostRenameInput = localDisplayName
+
+        if let acct = settings.account {
+            syncServerUrlInput = acct.serverUrl
+            syncUsernameInput = acct.username
+            showResetTlsTrustButton = (acct.serverCertThumbprint?.isEmpty == false)
+        }
+        syncManualEasyTierFieldsFromSettings()
+
+        refreshLocalSystemInfo()
+        refreshCapabilities()
+        rebuildUnifiedDevices()
+        startBackgroundLoop()
+    }
+
+    public func startBackgroundLoop() {
+        heartbeatTimer?.invalidate()
+        Task { [weak self] in
+            await self?.refreshAllRuntimeState(includeCloudSync: true)
+        }
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshAllRuntimeState(includeCloudSync: true)
+            }
+        }
+    }
+
+    public func refreshAllRuntimeState(includeCloudSync: Bool) async {
+        refreshLocalSystemInfo()
+        refreshCapabilities()
+        if includeCloudSync && isLoggedIn {
+            await performCloudCheckin(silent: true)
+        }
+        await ensureEasyTierStartedIfConfigured()
+        await refreshEasyTierStatus()
+        rebuildUnifiedDevices()
+    }
+
+    public func refreshLocalSystemInfo() {
+        localNetworkInfo = HostNetworkInfoProvider.getLocalNetworkInfo()
+    }
+
+    public func refreshCapabilities() {
+        let scAvail = StreamCoreBridge.shared.isAvailable()
+        streamCoreAvailable = scAvail
+        let mask = StreamCoreBridge.shared.querySupportedCodecs()
+        supportedCodecMask = mask
+        let summary = StreamViewportMapper.formatCapabilitySummary(mask)
+        codecCapabilityHint = scAvail ? "\(summary) · VideoToolbox" : "\(summary)（等待原生库就绪）"
+        easyTierAvailable = easyTierBridge.isAvailable
+    }
+
+    // MARK: - Banner Helpers
+
+    public func showBanner(_ message: String, tone: RDStatusBadge.Tone = .accent) {
+        bannerMessage = message
+        bannerTone = tone
+    }
+
+    public func dismissBanner() {
+        bannerMessage = nil
+    }
+
+    // MARK: - Device List & CRUD
+
+    public func rebuildUnifiedDevices() {
+        let myKey = localDeviceKey
+        let aliases = settings.deviceAliases
+        let peers = easyTierPeerRows.map(\.peer)
+        var list: [UnifiedDeviceItem] = []
+        var cloudVirtualIps = Set<String>()
+
+        let sortedCloud = syncedDevices
+            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .sorted { a, b in
+                if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
+                let nameA = DeviceIdentityHelper.resolveSyncedDeviceDisplayName(
+                    device: a, aliases: aliases, localDeviceKey: myKey, configuredLocalName: settings.localDeviceName
+                )
+                let nameB = DeviceIdentityHelper.resolveSyncedDeviceDisplayName(
+                    device: b, aliases: aliases, localDeviceKey: myKey, configuredLocalName: settings.localDeviceName
+                )
+                return nameA.localizedCaseInsensitiveCompare(nameB) == .orderedAscending
+            }
+
+        for synced in sortedCloud {
+            if !synced.virtualIpv4.isEmpty {
+                cloudVirtualIps.insert(synced.virtualIpv4.lowercased())
+            }
+            let displayName = DeviceIdentityHelper.resolveSyncedDeviceDisplayName(
+                device: synced,
+                aliases: aliases,
+                localDeviceKey: myKey,
+                configuredLocalName: settings.localDeviceName
+            )
+            let osBadge = Self.parseOsBadge(synced.osVersion)
+            let primaryHost = !synced.virtualIpv4.isEmpty
+                ? synced.virtualIpv4
+                : (synced.lanIpv4 ?? synced.hostname)
+
+            var subtitleParts: [String] = []
+            if !synced.virtualIpv4.isEmpty { subtitleParts.append(synced.virtualIpv4) }
+            if let lan = synced.lanIpv4, !lan.isEmpty, lan != synced.virtualIpv4 {
+                subtitleParts.append("LAN \(lan)")
+            }
+            if let gpu = synced.gpuEncoder, !gpu.isEmpty {
+                subtitleParts.append(gpu)
+            }
+            let subtitle = subtitleParts.isEmpty ? synced.hostname : subtitleParts.joined(separator: " · ")
+
+            let lockStatus = RemoteControlLockPolicy.parseStatus(synced.remoteControlState)
+            let isControlledByMe = synced.controlledByDeviceKey?.caseInsensitiveCompare(myKey) == .orderedSame
+            let (badgeText, badgeTone, isBusy, busyDetail) = Self.resolveCloudDeviceBadge(
+                synced: synced,
+                peers: peers,
+                lockStatus: lockStatus,
+                isControlledByMe: isControlledByMe
+            )
+
+            list.append(UnifiedDeviceItem(
+                uniqueKey: "cloud:\(synced.id)",
+                isCloudSynced: true,
+                syncedDevice: synced,
+                manualProfile: nil,
+                displayName: displayName,
+                primaryHost: primaryHost,
+                targetSubtitle: subtitle,
+                osBadge: osBadge,
+                isOnline: synced.isOnline,
+                linkBadgeText: badgeText,
+                linkBadgeTone: badgeTone,
+                isBusy: isBusy,
+                busyDetail: busyDetail,
+                streamOptions: StreamOptions.normalize(settings.defaultStream),
+                streamAppName: DeviceProfile.defaultStreamAppName,
+                securityPinRequired: synced.securityPinRequired,
+                deviceKey: synced.deviceKey
+            ))
+        }
+
+        for profile in settings.devices {
+            if cloudVirtualIps.contains(profile.hostAddress.lowercased()) &&
+                profile.streamAppName.caseInsensitiveCompare(DeviceProfile.defaultStreamAppName) == .orderedSame {
+                continue
+            }
+            let peerMatch = peers.first {
+                !$0.isSelf && $0.virtualIpv4.caseInsensitiveCompare(profile.hostAddress) == .orderedSame
+            }
+            let badgeText: String
+            let badgeTone: RDStatusBadge.Tone
+            if let peerMatch {
+                if peerMatch.connectionType == EasyTierPeerHelpers.connectionTypeP2P {
+                    badgeText = "P2P"
+                    badgeTone = .ready
+                } else if peerMatch.connectionType == EasyTierPeerHelpers.connectionTypeRelay {
+                    badgeText = "中继"
+                    badgeTone = .warning
+                } else {
+                    badgeText = "虚拟网"
+                    badgeTone = .accent
+                }
+            } else {
+                badgeText = "手动"
+                badgeTone = .neutral
+            }
+
+            list.append(UnifiedDeviceItem(
+                uniqueKey: "local:\(profile.name):\(profile.hostAddress)",
+                isCloudSynced: false,
+                syncedDevice: nil,
+                manualProfile: profile,
+                displayName: profile.name,
+                primaryHost: profile.hostAddress,
+                targetSubtitle: "\(profile.hostAddress) · \(profile.streamAppName)",
+                osBadge: nil,
+                isOnline: peerMatch != nil || !profile.hostAddress.isEmpty,
+                linkBadgeText: badgeText,
+                linkBadgeTone: badgeTone,
+                isBusy: false,
+                busyDetail: nil,
+                streamOptions: StreamOptions.normalize(profile.stream),
+                streamAppName: profile.streamAppName,
+                securityPinRequired: false,
+                deviceKey: nil
+            ))
+        }
+
+        unifiedDevices = list
+        if let key = selectedDeviceKey, let existing = list.first(where: { $0.uniqueKey == key }) {
+            activeStreamOptions = existing.streamOptions
+        } else {
+            selectedDeviceKey = list.first?.uniqueKey
+        }
+    }
+
+    public func presentAddDeviceSheet() {
+        editingManualDevice = nil
+        isPresentingDeviceSheet = true
+    }
+
+    public func presentEditDeviceSheet(_ item: UnifiedDeviceItem) {
+        guard !item.isCloudSynced, let profile = item.manualProfile else {
+            showBanner("云同步设备请使用「重命名」，地址由同步服务器自动维护。", tone: .neutral)
+            return
+        }
+        editingManualDevice = profile
+        isPresentingDeviceSheet = true
+    }
+
+    public func saveManualDevice(name: String, hostAddress: String, streamAppName: String) -> String? {
+        do {
+            let profile = try DeviceProfile.create(
+                name: name,
+                hostAddress: hostAddress,
+                stream: activeStreamOptions,
+                streamAppName: streamAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : streamAppName
+            )
+
+            if let original = editingManualDevice,
+               let idx = settings.devices.firstIndex(of: original) {
+                settings.devices[idx] = profile
+            } else {
+                settings.devices.removeAll {
+                    $0.hostAddress.caseInsensitiveCompare(profile.hostAddress) == .orderedSame && $0.name == profile.name
+                }
+                settings.devices.append(profile)
+            }
+
+            try settingsStore.save(settings)
+            isPresentingDeviceSheet = false
+            editingManualDevice = nil
+            rebuildUnifiedDevices()
+            selectedDeviceKey = "local:\(profile.name):\(profile.hostAddress)"
+            showBanner("已保存设备「\(profile.name)」。", tone: .ready)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func confirmDeleteDevice(_ item: UnifiedDeviceItem) async {
+        pendingDeleteDevice = nil
+        if item.isCloudSynced, let synced = item.syncedDevice {
+            guard let acct = settings.account,
+                  let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty else {
+                showBanner("当前未登录同步账号，无法移除云端设备。", tone: .warning)
+                return
+            }
+            do {
+                try await syncApi.deleteDevice(
+                    serverUrl: acct.serverUrl,
+                    sessionToken: token,
+                    deviceId: synced.id,
+                    expectedThumbprint: acct.serverCertThumbprint
+                )
+                syncedDevices.removeAll { $0.id == synced.id }
+                settings.deviceAliases?.removeValue(forKey: synced.deviceKey)
+                persistSettingsQuietly()
+                rebuildUnifiedDevices()
+                showBanner("已移除云端设备「\(item.displayName)」。", tone: .ready)
+            } catch {
+                showBanner("移除云端设备失败：\(error.localizedDescription)", tone: .danger)
+            }
+        } else if let profile = item.manualProfile {
+            settings.devices.removeAll { $0 == profile }
+            persistSettingsQuietly()
+            rebuildUnifiedDevices()
+            showBanner("已移除手动主机「\(item.displayName)」。", tone: .ready)
+        }
+    }
+
+    public func beginRenameDevice(_ item: UnifiedDeviceItem) {
+        renameDeviceInput = item.displayName
+        renamingDeviceItem = item
+    }
+
+    public func confirmRenameDevice() async -> String? {
+        guard let dev = renamingDeviceItem else { return nil }
+        do {
+            let normalized = try DeviceIdentityHelper.normalizeDeviceName(renameDeviceInput)
+            if dev.isCloudSynced, let synced = dev.syncedDevice {
+                if let acct = settings.account,
+                   let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty {
+                    let updated = try await syncApi.renameDevice(
+                        serverUrl: acct.serverUrl,
+                        sessionToken: token,
+                        deviceId: synced.id,
+                        newName: normalized,
+                        expectedThumbprint: acct.serverCertThumbprint
+                    )
+                    if let idx = syncedDevices.firstIndex(where: { $0.id == updated.id }) {
+                        syncedDevices[idx] = updated
+                    }
+                }
+                var aliases = settings.deviceAliases ?? [:]
+                aliases[synced.deviceKey] = normalized
+                settings.deviceAliases = aliases
+                persistSettingsQuietly()
+                renamingDeviceItem = nil
+                rebuildUnifiedDevices()
+                showBanner("设备名称已更新为「\(normalized)」。", tone: .ready)
+            } else if let profile = dev.manualProfile,
+                      let idx = settings.devices.firstIndex(of: profile) {
+                let updated = try DeviceProfile.create(
+                    name: normalized,
+                    hostAddress: profile.hostAddress,
+                    stream: profile.stream,
+                    streamAppName: profile.streamAppName
+                )
+                settings.devices[idx] = updated
+                try settingsStore.save(settings)
+                renamingDeviceItem = nil
+                rebuildUnifiedDevices()
+                showBanner("设备名称已更新为「\(normalized)」。", tone: .ready)
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    public func saveLocalDeviceName() {
+        do {
+            let normalized = try DeviceIdentityHelper.normalizeDeviceName(localHostRenameInput)
+            settings.localDeviceName = normalized
+            localHostRenameInput = normalized
+            persistSettingsQuietly()
+            showBanner("本机显示名称已更新为「\(normalized)」。", tone: .ready)
+            if isLoggedIn {
+                Task { await performCloudCheckin(silent: true) }
+            }
+        } catch {
+            showBanner(error.localizedDescription, tone: .warning)
+        }
+    }
+
+    // MARK: - Stream Options
+
+    public func applyStreamPreset(_ preset: StreamQualityPreset) {
+        if preset == .custom {
+            var copy = activeStreamOptions
+            copy.preset = .custom
+            updateDefaultStreamOptions(copy)
+        } else {
+            updateDefaultStreamOptions(StreamOptions.fromPreset(preset))
+        }
+    }
+
+    public func applyPreset1080p60() {
+        let opts = StreamOptions(
+            preset: .custom,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrateMbps: 22,
+            codec: activeStreamOptions.codec,
+            hardwareDecoding: true,
+            fullColorRange: activeStreamOptions.fullColorRange,
+            enable10Bit: activeStreamOptions.enable10Bit,
+            enableYuv444: activeStreamOptions.enableYuv444,
+            sharpeningPercent: activeStreamOptions.sharpeningPercent
+        )
+        updateDefaultStreamOptions(opts)
+    }
+
+    public func updateDefaultStreamOptions(_ newOptions: StreamOptions) {
+        let normalized = StreamOptions.normalize(newOptions)
+        activeStreamOptions = normalized
+        settings.defaultStream = normalized
+        persistSettingsQuietly()
+        rebuildUnifiedDevices()
+    }
+
+    public func updateSessionPreferences(autoMatch: Bool, autoClipboard: Bool) {
+        settings.autoMatchResolution = autoMatch
+        settings.autoSyncClipboard = autoClipboard
+        persistSettingsQuietly()
+    }
+
+    // MARK: - Smart Route Resolution & Connect / Pair
+
+    private struct ResolvedRoute {
+        let targetHost: String
+        let linkHint: String
+        let usingEasyTierTunnel: Bool
+        let targetVirtualIp: String?
+        let sunshinePort: Int
+        let agentPort: Int
+        let peerInfo: AgentPeerInfoDto?
+    }
+
+    private func resolveRouteForDevice(_ dev: UnifiedDeviceItem) async -> ResolvedRoute? {
+        if dev.isCloudSynced, let synced = dev.syncedDevice, let acct = settings.account, let mesh = acct.meshConfig {
+            let agentPort = synced.agentPort > 0 ? synced.agentPort : AgentIpcConstants.defaultAgentPort
+            let sunshinePort = synced.sunshinePort > 0 ? synced.sunshinePort : 47989
+
+            // 1. Prefer LAN direct probe first (avoids local tunnel overhead on same Wi-Fi)
+            if let lanIp = synced.lanIpv4?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !lanIp.isEmpty,
+               !lanIp.hasPrefix("127.") {
+                connectingStatusMessage = "正在探测局域网直连 \(lanIp)…"
+                let (ok, info, _) = await peerClient.getInfo(
+                    targetHost: lanIp,
+                    agentPort: agentPort,
+                    agentAuthKey: mesh.agentAuthKey,
+                    timeoutOverride: 2.0
+                )
+                if ok, let info,
+                   (info.deviceKey.isEmpty || synced.deviceKey.isEmpty || info.deviceKey.caseInsensitiveCompare(synced.deviceKey) == .orderedSame) {
+                    return ResolvedRoute(
+                        targetHost: lanIp,
+                        linkHint: "局域网直连",
+                        usingEasyTierTunnel: false,
+                        targetVirtualIp: nil,
+                        sunshinePort: sunshinePort,
+                        agentPort: agentPort,
+                        peerInfo: info
+                    )
+                }
+            }
+
+            // 2. Fall back to EasyTier no-tun local 127.0.0.1 port_forward tunnel
+            let virtualIp = synced.virtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !virtualIp.isEmpty {
+                connectingStatusMessage = "正在建立 EasyTier no-tun 隧道 (\(virtualIp))…"
+                let tunnelReady = await configureAndAwaitNoTunTunnel(
+                    targetVirtualIp: virtualIp,
+                    sunshinePort: sunshinePort,
+                    agentPort: agentPort
+                )
+                if tunnelReady {
+                    let (ok, info, _) = await peerClient.getInfo(
+                        targetHost: "127.0.0.1",
+                        agentPort: agentPort,
+                        agentAuthKey: mesh.agentAuthKey,
+                        timeoutOverride: 4.0
+                    )
+                    return ResolvedRoute(
+                        targetHost: "127.0.0.1",
+                        linkHint: dev.linkBadgeText.contains("中继") ? "EasyTier 中继" : "EasyTier 隧道",
+                        usingEasyTierTunnel: true,
+                        targetVirtualIp: virtualIp,
+                        sunshinePort: sunshinePort,
+                        agentPort: agentPort,
+                        peerInfo: ok ? info : nil
+                    )
+                }
+            }
+
+            // 3. Final direct fallback if neither LAN probe nor EasyTier succeeded
+            return ResolvedRoute(
+                targetHost: dev.primaryHost,
+                linkHint: dev.linkBadgeText,
+                usingEasyTierTunnel: false,
+                targetVirtualIp: nil,
+                sunshinePort: sunshinePort,
+                agentPort: agentPort,
+                peerInfo: nil
+            )
+        }
+
+        // Manual device: check if hostAddress matches an EasyTier virtual IP
+        let host = dev.primaryHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isMeshPeerIp = easyTierPeerRows.contains {
+            !$0.isSelf && $0.peer.virtualIpv4.caseInsensitiveCompare(host) == .orderedSame
+        }
+        if isMeshPeerIp || (easyTierRunning && isPrivateMeshIp(host)) {
+            connectingStatusMessage = "正在通过 EasyTier no-tun 转发至 \(host)…"
+            if await configureAndAwaitNoTunTunnel(targetVirtualIp: host, sunshinePort: 47989, agentPort: AgentIpcConstants.defaultAgentPort) {
+                return ResolvedRoute(
+                    targetHost: "127.0.0.1",
+                    linkHint: "EasyTier 隧道",
+                    usingEasyTierTunnel: true,
+                    targetVirtualIp: host,
+                    sunshinePort: 47989,
+                    agentPort: AgentIpcConstants.defaultAgentPort,
+                    peerInfo: nil
+                )
+            }
+        }
+
+        return ResolvedRoute(
+            targetHost: host,
+            linkHint: "局域网直连",
+            usingEasyTierTunnel: false,
+            targetVirtualIp: nil,
+            sunshinePort: 47989,
+            agentPort: AgentIpcConstants.defaultAgentPort,
+            peerInfo: nil
+        )
+    }
+
+    public func connectDevice(_ dev: UnifiedDeviceItem, securityPin: String? = nil) async {
+        if isConnectingOrPairing { return }
+        selectedDeviceKey = dev.uniqueKey
+
+        if dev.isCloudSynced, let synced = dev.syncedDevice {
+            let lockStatus = RemoteControlLockPolicy.parseStatus(synced.remoteControlState)
+            let isMine = synced.controlledByDeviceKey?.caseInsensitiveCompare(localDeviceKey) == .orderedSame
+            let check = RemoteControlLockPolicy.canInitiateConnection(targetStatus: lockStatus, isControlledByLocal: isMine)
+            if !check.allowed {
+                showBanner(check.blockReason ?? "目标设备当前不可连接。", tone: .warning)
+                return
+            }
+        }
+
+        isConnectingOrPairing = true
+        connectingStatusMessage = "正在解析连接路径…"
+        defer {
+            isConnectingOrPairing = false
+            connectingStatusMessage = nil
+        }
+
+        guard let route = await resolveRouteForDevice(dev) else {
+            showBanner("无法解析「\(dev.displayName)」的有效网络路径。", tone: .danger)
+            return
+        }
+
+        if let peerInfo = route.peerInfo {
+            if peerInfo.isBeingControlled {
+                let by = peerInfo.controlledByName ?? "其他设备"
+                showBanner("「\(dev.displayName)」正被「\(by)」远控中，暂不可连接。", tone: .warning)
+                return
+            }
+            if peerInfo.isControllingOther {
+                showBanner("「\(dev.displayName)」当前正在远控其他设备，期间不可被远控。", tone: .warning)
+                return
+            }
+        }
+
+        var peerContext: AgentPeerSessionContext? = nil
+        var lockContext: RemoteSessionLockContext? = nil
+
+        if dev.isCloudSynced, let synced = dev.syncedDevice, let acct = settings.account, let mesh = acct.meshConfig {
+            if !mesh.agentAuthKey.isEmpty {
+                peerContext = AgentPeerSessionContext(agentPort: route.agentPort, agentAuthKey: mesh.agentAuthKey)
+            }
+            let sessionToken = SecretProtector.tryUnprotect(acct.protectedSessionToken)
+            lockContext = RemoteSessionLockContext(
+                localDeviceKey: localDeviceKey,
+                localDeviceName: localDisplayName,
+                targetDeviceKey: synced.deviceKey,
+                syncServerUrl: acct.serverUrl,
+                syncSessionToken: sessionToken,
+                syncServerCertThumbprint: acct.serverCertThumbprint,
+                onSyncedDevicesUpdated: { [weak self] devices in
+                    Task { @MainActor [weak self] in
+                        self?.syncedDevices = devices
+                        self?.rebuildUnifiedDevices()
+                    }
+                }
+            )
+
+            // Pre-flight zero-PIN auto-pair or security PIN check
+            if let peerCtx = peerContext {
+                connectingStatusMessage = "正在核验设备配对状态…"
+                let gsClient = makeGameStreamClient()
+                let info = try? await gsClient.getServerInfo(host: route.targetHost)
+                if info?.pairStatus != 1 {
+                    connectingStatusMessage = "正在进行零 PIN 安全配对…"
+                    let pairResult = await autoPairOrchestrator.nativeAutoPair(
+                        gsClient: gsClient,
+                        targetHost: route.targetHost,
+                        agentPort: peerCtx.agentPort,
+                        agentAuthKey: peerCtx.agentAuthKey,
+                        clientName: localDisplayName,
+                        securityPin: securityPin
+                    )
+                    switch pairResult.status {
+                    case .needSecurityPin, .invalidSecurityPin:
+                        securityPinPromptDevice = dev
+                        securityPinPromptHint = pairResult.message
+                        showBanner(pairResult.message, tone: .warning)
+                        return
+                    case .failed:
+                        showBanner("自动配对提示：\(pairResult.message)", tone: .warning)
+                    case .succeeded:
+                        securityPinPromptDevice = nil
+                        connectSecurityPinInput = ""
+                    }
+                }
+            }
+        }
+
+        securityPinPromptDevice = nil
+        connectSecurityPinInput = ""
+
+        var profile = dev.toDeviceProfile(overrideHost: route.targetHost)
+        if dev.isCloudSynced {
+            profile = (try? DeviceProfile.create(
+                name: dev.displayName,
+                hostAddress: route.targetHost,
+                stream: activeStreamOptions,
+                streamAppName: dev.streamAppName
+            )) ?? profile
+        }
+
+        activeSessionLaunch = ActiveMobileSessionLaunch(
+            device: profile,
+            targetHost: route.targetHost,
+            linkHint: route.linkHint,
+            usingEasyTierTunnel: route.usingEasyTierTunnel,
+            targetVirtualIp: route.targetVirtualIp,
+            targetSunshinePort: route.sunshinePort,
+            targetAgentPort: route.agentPort,
+            peerContext: peerContext,
+            lockContext: lockContext
+        )
+    }
+
+    public func pairDevice(_ dev: UnifiedDeviceItem) async {
+        if isConnectingOrPairing { return }
+        selectedDeviceKey = dev.uniqueKey
+        isConnectingOrPairing = true
+        connectingStatusMessage = "正在准备配对…"
+        defer {
+            isConnectingOrPairing = false
+            connectingStatusMessage = nil
+        }
+
+        let gsClient = makeGameStreamClient()
+        let route = await resolveRouteForDevice(dev)
+        let host = route?.targetHost ?? dev.primaryHost
+
+        if dev.isCloudSynced, let synced = dev.syncedDevice, let mesh = settings.account?.meshConfig, !mesh.agentAuthKey.isEmpty {
+            let port = route?.agentPort ?? (synced.agentPort > 0 ? synced.agentPort : AgentIpcConstants.defaultAgentPort)
+            let result = await autoPairOrchestrator.nativeAutoPair(
+                gsClient: gsClient,
+                targetHost: host,
+                agentPort: port,
+                agentAuthKey: mesh.agentAuthKey,
+                clientName: localDisplayName,
+                securityPin: connectSecurityPinInput.isEmpty ? nil : connectSecurityPinInput
+            )
+            switch result.status {
+            case .succeeded:
+                showBanner("「\(dev.displayName)」零 PIN 安全配对成功！", tone: .ready)
+                return
+            case .needSecurityPin, .invalidSecurityPin:
+                securityPinPromptDevice = dev
+                securityPinPromptHint = result.message
+                showBanner(result.message, tone: .warning)
+                return
+            case .failed:
+                break // Fall through to manual 4-digit PIN pairing
+            }
+        }
+
+        let pin = String(format: "%04d", Int.random(in: 0..<10_000))
+        manualPairPin = pin
+        manualPairDeviceName = dev.displayName
+
+        do {
+            let (ok, message) = try await gsClient.pairWithPin(host: host, pin: pin)
+            manualPairPin = nil
+            manualPairDeviceName = nil
+            showBanner(message, tone: ok ? .ready : .warning)
+        } catch {
+            manualPairPin = nil
+            manualPairDeviceName = nil
+            showBanner("配对失败：\(error.localizedDescription)", tone: .danger)
+        }
+    }
+
+    public func cancelManualPinDisplay() {
+        manualPairPin = nil
+        manualPairDeviceName = nil
+    }
+
+    // MARK: - Account Sync & TOFU TLS
+
+    public func submitSyncAuth(trustObservedThumbprint: String? = nil) async {
+        if isAuthBusy { return }
+        let serverUrl = syncServerUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let username = syncUsernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = syncPasswordInput
+        let inviteCode = syncInviteCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !serverUrl.isEmpty, !username.isEmpty, !password.isEmpty else {
+            syncAccountFeedback = "请填写同步服务器地址、用户名和密码。"
+            syncAccountFeedbackIsError = true
+            return
+        }
+        if isRegisterMode && inviteCode.isEmpty {
+            syncAccountFeedback = "注册账号时请填写管理员提供的邀请码。"
+            syncAccountFeedbackIsError = true
+            return
+        }
+
+        isAuthBusy = true
+        syncAccountFeedback = nil
+        syncAccountFeedbackIsError = false
+        defer { isAuthBusy = false }
+
+        do {
+            let normalizedUrl = try SyncApiClient.normalizeServerUrl(serverUrl)
+            let existingThumbprint: String?
+            if let trustObservedThumbprint {
+                existingThumbprint = trustObservedThumbprint
+            } else if settings.account?.serverUrl.caseInsensitiveCompare(normalizedUrl) == .orderedSame {
+                existingThumbprint = settings.account?.serverCertThumbprint
+            } else {
+                existingThumbprint = nil
+            }
+
+            let authResult: SyncAuthResult
+            if isRegisterMode {
+                authResult = try await syncApi.register(
+                    serverUrl: normalizedUrl,
+                    username: username,
+                    password: password,
+                    inviteCode: inviteCode,
+                    expectedThumbprint: existingThumbprint,
+                    allowTrustOnFirstUse: existingThumbprint == nil
+                )
+            } else {
+                authResult = try await syncApi.login(
+                    serverUrl: normalizedUrl,
+                    username: username,
+                    password: password,
+                    expectedThumbprint: existingThumbprint,
+                    allowTrustOnFirstUse: existingThumbprint == nil
+                )
+            }
+
+            let protectedToken = try SecretProtector.protectCurrentUser(authResult.token)
+            let thumbprint = authResult.observedCertThumbprint ?? existingThumbprint
+            settings.account = AccountSettings(
+                serverUrl: normalizedUrl,
+                serverCertThumbprint: thumbprint,
+                userId: authResult.user.id,
+                username: authResult.user.username,
+                protectedSessionToken: protectedToken,
+                meshConfig: authResult.meshConfig,
+                assignedVirtualIpv4: settings.account?.assignedVirtualIpv4,
+                autoSyncEnabled: true
+            )
+
+            settings.easyTier = EasyTierConfig(
+                enabled: true,
+                networkName: authResult.meshConfig.networkName,
+                networkSecret: authResult.meshConfig.networkSecret,
+                virtualIpv4: settings.account?.assignedVirtualIpv4,
+                autoAssignIpv4: settings.account?.assignedVirtualIpv4 == nil,
+                peerUrl: authResult.meshConfig.peerUrl,
+                fallbackPeerUrl: authResult.meshConfig.fallbackWsUrl,
+                enableRelayFallback: true,
+                autoStartWithApp: true
+            )
+            syncPasswordInput = ""
+            syncInviteCodeInput = ""
+            showResetTlsTrustButton = (thumbprint?.isEmpty == false)
+            syncManualEasyTierFieldsFromSettings()
+            try settingsStore.save(settings)
+
+            await performCloudCheckin(silent: false)
+            await startEasyTier(silent: true)
+
+            syncAccountFeedback = "已登录账号「\(authResult.user.username)」，自动同步与 EasyTier no-tun 组网已就绪。"
+            syncAccountFeedbackIsError = false
+            showBanner("账号「\(authResult.user.username)」登录并同步成功。", tone: .ready)
+        } catch let err as SyncApiError {
+            if case let .certificateMismatch(expected, actual) = err {
+                showResetTlsTrustButton = true
+                pendingTlsMismatchPrompt = TlsFingerprintMismatchPrompt(expectedThumbprint: expected, actualThumbprint: actual)
+            }
+            syncAccountFeedback = err.localizedDescription
+            syncAccountFeedbackIsError = true
+        } catch {
+            syncAccountFeedback = error.localizedDescription
+            syncAccountFeedbackIsError = true
+        }
+    }
+
+    public func trustPendingTlsFingerprintAndRetry() async {
+        guard let prompt = pendingTlsMismatchPrompt else { return }
+        pendingTlsMismatchPrompt = nil
+        settings.account?.serverCertThumbprint = prompt.actualThumbprint
+        persistSettingsQuietly()
+        await submitSyncAuth(trustObservedThumbprint: prompt.actualThumbprint)
+    }
+
+    public func resetTlsTrust() {
+        settings.account?.serverCertThumbprint = nil
+        showResetTlsTrustButton = false
+        pendingTlsMismatchPrompt = nil
+        persistSettingsQuietly()
+        syncAccountFeedback = "已清空本地服务器 TLS 指纹信任，下次登录将重新 TOFU 验证。"
+        syncAccountFeedbackIsError = false
+    }
+
+    public func syncNow() async {
+        await performCloudCheckin(silent: false)
+        await refreshEasyTierStatus()
+    }
+
+    public func performCloudCheckin(silent: Bool) async {
+        guard let acct = settings.account,
+              let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty else {
+            return
+        }
+        if isSyncingDevices { return }
+        isSyncingDevices = true
+        defer { isSyncingDevices = false }
+
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let osStr = "iOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion) (arm64)"
+
+        let req = SyncCheckinRequest(
+            deviceKey: localDeviceKey,
+            name: localDisplayName,
+            hostname: UIDevice.current.name,
+            lanIpv4: localNetworkInfo.ipv4Addresses.first,
+            lanIpv6: localNetworkInfo.ipv6Addresses.first,
+            sunshineReady: false,
+            sunshinePort: 47989,
+            agentPort: AgentIpcConstants.defaultAgentPort,
+            securityPinRequired: false,
+            gpuEncoder: nil,
+            osVersion: osStr
+        )
+
+        do {
+            let result = try await syncApi.checkinDevice(
+                serverUrl: acct.serverUrl,
+                sessionToken: token,
+                requestBody: req,
+                expectedThumbprint: acct.serverCertThumbprint,
+                allowTrustOnFirstUse: acct.serverCertThumbprint == nil
+            )
+            syncedDevices = result.devices
+            if !result.device.virtualIpv4.isEmpty {
+                settings.account?.assignedVirtualIpv4 = result.device.virtualIpv4
+                if var et = settings.easyTier {
+                    et.virtualIpv4 = "\(result.device.virtualIpv4)/24"
+                    et.autoAssignIpv4 = false
+                    settings.easyTier = et
+                    syncManualEasyTierFieldsFromSettings()
+                }
+            }
+            if let obs = result.observedCertThumbprint, settings.account?.serverCertThumbprint == nil {
+                settings.account?.serverCertThumbprint = obs
+            }
+            persistSettingsQuietly()
+            rebuildUnifiedDevices()
+            await refreshEasyTierStatus()
+
+            if !silent {
+                let remoteCount = remoteSyncedDevices.count
+                let onlineCount = onlineRemoteDeviceCount
+                syncAccountFeedback = "同步成功：虚拟 IP \(result.device.virtualIpv4)，共 \(remoteCount) 台远程设备（\(onlineCount) 台在线）。"
+                syncAccountFeedbackIsError = false
+                showBanner("已同步：\(onlineCount) 台在线 / 共 \(remoteCount) 台远程设备。", tone: .ready)
+            }
+        } catch let err as SyncApiError {
+            if case let .certificateMismatch(expected, actual) = err {
+                showResetTlsTrustButton = true
+                pendingTlsMismatchPrompt = TlsFingerprintMismatchPrompt(expectedThumbprint: expected, actualThumbprint: actual)
+            } else if case .apiError(let statusCode, _, _) = err, statusCode == 401 {
+                settings.account?.protectedSessionToken = ""
+                syncedDevices = []
+                persistSettingsQuietly()
+                rebuildUnifiedDevices()
+                syncAccountFeedback = "账号会话已过期，请重新输入密码登录。"
+                syncAccountFeedbackIsError = true
+                showBanner("账号会话已过期，请前往「网络与账号」重新登录。", tone: .warning)
+                return
+            }
+            if !silent {
+                syncAccountFeedback = "同步失败：\(err.localizedDescription)"
+                syncAccountFeedbackIsError = true
+            }
+        } catch {
+            if !silent {
+                syncAccountFeedback = "同步失败：\(error.localizedDescription)"
+                syncAccountFeedbackIsError = true
+            }
+        }
+    }
+
+    public func logoutAccount() async {
+        if let acct = settings.account,
+           let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty {
+            try? await syncApi.logout(
+                serverUrl: acct.serverUrl,
+                sessionToken: token,
+                expectedThumbprint: acct.serverCertThumbprint
+            )
+        }
+        let preservedUrl = settings.account?.serverUrl ?? ""
+        settings.account = nil
+        syncedDevices = []
+        syncServerUrlInput = preservedUrl
+        syncAccountFeedback = "已退出同步账号。"
+        syncAccountFeedbackIsError = false
+        persistSettingsQuietly()
+        await stopEasyTier(silent: true)
+        rebuildUnifiedDevices()
+        showBanner("已退出同步账号。", tone: .neutral)
+    }
+
+    // MARK: - EasyTier No-Tun Control
+
+    private func ensureEasyTierStartedIfConfigured() async {
+        guard easyTierBridge.isAvailable, !easyTierRunning else { return }
+        guard let et = settings.easyTier, et.enabled, !et.networkName.isEmpty, !et.networkSecret.isEmpty else {
+            return
+        }
+        await startEasyTier(silent: true)
+    }
+
+    public func startEasyTier(silent: Bool = false) async {
+        guard easyTierBridge.isAvailable else {
+            easyTierDetailMessage = "未链接 libeasytier_ffi.a（等待原生库构建）"
+            if !silent { showBanner("当前构建未包含 EasyTier FFI 原生库，请使用局域网直连或重新打包。", tone: .warning) }
+            return
+        }
+        guard let config = settings.easyTier, !config.networkName.isEmpty, !config.networkSecret.isEmpty else {
+            if !silent { showBanner("请先登录同步账号或展开填写手动组网参数。", tone: .warning) }
+            return
+        }
+
+        do {
+            let targetIp = activeTunnelTargetIp ?? remoteSyncedDevices.first(where: { $0.isOnline && !$0.virtualIpv4.isEmpty })?.virtualIpv4
+            let noTunCfg = try buildNoTunConfig(
+                from: config,
+                targetVirtualIp: targetIp,
+                sunshinePort: activeTunnelSunshinePort,
+                agentPort: activeTunnelAgentPort
+            )
+            try easyTierBridge.start(config: noTunCfg)
+            easyTierRunning = true
+            easyTierDetailMessage = "EasyTier no-tun 隧道运行中（无需 VPN 权限）"
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await refreshEasyTierStatus()
+            if !silent {
+                showBanner("EasyTier no-tun 虚拟组网已启动。", tone: .ready)
+            }
+        } catch {
+            easyTierRunning = false
+            easyTierDetailMessage = "EasyTier 启动失败：\(error.localizedDescription)"
+            if !silent { showBanner(easyTierDetailMessage, tone: .danger) }
+        }
+    }
+
+    public func stopEasyTier(silent: Bool = false) async {
+        try? easyTierBridge.stop()
+        easyTierRunning = false
+        activeTunnelTargetIp = nil
+        easyTierPeerRows = []
+        easyTierDetailMessage = "EasyTier no-tun 隧道已停止"
+        if !silent {
+            showBanner("已停止 EasyTier 虚拟组网。", tone: .neutral)
+        }
+    }
+
+    public func saveManualEasyTierConfig() async {
+        let draft = EasyTierConfig(
+            enabled: true,
+            networkName: manualEasyTierNetworkName.trimmingCharacters(in: .whitespacesAndNewlines),
+            networkSecret: manualEasyTierSecret.trimmingCharacters(in: .whitespacesAndNewlines),
+            virtualIpv4: manualEasyTierAutoAssign ? nil : manualEasyTierVirtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines),
+            autoAssignIpv4: manualEasyTierAutoAssign,
+            peerUrl: manualEasyTierPeerUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            fallbackPeerUrl: settings.easyTier?.fallbackPeerUrl,
+            enableRelayFallback: true,
+            autoStartWithApp: true
+        )
+        do {
+            let validated = try EasyTierConfig.validate(draft)
+            settings.easyTier = validated
+            try settingsStore.save(settings)
+            easyTierFeedback = "组网参数已保存。"
+            showBanner("EasyTier no-tun 组网参数已保存。", tone: .ready)
+        } catch {
+            easyTierFeedback = error.localizedDescription
+        }
+    }
+
+    public func refreshEasyTierStatus() async {
+        easyTierAvailable = easyTierBridge.isAvailable
+        guard easyTierBridge.isAvailable else {
+            easyTierDetailMessage = "未链接 EasyTier FFI 原生库"
+            return
+        }
+        let infos = (try? easyTierBridge.collectNetworkInfos()) ?? []
+        let primary = infos.first
+        let running = easyTierBridge.isRunning || (primary?.running ?? false)
+        easyTierRunning = running
+        if let v4 = infos.compactMap(\.localVirtualIpv4).first(where: { !$0.isEmpty }) {
+            easyTierVirtualIpv4 = v4
+        }
+        let allPeers = infos.flatMap(\.peers)
+        if running {
+            easyTierDetailMessage = "no-tun 运行中 · 已发现 \(allPeers.count) 个节点"
+        } else if let err = primary?.errorMessage, !err.isEmpty {
+            easyTierDetailMessage = "EasyTier 异常：\(err)"
+        } else {
+            easyTierDetailMessage = "EasyTier no-tun 未启动"
+        }
+        rebuildEasyTierPeerRows(from: allPeers)
+        rebuildUnifiedDevices()
+    }
+
+    private func configureAndAwaitNoTunTunnel(
+        targetVirtualIp: String,
+        sunshinePort: Int,
+        agentPort: Int
+    ) async -> Bool {
+        guard easyTierBridge.isAvailable,
+              let config = settings.easyTier,
+              !config.networkName.isEmpty,
+              !config.networkSecret.isEmpty else {
+            return false
+        }
+
+        let needsReconfigure = !easyTierRunning ||
+            activeTunnelTargetIp?.caseInsensitiveCompare(targetVirtualIp) != .orderedSame ||
+            activeTunnelSunshinePort != sunshinePort ||
+            activeTunnelAgentPort != agentPort
+
+        if needsReconfigure {
+            do {
+                if let mesh = settings.account?.meshConfig {
+                    try easyTierBridge.reconfigure(
+                        forTargetVirtualIp: targetVirtualIp,
+                        sunshinePort: sunshinePort,
+                        agentPort: agentPort,
+                        meshConfig: mesh,
+                        assignedVirtualIp: settings.account?.assignedVirtualIpv4,
+                        hostname: localDisplayName
+                    )
+                } else {
+                    let noTunCfg = try buildNoTunConfig(
+                        from: config,
+                        targetVirtualIp: targetVirtualIp,
+                        sunshinePort: sunshinePort,
+                        agentPort: agentPort
+                    )
+                    try easyTierBridge.start(config: noTunCfg)
+                }
+                activeTunnelTargetIp = targetVirtualIp
+                activeTunnelSunshinePort = sunshinePort
+                activeTunnelAgentPort = agentPort
+                easyTierRunning = true
+            } catch {
+                return false
+            }
+        }
+
+        // Allow brief time for local port_forward listener + peer route handshake
+        for _ in 0..<8 {
+            let infos = (try? easyTierBridge.collectNetworkInfos()) ?? []
+            let peers = infos.flatMap(\.peers)
+            let hasPeer = peers.contains {
+                !$0.isSelf && $0.virtualIpv4.caseInsensitiveCompare(targetVirtualIp) == .orderedSame
+            }
+            if hasPeer {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return easyTierRunning
+    }
+
+    private func buildNoTunConfig(
+        from config: EasyTierConfig,
+        targetVirtualIp: String?,
+        sunshinePort: Int,
+        agentPort: Int
+    ) throws -> EasyTierNoTunConfig {
+        let assignedOrStatic = config.autoAssignIpv4
+            ? settings.account?.assignedVirtualIpv4
+            : (config.virtualIpv4 ?? settings.account?.assignedVirtualIpv4)
+
+        return try EasyTierNoTunConfigBuilder.build(
+            networkName: config.networkName,
+            networkSecret: config.networkSecret,
+            peerUrls: config.getEffectivePeerUrls(),
+            assignedVirtualIp: assignedOrStatic,
+            targetVirtualIp: targetVirtualIp,
+            sunshinePort: sunshinePort,
+            agentPort: agentPort,
+            hostname: localDisplayName
+        )
+    }
+
+    public func addPeerAsDevice(_ row: EasyTierPeerRow) {
+        let host = row.peer.virtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return }
+        let name = row.peer.hostname.isEmpty ? "节点 \(host)" : String(row.peer.hostname.prefix(40))
+        do {
+            let profile = try DeviceProfile.create(name: name, hostAddress: host, stream: activeStreamOptions)
+            settings.devices.append(profile)
+            try settingsStore.save(settings)
+            rebuildUnifiedDevices()
+            rebuildEasyTierPeerRows(from: easyTierPeerRows.map(\.peer))
+            showBanner("已将节点「\(name)」(\(host)) 添加至我的设备。", tone: .ready)
+        } catch {
+            showBanner("添加节点失败：\(error.localizedDescription)", tone: .danger)
+        }
+    }
+
+    private func rebuildEasyTierPeerRows(from peers: [EasyTierPeerInfo]) {
+        let localV4 = effectiveLocalVirtualIpv4
+        let assignedV4 = settings.account?.assignedVirtualIpv4
+        let localHost = UIDevice.current.name
+
+        easyTierPeerRows = peers.enumerated().map { idx, peer in
+            let isSelf = DeviceIdentityHelper.isLocalPeer(
+                peer,
+                localVirtualIpv4: localV4,
+                assignedVirtualIpv4: assignedV4,
+                localHostName: localHost
+            )
+            let cls = DeviceIdentityHelper.classifyPeer(
+                peer,
+                isSelf: isSelf,
+                syncedDevices: syncedDevices,
+                localDevices: settings.devices
+            )
+            let (badgeText, tone): (String, RDStatusBadge.Tone) = {
+                if isSelf { return (EasyTierPeerHelpers.connectionTypeSelf, .accent) }
+                if peer.connectionType == EasyTierPeerHelpers.connectionTypeP2P { return (EasyTierPeerHelpers.connectionTypeP2P, .ready) }
+                if peer.connectionType == EasyTierPeerHelpers.connectionTypeRelay { return (EasyTierPeerHelpers.connectionTypeRelay, .warning) }
+                return (peer.connectionType.isEmpty ? EasyTierPeerHelpers.connectionTypeUnknown : peer.connectionType, .neutral)
+            }()
+            let latText = peer.latencyMs.map { String(format: "%.1f ms", $0) } ?? "--"
+            let protoText = peer.protocolName.isEmpty ? (isSelf ? "local" : "--") : peer.protocolName
+            let displayHost = peer.hostname.isEmpty ? (isSelf ? localDisplayName : "未命名节点") : peer.hostname
+            let displayIp = peer.virtualIpv4.isEmpty ? "等待分配 IP" : peer.virtualIpv4
+
+            return EasyTierPeerRow(
+                id: "\(idx)-\(peer.hostname)-\(peer.virtualIpv4)",
+                peer: peer,
+                isSelf: isSelf,
+                classification: cls,
+                displayHostname: displayHost,
+                displayVirtualIpv4: displayIp,
+                connectionBadgeText: badgeText,
+                connectionBadgeTone: tone,
+                latencyText: latText,
+                protocolText: protoText
+            )
+        }
+    }
+
+    private func syncManualEasyTierFieldsFromSettings() {
+        let et = settings.easyTier ?? EasyTierConfig()
+        manualEasyTierPeerUrl = et.peerUrl
+        manualEasyTierNetworkName = et.networkName
+        manualEasyTierSecret = et.networkSecret
+        manualEasyTierVirtualIpv4 = et.virtualIpv4 ?? ""
+        manualEasyTierAutoAssign = et.autoAssignIpv4
+    }
+
+    // MARK: - Helpers
+
+    public func copyToPasteboard(_ text: String) {
+        UIPasteboard.general.string = text
+    }
+
+    private func persistSettingsQuietly() {
+        try? settingsStore.save(settings)
+    }
+
+    private func makeGameStreamClient() -> GameStreamClient {
+        if cachedIdentity == nil {
+            cachedIdentity = try? GameStreamIdentity.loadOrCreate()
+        }
+        let identity = cachedIdentity ?? (try! GameStreamIdentity.loadOrCreate())
+        return GameStreamClient(identity: identity)
+    }
+
+    private func isPrivateMeshIp(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 10 || (parts[0] == 100 && parts[1] >= 64 && parts[1] <= 127)
+    }
+
+    private static func parseOsBadge(_ osVersion: String?) -> String? {
+        guard let raw = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        if lower.contains("windows") || lower.contains("win32") { return "Windows" }
+        if lower.contains("darwin") || lower.contains("macos") || lower.contains("os x") { return "macOS" }
+        if lower.contains("ios") || lower.contains("ipados") { return "iOS" }
+        if lower.contains("ubuntu") || lower.contains("linux") || lower.contains("debian") { return "Linux" }
+        return String(raw.prefix(12))
+    }
+
+    private static func resolveCloudDeviceBadge(
+        synced: SyncedDeviceInfo,
+        peers: [EasyTierPeerInfo],
+        lockStatus: DeviceRemoteControlStatus,
+        isControlledByMe: Bool
+    ) -> (String, RDStatusBadge.Tone, Bool, String?) {
+        if lockStatus == .beingControlled && !isControlledByMe {
+            let byName = synced.controlledByDeviceName ?? "其他设备"
+            return ("被远控中", .warning, true, "正被「\(byName)」远控")
+        }
+        if lockStatus == .controlling {
+            let target = synced.controllingTargetDeviceName ?? "其他设备"
+            return ("正在远控", .purple, true, "正在远控「\(target)」")
+        }
+        if !synced.isOnline {
+            return ("离线", .neutral, false, nil)
+        }
+        if let peer = peers.first(where: { !$0.isSelf && $0.virtualIpv4.caseInsensitiveCompare(synced.virtualIpv4) == .orderedSame }) {
+            if peer.connectionType == EasyTierPeerHelpers.connectionTypeP2P {
+                return ("直连 P2P", .ready, false, nil)
+            }
+            if peer.connectionType == EasyTierPeerHelpers.connectionTypeRelay {
+                return ("中继 Relay", .warning, false, nil)
+            }
+        }
+        return (synced.sunshineReady ? "在线就绪" : "在线", synced.sunshineReady ? .ready : .accent, false, nil)
+    }
+}
