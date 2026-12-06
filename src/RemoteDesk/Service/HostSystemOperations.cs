@@ -437,7 +437,7 @@ internal sealed class HostSystemOperations : IDisposable
             var ok = CreateProcessAsUserW(
                 sysPrimaryToken,
                 exePath,
-                cmdLine,
+                new StringBuilder(cmdLine),
                 IntPtr.Zero,
                 IntPtr.Zero,
                 false,
@@ -453,7 +453,7 @@ internal sealed class HostSystemOperations : IDisposable
                 ok = CreateProcessAsUserW(
                     sysPrimaryToken,
                     exePath,
-                    cmdLine,
+                    new StringBuilder(cmdLine),
                     IntPtr.Zero,
                     IntPtr.Zero,
                     false,
@@ -473,20 +473,12 @@ internal sealed class HostSystemOperations : IDisposable
             processHandle = pi.hProcess;
             threadHandle = pi.hThread;
 
+            var assignedToNewJob = false;
             if (jobHandle != IntPtr.Zero)
             {
                 if (AssignProcessToJobObject(jobHandle, processHandle))
                 {
-                    IntPtr previousJob;
-                    lock (_sunshineJobLock)
-                    {
-                        previousJob = _sunshineJobHandle;
-                        _sunshineJobHandle = jobHandle;
-                        jobHandle = IntPtr.Zero;
-                    }
-
-                    if (previousJob != IntPtr.Zero)
-                        CloseHandle(previousJob);
+                    assignedToNewJob = true;
                 }
                 else
                 {
@@ -497,8 +489,23 @@ internal sealed class HostSystemOperations : IDisposable
             if (ResumeThread(threadHandle) == unchecked((uint)-1))
             {
                 _logger?.Invoke($"ResumeThread(pid={pi.dwProcessId}) failed: {Marshal.GetLastWin32Error()}");
-                CloseTrackedSunshineJobObject();
+                if (!TerminateProcess(processHandle, 1))
+                    _logger?.Invoke($"TerminateProcess(pid={pi.dwProcessId}) after ResumeThread failure failed: {Marshal.GetLastWin32Error()}");
                 return false;
+            }
+
+            if (assignedToNewJob)
+            {
+                IntPtr previousJob;
+                lock (_sunshineJobLock)
+                {
+                    previousJob = _sunshineJobHandle;
+                    _sunshineJobHandle = jobHandle;
+                    jobHandle = IntPtr.Zero;
+                }
+
+                if (previousJob != IntPtr.Zero)
+                    CloseHandle(previousJob);
             }
 
             _logger?.Invoke($"Started LocalSystem interactive process '{Path.GetFileName(exePath)}' (pid={pi.dwProcessId}, session={consoleSessionId}).");
@@ -550,7 +557,7 @@ internal sealed class HostSystemOperations : IDisposable
             var ok = CreateProcessAsUserW(
                 primaryToken,
                 exePath,
-                cmdLine,
+                new StringBuilder(cmdLine),
                 IntPtr.Zero,
                 IntPtr.Zero,
                 false,
@@ -633,9 +640,12 @@ internal sealed class HostSystemOperations : IDisposable
         var buffer = IntPtr.Zero;
         try
         {
-            GetTokenInformation(hToken, TokenUser, IntPtr.Zero, 0, out var neededBytes);
-            if (neededBytes == 0)
+            if (GetTokenInformation(hToken, TokenUser, IntPtr.Zero, 0, out var neededBytes) ||
+                Marshal.GetLastWin32Error() != ErrorInsufficientBuffer ||
+                neededBytes == 0)
+            {
                 return false;
+            }
 
             buffer = Marshal.AllocHGlobal((int)neededBytes);
             if (!GetTokenInformation(hToken, TokenUser, buffer, neededBytes, out _))
@@ -679,6 +689,7 @@ internal sealed class HostSystemOperations : IDisposable
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const int ErrorAccessDenied = 5;
     private const int ErrorInvalidParameter = 87;
+    private const int ErrorInsufficientBuffer = 122;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFOW
@@ -813,7 +824,7 @@ internal sealed class HostSystemOperations : IDisposable
     private static extern bool CreateProcessAsUserW(
         IntPtr hToken,
         string? lpApplicationName,
-        string lpCommandLine,
+        StringBuilder lpCommandLine,
         IntPtr lpProcessAttributes,
         IntPtr lpThreadAttributes,
         [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
@@ -840,6 +851,10 @@ internal sealed class HostSystemOperations : IDisposable
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

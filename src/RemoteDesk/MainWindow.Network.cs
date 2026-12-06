@@ -452,6 +452,9 @@ public partial class MainWindow
                     var runtime = await AgentIpcClient.TryGetStatusAsync(cts.Token);
                     if (runtime is not null)
                     {
+                        if (!cts.IsCancellationRequested)
+                            UpdateCachedDaemonSunshinePrivilege(runtime, refreshBannerIfChanged: true);
+
                         var etInstalled = coreExe is not null;
                         status = new EasyTierStatus(
                             Installed: etInstalled,

@@ -387,6 +387,7 @@ internal sealed class PrivacyCurtainController : IDisposable
         }
 
         _curtainWindow = win;
+        win.Closed += OnCurtainWindowClosed;
         IsEnabled = true;
         Interlocked.Exchange(ref _escapePending, 0);
         InstallEscapeHook();
@@ -401,14 +402,31 @@ internal sealed class PrivacyCurtainController : IDisposable
     {
         UninstallEscapeHook();
         UnregisterEscapeHotkey();
-        if (_curtainWindow is not null)
+        var win = _curtainWindow;
+        _curtainWindow = null;
+        if (win is not null)
         {
-            try { _curtainWindow.Close(); } catch { }
-            _curtainWindow = null;
+            win.Closed -= OnCurtainWindowClosed;
+            try { win.Close(); } catch { }
         }
         IsEnabled = false;
         Interlocked.Exchange(ref _escapePending, 0);
         return new AgentPrivacyResultDto(true, false, Message: "已关闭被控端防窥黑屏。");
+    }
+
+    private void OnCurtainWindowClosed(object? sender, EventArgs e)
+    {
+        if (sender is Window win)
+            win.Closed -= OnCurtainWindowClosed;
+
+        if (!ReferenceEquals(sender, _curtainWindow))
+            return;
+
+        _curtainWindow = null;
+        UninstallEscapeHook();
+        UnregisterEscapeHotkey();
+        IsEnabled = false;
+        Interlocked.Exchange(ref _escapePending, 0);
     }
 
     private static void SyncVirtualBounds(Window win)
@@ -483,7 +501,7 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     private IntPtr CurtainWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == WmHotkey && wParam.ToInt32() == EscapeHotkeyId && IsEnabled)
+        if (msg == WmHotkey && wParam == (IntPtr)EscapeHotkeyId && IsEnabled)
         {
             RequestEscapeDisable();
             handled = true;

@@ -35,6 +35,19 @@ internal sealed record SunshineRuntimeTelemetry(
     bool RunningAsSystem,
     int? SessionId);
 
+internal enum HostPrivilegeBannerMode
+{
+    None,
+    Ready,
+    WarningStandardUser,
+    WarningDaemonNonSystemProcess,
+}
+
+internal sealed record HostPrivilegeBannerDecision(
+    bool HasSystemPrivilege,
+    bool HostActive,
+    HostPrivilegeBannerMode BannerMode);
+
 internal static class SunshinePrivilegePolicy
 {
     public const uint NoActiveConsoleSession = 0xFFFFFFFF;
@@ -199,5 +212,36 @@ internal static class SunshinePrivilegePolicy
             return new SunshineRuntimeTelemetry(false, checked((int)firstNonSystem.SessionId));
 
         return new SunshineRuntimeTelemetry(false, null);
+    }
+
+    public static HostPrivilegeBannerDecision EvaluateHostPrivilegeBanner(
+        bool hostModeEnabled,
+        bool sunshineRunning,
+        bool sunshineServiceRegistered,
+        bool daemonServiceRunning,
+        bool? sunshineRunningAsSystem = null)
+    {
+        var hasSystemPrivilege = sunshineRunning
+            ? (sunshineRunningAsSystem ?? (daemonServiceRunning || sunshineServiceRegistered))
+            : daemonServiceRunning;
+        var hostActive = hostModeEnabled || sunshineRunning;
+
+        HostPrivilegeBannerMode bannerMode;
+        if (hostActive && !hasSystemPrivilege)
+        {
+            bannerMode = daemonServiceRunning && sunshineRunning && sunshineRunningAsSystem == false
+                ? HostPrivilegeBannerMode.WarningDaemonNonSystemProcess
+                : HostPrivilegeBannerMode.WarningStandardUser;
+        }
+        else if (hasSystemPrivilege)
+        {
+            bannerMode = HostPrivilegeBannerMode.Ready;
+        }
+        else
+        {
+            bannerMode = HostPrivilegeBannerMode.None;
+        }
+
+        return new HostPrivilegeBannerDecision(hasSystemPrivilege, hostActive, bannerMode);
     }
 }

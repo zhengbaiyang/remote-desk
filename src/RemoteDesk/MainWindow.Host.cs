@@ -12,6 +12,8 @@ namespace RemoteDesk;
 public partial class MainWindow
 {
     private bool isSyncingSecurityPinToggle;
+    private bool? lastDaemonSunshineRunningAsSystem;
+    private int hostDaemonPrivilegeRefreshInFlight;
 
     private void RefreshHostAndNetworkInfo()
     {
@@ -47,7 +49,8 @@ public partial class MainWindow
                 {
                     if (OperatingSystem.IsWindows() && WindowsServiceInstaller.GetServiceStatus().Running)
                     {
-                        var (ok, _, err) = await AgentIpcClient.StartSunshineAsync();
+                        var (ok, runtime, err) = await AgentIpcClient.StartSunshineAsync();
+                        UpdateCachedDaemonSunshinePrivilege(runtime);
                         ShowStatus(ok
                             ? "已开启本机被控模式，已由后台托管 Sunshine（支持同账号自动静默配对）。"
                             : (err ?? "守护服务启动 Sunshine 失败。"), warning: !ok);
@@ -198,11 +201,21 @@ public partial class MainWindow
             HostSunshinePathText.Text = "未检测到 Sunshine，请前往引擎中心一键安装。";
         }
 
+        if (!daemonRunning)
+            lastDaemonSunshineRunningAsSystem = null;
+
         UpdateHostPrivilegeBanner(
             hostModeEnabled: settings.HostModeEnabled,
             hostStatus: status,
             daemonServiceInstalled: daemonInstalled,
-            daemonServiceRunning: daemonRunning);
+            daemonServiceRunning: daemonRunning,
+            sunshineRunningAsSystem: daemonRunning && status.SunshineRunning ? lastDaemonSunshineRunningAsSystem : null);
+
+        if (daemonRunning && OperatingSystem.IsWindows() &&
+            Interlocked.CompareExchange(ref hostDaemonPrivilegeRefreshInFlight, 1, 0) == 0)
+        {
+            _ = RefreshDaemonSunshinePrivilegeAsync();
+        }
 
         var bridgeReady = sessionBridgeServer?.IsListening == true || daemonRunning;
         if (bridgeReady)
@@ -223,6 +236,54 @@ public partial class MainWindow
         UpdateHostNavIndicator(status.SunshineRunning);
     }
 
+    private void UpdateCachedDaemonSunshinePrivilege(AgentRuntimeStatus? runtime, bool refreshBannerIfChanged = false)
+    {
+        if (runtime is null)
+            return;
+
+        bool? nextValue = runtime is { SunshineRunning: true } ? runtime.SunshineRunningAsSystem : null;
+        if (lastDaemonSunshineRunningAsSystem == nextValue)
+            return;
+
+        lastDaemonSunshineRunningAsSystem = nextValue;
+        if (!refreshBannerIfChanged || !OperatingSystem.IsWindows())
+            return;
+
+        var (daemonInstalled, daemonRunning) = WindowsServiceInstaller.GetServiceStatus();
+        var currentStatus = HostServiceManager.GetHostStatus(ResolveSunshineExecutable());
+        UpdateHostPrivilegeBanner(
+            hostModeEnabled: settings.HostModeEnabled,
+            hostStatus: currentStatus,
+            daemonServiceInstalled: daemonInstalled,
+            daemonServiceRunning: daemonRunning,
+            sunshineRunningAsSystem: daemonRunning && currentStatus.SunshineRunning ? lastDaemonSunshineRunningAsSystem : null);
+    }
+
+    private async Task RefreshDaemonSunshinePrivilegeAsync()
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var runtime = await AgentIpcClient.TryGetStatusAsync(cts.Token).ConfigureAwait(false);
+            if (runtime is null || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return;
+
+            await Dispatcher.InvokeAsync(() =>
+                UpdateCachedDaemonSunshinePrivilege(runtime, refreshBannerIfChanged: true));
+        }
+        catch
+        {
+            // Best-effort background telemetry refresh; ignore IPC or shutdown races.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref hostDaemonPrivilegeRefreshInFlight, 0);
+        }
+    }
+
     /// <summary>
     /// Updates the Host Mode privilege warning/ready banners and Sunshine privilege badge.
     /// Pass <paramref name="sunshineRunningAsSystem"/> from daemon status once available for exact process-level telemetry.
@@ -234,9 +295,14 @@ public partial class MainWindow
         bool daemonServiceRunning,
         bool? sunshineRunningAsSystem = null)
     {
-        var hasSystemPrivilege = sunshineRunningAsSystem
-            ?? (daemonServiceRunning || (hostStatus.SunshineServiceRegistered && hostStatus.SunshineRunning));
-        var hostActive = hostModeEnabled || hostStatus.SunshineRunning;
+        var decision = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+            hostModeEnabled: hostModeEnabled,
+            sunshineRunning: hostStatus.SunshineRunning,
+            sunshineServiceRegistered: hostStatus.SunshineServiceRegistered,
+            daemonServiceRunning: daemonServiceRunning,
+            sunshineRunningAsSystem: sunshineRunningAsSystem);
+        var hasSystemPrivilege = decision.HasSystemPrivilege;
+        var hostActive = decision.HostActive;
 
         if (hostStatus.SunshineRunning)
         {
@@ -263,38 +329,38 @@ public partial class MainWindow
             return;
         }
 
-        if (hostActive && !hasSystemPrivilege)
+        switch (decision.BannerMode)
         {
-            HostPrivilegeWarningBanner.Visibility = Visibility.Visible;
-            HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
-
-            EnableHostPrivilegeServiceButton.Content = daemonServiceRunning
-                ? "修复后台服务"
-                : (daemonServiceInstalled ? "启动后台服务" : "启用后台服务");
-
-            if (daemonServiceRunning && sunshineRunningAsSystem == false)
-            {
+            case HostPrivilegeBannerMode.WarningDaemonNonSystemProcess:
+                HostPrivilegeWarningBanner.Visibility = Visibility.Visible;
+                HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+                EnableHostPrivilegeServiceButton.Content = "修复后台服务";
                 HostPrivilegeWarningTitle.Text = "检测到 Sunshine 当前未以系统权限运行（UAC 与管理员程序操控受限）";
                 HostPrivilegeWarningDetail.Text = "后台守护服务已运行，但当前 Sunshine 进程仍处于普通用户权限。点击右侧按钮重启服务以切换至系统权限。";
-            }
-            else
-            {
+                break;
+
+            case HostPrivilegeBannerMode.WarningStandardUser:
+                HostPrivilegeWarningBanner.Visibility = Visibility.Visible;
+                HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+                EnableHostPrivilegeServiceButton.Content = daemonServiceRunning
+                    ? "修复后台服务"
+                    : (daemonServiceInstalled ? "启动后台服务" : "启用后台服务");
                 HostPrivilegeWarningTitle.Text = "当前以普通用户权限运行被控端（无法远程操作 UAC 与管理员程序）";
                 HostPrivilegeWarningDetail.Text = "受 Windows 权限隔离限制，普通模式下远程无法显示 UAC 提权弹窗，且管理员程序（如 WeGame）窗口下鼠标输入会被系统拦截。启用后台系统服务（RemoteDeskAgent）即可解决。";
-            }
-        }
-        else if (hasSystemPrivilege)
-        {
-            HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
-            HostPrivilegeReadyBanner.Visibility = Visibility.Visible;
-            HostPrivilegeReadyText.Text = hostActive
-                ? "系统权限被控已就绪：支持远程显示并点击 UAC 提权弹窗，正常操控管理员权限程序（如 WeGame）与锁屏界面。"
-                : "后台系统服务已就绪：开启本机被控后，支持远程显示与点击 UAC 提权弹窗及管理员权限程序操控。";
-        }
-        else
-        {
-            HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
-            HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+                break;
+
+            case HostPrivilegeBannerMode.Ready:
+                HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
+                HostPrivilegeReadyBanner.Visibility = Visibility.Visible;
+                HostPrivilegeReadyText.Text = hostActive
+                    ? "系统权限被控已就绪：支持远程显示并点击 UAC 提权弹窗，正常操控管理员权限程序（如 WeGame）与锁屏界面。"
+                    : "后台系统服务已就绪：开启本机被控后，支持远程显示与点击 UAC 提权弹窗及管理员权限程序操控。";
+                break;
+
+            default:
+                HostPrivilegeWarningBanner.Visibility = Visibility.Collapsed;
+                HostPrivilegeReadyBanner.Visibility = Visibility.Collapsed;
+                break;
         }
     }
 
@@ -360,7 +426,8 @@ public partial class MainWindow
             if (OperatingSystem.IsWindows() && WindowsServiceInstaller.GetServiceStatus().Running)
             {
                 await PushConfigToDaemonIfRunningAsync();
-                var (ok, _, err) = await AgentIpcClient.StartSunshineAsync();
+                var (ok, runtime, err) = await AgentIpcClient.StartSunshineAsync();
+                UpdateCachedDaemonSunshinePrivilege(runtime);
                 RefreshHostStatus();
                 ShowStatus(ok
                     ? "后台守护服务已启动 Sunshine 并开启同账号零配置自动配对。"
@@ -394,7 +461,8 @@ public partial class MainWindow
         {
             if (OperatingSystem.IsWindows() && WindowsServiceInstaller.GetServiceStatus().Running)
             {
-                var (ok, _, err) = await AgentIpcClient.StopSunshineAsync();
+                var (ok, runtime, err) = await AgentIpcClient.StopSunshineAsync();
+                UpdateCachedDaemonSunshinePrivilege(runtime);
                 RefreshHostStatus();
                 ShowStatus(ok ? "后台守护服务已停止 Sunshine 被控进程。" : (err ?? "停止 Sunshine 失败。"), warning: !ok);
                 return;

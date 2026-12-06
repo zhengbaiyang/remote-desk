@@ -32,7 +32,8 @@ internal sealed class AgentDaemonRuntime : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _pipeLoopTask;
     private Task? _checkinLoopTask;
-    private int _sessionReconcilePending;
+    private int _sessionReconcileRunning;
+    private int _sessionReconcileRequested;
     private string? _lastAppliedEasyTierFingerprint;
     private DateTimeOffset _lastSunshineStartUtc = DateTimeOffset.MinValue;
     private int _sunshineConsecutiveRestarts;
@@ -114,7 +115,8 @@ internal sealed class AgentDaemonRuntime : IDisposable
         if (cts is null || cts.IsCancellationRequested)
             return;
 
-        if (Interlocked.Exchange(ref _sessionReconcilePending, 1) == 0)
+        Interlocked.Exchange(ref _sessionReconcileRequested, 1);
+        if (Interlocked.CompareExchange(ref _sessionReconcileRunning, 1, 0) == 0)
         {
             _ = Task.Run(() => RunCoalescedSessionReconcileAsync(cts.Token));
         }
@@ -122,11 +124,12 @@ internal sealed class AgentDaemonRuntime : IDisposable
 
     private async Task RunCoalescedSessionReconcileAsync(CancellationToken ct)
     {
+        var ownsRunningFlag = true;
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                Interlocked.Exchange(ref _sessionReconcilePending, 0);
+                Interlocked.Exchange(ref _sessionReconcileRequested, 0);
 
                 // Allow Windows session switching to settle before reading WTSGetActiveConsoleSessionId().
                 await Task.Delay(350, ct).ConfigureAwait(false);
@@ -142,8 +145,21 @@ internal sealed class AgentDaemonRuntime : IDisposable
                     _configLock.Release();
                 }
 
-                if (Volatile.Read(ref _sessionReconcilePending) == 0)
-                    break;
+                if (Volatile.Read(ref _sessionReconcileRequested) != 0)
+                    continue;
+
+                ownsRunningFlag = false;
+                Interlocked.Exchange(ref _sessionReconcileRunning, 0);
+
+                if (Volatile.Read(ref _sessionReconcileRequested) != 0 &&
+                    !ct.IsCancellationRequested &&
+                    Interlocked.CompareExchange(ref _sessionReconcileRunning, 1, 0) == 0)
+                {
+                    ownsRunningFlag = true;
+                    continue;
+                }
+
+                break;
             }
         }
         catch (OperationCanceledException)
@@ -155,7 +171,8 @@ internal sealed class AgentDaemonRuntime : IDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _sessionReconcilePending, 0);
+            if (ownsRunningFlag)
+                Interlocked.Exchange(ref _sessionReconcileRunning, 0);
         }
     }
 

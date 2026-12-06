@@ -613,7 +613,8 @@ public partial class MainWindow
             if (!running)
                 return false;
 
-            var (ok, _, _) = await AgentIpcClient.ApplyConfigAsync(BuildAgentConfigPayload());
+            var (ok, runtime, _) = await AgentIpcClient.ApplyConfigAsync(BuildAgentConfigPayload());
+            UpdateCachedDaemonSunshinePrivilege(runtime);
             return ok;
         }
         catch

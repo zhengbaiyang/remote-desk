@@ -216,6 +216,7 @@ internal static class SunshinePrivilegePolicyChecks
                     Equal(true, text.Contains("capture = ddx", StringComparison.Ordinal));
                     Equal(false, text.Contains("capture = wgc", StringComparison.Ordinal));
                     Equal(true, text.Contains($"file_state = {Path.Combine(cfgDir, "sunshine_state.json")}", StringComparison.Ordinal));
+                    Equal(true, text.Contains($"credentials_file = {Path.Combine(cfgDir, "sunshine_state.json")}", StringComparison.Ordinal));
                     Equal(true, text.Contains($"file_apps = {Path.Combine(cfgDir, "apps.json")}", StringComparison.Ordinal));
                     Equal(true, text.Contains($"pkey = {Path.Combine(cfgDir, "credentials", "cakey.pem")}", StringComparison.Ordinal));
                     Equal(true, text.Contains($"cert = {Path.Combine(cfgDir, "credentials", "cacert.pem")}", StringComparison.Ordinal));
@@ -228,6 +229,93 @@ internal static class SunshinePrivilegePolicyChecks
                 if (Directory.Exists(dir))
                     Directory.Delete(dir, recursive: true);
             }
+        }),
+
+        ("SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner avoids false-positive warning when Sunshine is stopped under running daemon", () =>
+        {
+            // Daemon running, Sunshine stopped, Host Mode off (even if raw false telemetry is passed): Ready banner, no warning.
+            var stoppedIdle = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: false,
+                sunshineRunning: false,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: true,
+                sunshineRunningAsSystem: false);
+            Equal(true, stoppedIdle.HasSystemPrivilege);
+            Equal(false, stoppedIdle.HostActive);
+            Equal(HostPrivilegeBannerMode.Ready, stoppedIdle.BannerMode);
+
+            // Daemon running, Sunshine stopped, Host Mode on: Ready banner, NOT false-positive non-system warning.
+            var stoppedHostOn = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: true,
+                sunshineRunning: false,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: true,
+                sunshineRunningAsSystem: false);
+            Equal(true, stoppedHostOn.HasSystemPrivilege);
+            Equal(true, stoppedHostOn.HostActive);
+            Equal(HostPrivilegeBannerMode.Ready, stoppedHostOn.BannerMode);
+
+            // Daemon running, Sunshine running as non-SYSTEM (telemetry == false): daemon non-system warning.
+            var nonSystemUnderDaemon = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: true,
+                sunshineRunning: true,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: true,
+                sunshineRunningAsSystem: false);
+            Equal(false, nonSystemUnderDaemon.HasSystemPrivilege);
+            Equal(true, nonSystemUnderDaemon.HostActive);
+            Equal(HostPrivilegeBannerMode.WarningDaemonNonSystemProcess, nonSystemUnderDaemon.BannerMode);
+
+            // Daemon running, Sunshine running as SYSTEM (telemetry == true or null fallback): Ready.
+            var systemUnderDaemon = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: true,
+                sunshineRunning: true,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: true,
+                sunshineRunningAsSystem: true);
+            Equal(true, systemUnderDaemon.HasSystemPrivilege);
+            Equal(HostPrivilegeBannerMode.Ready, systemUnderDaemon.BannerMode);
+
+            var pendingTelemetryUnderDaemon = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: true,
+                sunshineRunning: true,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: true,
+                sunshineRunningAsSystem: null);
+            Equal(true, pendingTelemetryUnderDaemon.HasSystemPrivilege);
+            Equal(HostPrivilegeBannerMode.Ready, pendingTelemetryUnderDaemon.BannerMode);
+
+            // Daemon stopped, Sunshine running without service: Standard user warning.
+            var standardUserRunning = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: false,
+                sunshineRunning: true,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: false,
+                sunshineRunningAsSystem: null);
+            Equal(false, standardUserRunning.HasSystemPrivilege);
+            Equal(true, standardUserRunning.HostActive);
+            Equal(HostPrivilegeBannerMode.WarningStandardUser, standardUserRunning.BannerMode);
+
+            // Daemon stopped, external SunshineService registered & running: Ready.
+            var externalSvcRunning = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: false,
+                sunshineRunning: true,
+                sunshineServiceRegistered: true,
+                daemonServiceRunning: false,
+                sunshineRunningAsSystem: null);
+            Equal(true, externalSvcRunning.HasSystemPrivilege);
+            Equal(HostPrivilegeBannerMode.Ready, externalSvcRunning.BannerMode);
+
+            // Daemon stopped, Host Mode off, Sunshine stopped: None.
+            var allOff = SunshinePrivilegePolicy.EvaluateHostPrivilegeBanner(
+                hostModeEnabled: false,
+                sunshineRunning: false,
+                sunshineServiceRegistered: false,
+                daemonServiceRunning: false,
+                sunshineRunningAsSystem: null);
+            Equal(false, allOff.HasSystemPrivilege);
+            Equal(false, allOff.HostActive);
+            Equal(HostPrivilegeBannerMode.None, allOff.BannerMode);
         }),
     ];
 

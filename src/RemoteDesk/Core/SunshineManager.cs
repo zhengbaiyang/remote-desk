@@ -125,7 +125,9 @@ internal static class SunshineManager
                 // Pin state, certs, apps, and logs next to sunshine.conf so LocalSystem never falls back to systemprofile.
                 var credentialsDir = Path.Combine(configDir, "credentials");
                 Directory.CreateDirectory(credentialsDir);
-                InsertConfigKeyIfMissing(lines, "file_state", Path.Combine(configDir, "sunshine_state.json"));
+                var stateFile = Path.Combine(configDir, "sunshine_state.json");
+                InsertConfigKeyIfMissing(lines, "file_state", stateFile);
+                InsertConfigKeyIfMissing(lines, "credentials_file", stateFile);
                 InsertConfigKeyIfMissing(lines, "file_apps", Path.Combine(configDir, "apps.json"));
                 InsertConfigKeyIfMissing(lines, "pkey", Path.Combine(credentialsDir, "cakey.pem"));
                 InsertConfigKeyIfMissing(lines, "cert", Path.Combine(credentialsDir, "cacert.pem"));
