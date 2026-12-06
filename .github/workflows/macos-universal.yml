@@ -1,0 +1,137 @@
+name: macOS Universal2 Build & Package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Override release version (optional, e.g. 2.2.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-universal:
+    name: Build & Package macOS Universal2 (arm64 + x86_64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show macOS and Xcode toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ inputs.version }}" ]]; then
+            ver="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/RemoteDesk/RemoteDesk.csproj | head -n 1 | tr -d '[:space:]\r')"
+          fi
+          ver="${ver#v}"
+          if [[ -z "$ver" ]]; then
+            ver="2.2.0"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved macOS build version: $ver"
+
+      - name: Build and smoke-test Universal2 StreamCore dylib
+        run: |
+          set -euo pipefail
+          bash native/build_streamcore_macos.sh
+          dylib="native/out/macos-universal/libRemoteDesk.StreamCore.dylib"
+          test -f "$dylib"
+          info="$(lipo -info "$dylib")"
+          echo "$info"
+          grep -qw "arm64" <<<"$info"
+          grep -qw "x86_64" <<<"$info"
+
+      - name: Run SwiftPM unit tests
+        run: |
+          set -euo pipefail
+          swift test --package-path src/RemoteDesk.macOS
+
+      - name: Build Universal2 RemoteDesk.app, .dmg, and .zip
+        env:
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bash packaging/macos/build_macos_universal.sh \
+            --skip-streamcore \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify Universal2 Mach-O slices, signatures, plists, and checksums
+        run: |
+          set -euo pipefail
+          app="dist/macos/RemoteDesk.app"
+          for bin in \
+            "$app/Contents/MacOS/RemoteDeskApp" \
+            "$app/Contents/MacOS/remotedesk-agent" \
+            "$app/Contents/Frameworks/libRemoteDesk.StreamCore.dylib"; do
+            info="$(lipo -info "$bin")"
+            echo "$info"
+            grep -qw "arm64" <<<"$info"
+            grep -qw "x86_64" <<<"$info"
+          done
+
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -lint packaging/macos/com.remotedesk.agent.plist
+          plutil -lint packaging/macos/com.remotedesk.useragent.plist
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          (
+            cd dist/macos
+            shasum -a 256 -c "RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.dmg.sha256"
+            shasum -a 256 -c "RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.zip.sha256"
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Upload macOS Universal2 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotedesk-macos-universal
+          path: |
+            dist/macos/RemoteDesk-*-macos-universal.dmg
+            dist/macos/RemoteDesk-*-macos-universal.dmg.sha256
+            dist/macos/RemoteDesk-*-macos-universal.zip
+            dist/macos/RemoteDesk-*-macos-universal.zip.sha256
+            dist/macos/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload assets to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          files=(
+            "dist/macos/RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.dmg"
+            "dist/macos/RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.dmg.sha256"
+            "dist/macos/RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.zip"
+            "dist/macos/RemoteDesk-${{ steps.meta.outputs.version }}-macos-universal.zip.sha256"
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" --title "RemoteDesk $tag" --generate-notes
+          fi

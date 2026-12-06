@@ -2,6 +2,9 @@
 #ifdef _WIN32
 #include "d3d11_mf_video.h"
 #include "opus_wasapi_audio.h"
+#elif defined(__APPLE__)
+#include "apple_video_decoder.h"
+#include "apple_audio_coreaudio.h"
 #else
 #include "linux_video_decoder.h"
 #include "linux_audio_pulse.h"
@@ -355,6 +358,11 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
         return mask;
     };
     auto addAv1Formats = [&]() {
+#ifdef __APPLE__
+        if ((localCaps & RD_CODEC_AV1) == 0) {
+            return 0;
+        }
+#endif
         int mask = VIDEO_FORMAT_AV1_MAIN8;
         if (want10Bit && (localCaps & RD_CODEC_AV1_10BIT)) {
             mask |= VIDEO_FORMAT_AV1_MAIN10;
