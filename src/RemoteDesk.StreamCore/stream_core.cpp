@@ -5,6 +5,9 @@
 #elif defined(__APPLE__)
 #include "apple_video_decoder.h"
 #include "apple_audio_coreaudio.h"
+#elif defined(__ANDROID__)
+#include "android_video_decoder.h"
+#include "android_audio_aaudio.h"
 #else
 #include "linux_video_decoder.h"
 #include "linux_audio_pulse.h"
@@ -288,7 +291,7 @@ uint32_t RD_CALL rd_stream_query_supported_codecs(void) {
 }
 
 int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     if (!config || !config->hwnd || !config->host) {
         return -1;
     }
@@ -358,7 +361,7 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
         return mask;
     };
     auto addAv1Formats = [&]() {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
         if ((localCaps & RD_CODEC_AV1) == 0) {
             return 0;
         }
