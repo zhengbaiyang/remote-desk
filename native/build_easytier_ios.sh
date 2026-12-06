@@ -109,6 +109,8 @@ CLANGXX_BIN="$(xcrun --sdk iphoneos --find clang++)"
 AR_BIN="$(xcrun --sdk iphoneos --find ar)"
 LIPO_BIN="$(xcrun --sdk iphoneos --find lipo)"
 NM_BIN="$(xcrun --sdk iphoneos --find nm)"
+OTOOL_BIN="$(xcrun --sdk iphoneos --find otool)"
+RANLIB_BIN="$(xcrun --sdk iphoneos --find ranlib)"
 
 export SDKROOT="${SDK_PATH}"
 export IPHONEOS_DEPLOYMENT_TARGET="${MIN_IOS}"
@@ -117,6 +119,52 @@ export CXX_aarch64_apple_ios="${CLANGXX_BIN}"
 export AR_aarch64_apple_ios="${AR_BIN}"
 export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="${CLANG_BIN}"
 export CARGO_PROFILE_RELEASE_STRIP="none"
+export CARGO_PROFILE_RELEASE_LTO="false"
+# Disable bitcode across all Cargo dependency crates so Xcode's nm/ld64 can read Mach-O objects.
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C embed-bitcode=no -C linker-plugin-lto=no"
+
+strip_archive_bitcode() {
+    local archive="$1"
+    local host_triple sysroot llvm_objcopy tmp_dir obj sect
+    local -a objs
+    host_triple="$(cd "${SRC_DIR}" && rustc -vV | sed -n 's/^host: //p')"
+    sysroot="$(cd "${SRC_DIR}" && rustc --print sysroot)"
+    llvm_objcopy="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-objcopy"
+    if [[ ! -x "${llvm_objcopy}" ]]; then
+        echo "Installing Rust llvm-tools component for bitcode stripping..." >&2
+        (cd "${SRC_DIR}" && rustup component add llvm-tools) >&2
+    fi
+    if [[ ! -x "${llvm_objcopy}" ]]; then
+        echo "ERROR: llvm-objcopy not found at ${llvm_objcopy}" >&2
+        return 1
+    fi
+
+    tmp_dir="$(mktemp -d)"
+    if ! (
+        cd "${tmp_dir}"
+        "${AR_BIN}" -x "${archive}"
+        shopt -s nullglob
+        objs=(*.o)
+        if [[ ${#objs[@]} -eq 0 ]]; then
+            echo "ERROR: No object files extracted from ${archive}" >&2
+            exit 1
+        fi
+        for obj in "${objs[@]}"; do
+            if "${OTOOL_BIN}" -l "${obj}" 2>/dev/null | grep -q "__LLVM"; then
+                for sect in __LLVM,__bitcode __LLVM,__cmdline __LLVM,__bundle; do
+                    "${llvm_objcopy}" --remove-section="${sect}" "${obj}" "${obj}" 2>/dev/null || true
+                done
+            fi
+        done
+        "${AR_BIN}" -crs "${archive}.tmp" "${objs[@]}"
+    ); then
+        rm -rf "${tmp_dir}" "${archive}.tmp"
+        return 1
+    fi
+    mv -f "${archive}.tmp" "${archive}"
+    "${RANLIB_BIN}" "${archive}" >/dev/null 2>&1 || true
+    rm -rf "${tmp_dir}"
+}
 
 echo "Using iphoneos SDK=${SDK_PATH} (min iOS ${MIN_IOS}, target=${RUST_TARGET})"
 
@@ -132,6 +180,7 @@ cargo rustc \
     --manifest-path "${SRC_DIR}/Cargo.toml" \
     --locked \
     -p easytier-ffi \
+    --config 'profile.release.lto=false' \
     --target "${RUST_TARGET}" \
     --release \
     --no-default-features \
@@ -186,7 +235,11 @@ if [[ "${LIPO_OUT}" != *"arm64"* ]]; then
 fi
 
 echo "=== Verifying exported EasyTier FFI symbols ==="
-NM_OUT="$("${NM_BIN}" -gU "${OUT_LIB}")"
+if ! NM_OUT="$("${NM_BIN}" -gU "${OUT_LIB}")"; then
+    echo "WARNING: ${NM_BIN} failed on ${OUT_LIB}; stripping embedded LLVM bitcode and retrying..." >&2
+    strip_archive_bitcode "${OUT_LIB}"
+    NM_OUT="$("${NM_BIN}" -gU "${OUT_LIB}")"
+fi
 REQUIRED_SYMBOLS=(
     _parse_config
     _run_network_instance
