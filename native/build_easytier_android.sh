@@ -98,6 +98,12 @@ if [[ -z "${TOOLCHAIN_BIN}" ]]; then
     exit 1
 fi
 
+NDK_SYSROOT="$(dirname "${TOOLCHAIN_BIN}")/sysroot"
+if [[ ! -d "${NDK_SYSROOT}/usr/include" ]]; then
+    echo "ERROR: Android NDK sysroot headers not found at ${NDK_SYSROOT}/usr/include" >&2
+    exit 1
+fi
+
 CLANG_BIN="${TOOLCHAIN_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
 CLANGXX_BIN="${TOOLCHAIN_BIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang++"
 AR_BIN="${TOOLCHAIN_BIN}/llvm-ar"
@@ -161,9 +167,19 @@ export AR_aarch64_linux_android="${AR_BIN}"
 if [[ -x "${RANLIB_BIN}" ]]; then
     export RANLIB_aarch64_linux_android="${RANLIB_BIN}"
 fi
+export TARGET_CC="${CLANG_BIN}"
+export TARGET_CXX="${CLANGXX_BIN}"
+export TARGET_AR="${AR_BIN}"
+if [[ -x "${RANLIB_BIN}" ]]; then
+    export TARGET_RANLIB="${RANLIB_BIN}"
+fi
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CLANG_BIN}"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}"
 export CARGO_PROFILE_RELEASE_STRIP="none"
+
+# Ensure bindgen (e.g. kcp-sys) uses the Android NDK Bionic sysroot rather than host /usr/include.
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android${ANDROID_API_LEVEL} --sysroot=${NDK_SYSROOT} -isystem ${NDK_SYSROOT}/usr/include/aarch64-linux-android -isystem ${NDK_SYSROOT}/usr/include"
+export BINDGEN_EXTRA_CLANG_ARGS="${BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android}"
 
 pushd "${SRC_DIR}" >/dev/null
 INSTALLED_TARGETS="$(rustup target list --installed)"
