@@ -166,7 +166,8 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${AR_BIN}"
 export CARGO_PROFILE_RELEASE_STRIP="none"
 
 pushd "${SRC_DIR}" >/dev/null
-if ! rustup target list --installed | grep -qx "${RUST_TARGET}"; then
+INSTALLED_TARGETS="$(rustup target list --installed)"
+if ! grep -qx "${RUST_TARGET}" <<< "${INSTALLED_TARGETS}"; then
     echo "Installing Rust target ${RUST_TARGET}..."
     rustup target add "${RUST_TARGET}"
 fi
@@ -204,8 +205,8 @@ fi
 
 echo "=== Verifying ELF architecture ==="
 READELF_OUT="$("${READELF_BIN}" -h "${OUT_LIB}")"
-echo "${READELF_OUT}" | grep -E "Class:|Machine:" || true
-if ! printf '%s\n' "${READELF_OUT}" | grep -qi "AArch64"; then
+grep -E "Class:|Machine:" <<< "${READELF_OUT}" || true
+if ! grep -qi "AArch64" <<< "${READELF_OUT}"; then
     echo "ERROR: ${OUT_LIB} is not an AArch64 ELF binary." >&2
     exit 1
 fi
@@ -232,7 +233,7 @@ REQUIRED_SYMBOLS=(
 )
 
 for sym in "${REQUIRED_SYMBOLS[@]}"; do
-    if ! printf '%s\n' "${NM_OUT}" | grep -Eq "[[:space:]]${sym}(\$|@)"; then
+    if ! grep -Eq "(^|[[:space:]])${sym}(\$|@)" <<< "${NM_OUT}"; then
         echo "ERROR: Missing expected symbol ${sym} in ${OUT_LIB}" >&2
         exit 1
     fi
