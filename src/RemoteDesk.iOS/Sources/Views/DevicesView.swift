@@ -258,11 +258,40 @@ public struct DevicesView: View {
                         Label("移除设备", systemImage: "trash")
                     }
                 } label: {
+                    let shape = Capsule(style: .continuous)
                     Image(systemName: "ellipsis")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.ink)
                         .frame(width: 34, height: 34)
-                        .liquidGlassCapsule()
+                        .background {
+                            ZStack {
+                                shape.fill(.ultraThinMaterial)
+                                shape.fill(Color.white.opacity(palette.isDark ? 0.07 : 0.38))
+                                shape.fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(palette.isDark ? 0.10 : 0.42), Color.clear],
+                                        startPoint: .top,
+                                        endPoint: .center
+                                    )
+                                )
+                            }
+                        }
+                        .overlay(
+                            shape.strokeBorder(
+                                LinearGradient(
+                                    colors: [palette.glassRimTop, palette.glassRimBottom],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.9
+                            )
+                        )
+                        .shadow(
+                            color: Color.black.opacity(palette.isDark ? 0.16 : 0.04),
+                            radius: 5,
+                            x: 0,
+                            y: 2
+                        )
                 }
             }
         }
@@ -479,14 +508,43 @@ private struct ManualPinPairingSheet: View {
                     .foregroundStyle(palette.ink)
 
                 if let pin = vm.manualPairPin {
+                    let pinShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
                     Text(pin)
                         .font(.system(size: 40, weight: .bold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 12)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(palette.accentSoft)
+                        .foregroundStyle(palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 14)
+                        .background {
+                            ZStack {
+                                pinShape.fill(.ultraThinMaterial)
+                                pinShape.fill(palette.accent.opacity(palette.isDark ? 0.18 : 0.10))
+                                pinShape.fill(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(palette.isDark ? 0.14 : 0.48), Color.clear],
+                                        startPoint: .top,
+                                        endPoint: .center
+                                    )
+                                )
+                            }
+                        }
+                        .overlay(
+                            pinShape.strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        palette.isDark ? Color.white.opacity(0.38) : Color.white.opacity(0.85),
+                                        palette.accent.opacity(palette.isDark ? 0.25 : 0.18)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 0.9
+                            )
+                        )
+                        .shadow(
+                            color: Color.black.opacity(palette.isDark ? 0.22 : 0.05),
+                            radius: 6,
+                            x: 0,
+                            y: 2
                         )
                 }
 

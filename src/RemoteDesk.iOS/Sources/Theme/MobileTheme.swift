@@ -93,7 +93,7 @@ public struct MobilePalette: Sendable {
         ambientPrimary: Color(hex: 0x4EA3FF).opacity(0.24),
         ambientSecondary: Color(hex: 0x7A77FF).opacity(0.18),
         ambientTertiary: Color(hex: 0x38D4B8).opacity(0.14),
-        glassVeil: Color.white.opacity(0.44),
+        glassVeil: Color.white.opacity(0.36),
         glassRimTop: Color.white.opacity(0.88),
         glassRimBottom: Color.white.opacity(0.24),
         quiet: Color.white.opacity(0.54),
@@ -140,7 +140,7 @@ public struct MobilePalette: Sendable {
         ambientPrimary: Color(hex: 0x0A84FF).opacity(0.26),
         ambientSecondary: Color(hex: 0x5E5CE6).opacity(0.22),
         ambientTertiary: Color(hex: 0x1E9E8E).opacity(0.14),
-        glassVeil: Color(hex: 0x1A202E).opacity(0.48),
+        glassVeil: Color(hex: 0x161B26).opacity(0.42),
         glassRimTop: Color.white.opacity(0.32),
         glassRimBottom: Color.white.opacity(0.07),
         quiet: Color.white.opacity(0.11),
@@ -327,7 +327,7 @@ public struct LiquidGlassCardModifier: ViewModifier {
                     shape.fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(palette.isDark ? 0.10 : 0.42),
+                                Color.white.opacity(palette.isDark ? 0.09 : 0.36),
                                 Color.white.opacity(0.0)
                             ],
                             startPoint: .topLeading,
@@ -336,20 +336,20 @@ public struct LiquidGlassCardModifier: ViewModifier {
                     )
                 }
                 .shadow(
-                    color: palette.isDark ? Color.black.opacity(0.36) : Color(hex: 0x0D1B2A).opacity(0.09),
-                    radius: 16,
+                    color: palette.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
+                    radius: 14,
                     x: 0,
-                    y: 7
+                    y: 6
                 )
             }
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [palette.glassRimTop, palette.glassRimBottom, palette.glassRimTop.opacity(0.35)],
+                        colors: [palette.glassRimTop, palette.glassRimBottom, palette.glassRimTop.opacity(0.30)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.0
+                    lineWidth: 0.9
                 )
             )
     }
@@ -375,18 +375,25 @@ public struct RDSubtleCardModifier: ViewModifier {
             .padding(padding)
             .background {
                 ZStack {
-                    shape.fill(.thinMaterial)
-                    shape.fill(palette.surfaceElevated)
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(palette.isDark ? Color.white.opacity(0.05) : Color.white.opacity(0.30))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(palette.isDark ? 0.06 : 0.28), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .center
+                        )
+                    )
                 }
             }
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [palette.glassRimTop.opacity(0.72), palette.line],
+                        colors: [palette.glassRimTop.opacity(0.65), palette.line],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.85
                 )
             )
     }
@@ -406,16 +413,16 @@ public struct LiquidGlassCapsuleModifier: ViewModifier {
                     shape.fill(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(palette.isDark ? 0.12 : 0.45),
+                                Color.white.opacity(palette.isDark ? 0.10 : 0.40),
                                 Color.clear
                             ],
                             startPoint: .top,
-                            endPoint: .bottom
+                            endPoint: .center
                         )
                     )
                 }
                 .shadow(
-                    color: palette.isDark ? Color.black.opacity(0.38) : Color(hex: 0x0D1B2A).opacity(0.11),
+                    color: palette.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
                     radius: 14,
                     x: 0,
                     y: 6
@@ -428,7 +435,7 @@ public struct LiquidGlassCapsuleModifier: ViewModifier {
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.0
+                    lineWidth: 0.9
                 )
             )
     }
@@ -443,25 +450,62 @@ public struct LiquidGlassDarkOverlayModifier: ViewModifier {
             .background {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
-                    shape.fill(Color(hex: 0x0D1119).opacity(0.62))
+                    shape.fill(Color(hex: 0x0D1119).opacity(0.48))
                     shape.fill(
                         LinearGradient(
-                            colors: [Color.white.opacity(0.14), Color.clear],
+                            colors: [Color.white.opacity(0.12), Color.clear],
                             startPoint: .topLeading,
                             endPoint: .center
                         )
                     )
                 }
-                .shadow(color: Color.black.opacity(0.45), radius: 18, x: 0, y: 8)
+                .shadow(color: Color.black.opacity(0.34), radius: 16, x: 0, y: 6)
             }
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.42), Color.white.opacity(0.12), Color.white.opacity(0.24)],
+                        colors: [Color.white.opacity(0.40), Color.white.opacity(0.10), Color.white.opacity(0.22)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.0
+                    lineWidth: 0.9
+                )
+            )
+    }
+}
+
+public struct LiquidGlassHudModifier: ViewModifier {
+    var cornerRadius: CGFloat = 14
+
+    public init(cornerRadius: CGFloat = 14) {
+        self.cornerRadius = cornerRadius
+    }
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial).opacity(0.38)
+                    shape.fill(Color(hex: 0x080B12).opacity(0.26))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.10), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+            }
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.28), Color.white.opacity(0.08)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
                 )
             )
     }
@@ -483,6 +527,10 @@ public extension View {
     func liquidGlassDarkPanel(cornerRadius: CGFloat = 22) -> some View {
         modifier(LiquidGlassDarkOverlayModifier(cornerRadius: cornerRadius))
     }
+
+    func liquidGlassHudPanel(cornerRadius: CGFloat = 14) -> some View {
+        modifier(LiquidGlassHudModifier(cornerRadius: cornerRadius))
+    }
 }
 
 // MARK: - Button Styles (Liquid Glass Capsules)
@@ -500,45 +548,50 @@ public struct RDPrimaryButtonStyle: ButtonStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule(style: .continuous)
+        let tintOpacity = configuration.isPressed
+            ? (palette.isDark ? 0.34 : 0.20)
+            : (palette.isDark ? 0.24 : 0.13)
+        let foreground = palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent
+
         configuration.label
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(palette.primaryInk)
+            .foregroundStyle(foreground)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
             .background {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
+                    shape.fill(palette.accent.opacity(tintOpacity))
                     shape.fill(
                         LinearGradient(
-                            colors: [
-                                palette.accentGradientTop.opacity(0.92),
-                                palette.accentGradientBottom.opacity(0.84)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    shape.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.32), Color.clear],
+                            colors: [Color.white.opacity(palette.isDark ? 0.16 : 0.55), Color.clear],
                             startPoint: .top,
                             endPoint: .center
                         )
                     )
                 }
-                .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.45)
             }
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.62), Color.white.opacity(0.18)],
+                        colors: [
+                            palette.isDark ? Color.white.opacity(0.42) : Color.white.opacity(0.88),
+                            palette.accent.opacity(palette.isDark ? 0.28 : 0.20),
+                            palette.isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.45)
+                        ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.0
+                    lineWidth: 0.9
                 )
             )
-            .shadow(color: palette.accent.opacity(isEnabled ? 0.30 : 0.0), radius: 10, x: 0, y: 4)
+            .shadow(
+                color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                radius: 6,
+                x: 0,
+                y: 2
+            )
+            .opacity(isEnabled ? 1.0 : 0.45)
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
             .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
     }
@@ -559,18 +612,40 @@ public struct RDQuietButtonStyle: ButtonStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule(style: .continuous)
+        let fillColor: Color = {
+            if isSelected {
+                return palette.accent.opacity(
+                    configuration.isPressed
+                        ? (palette.isDark ? 0.28 : 0.17)
+                        : (palette.isDark ? 0.20 : 0.11)
+                )
+            } else {
+                return Color.white.opacity(
+                    configuration.isPressed
+                        ? (palette.isDark ? 0.14 : 0.52)
+                        : (palette.isDark ? 0.07 : 0.38)
+                )
+            }
+        }()
+        let foreground = isSelected
+            ? (palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent)
+            : palette.ink
+
         configuration.label
             .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-            .foregroundStyle(isSelected ? palette.accent : palette.ink)
+            .foregroundStyle(foreground)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
             .background {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
+                    shape.fill(fillColor)
                     shape.fill(
-                        isSelected
-                            ? palette.accentSoft
-                            : (configuration.isPressed ? palette.pressed : palette.quiet)
+                        LinearGradient(
+                            colors: [Color.white.opacity(palette.isDark ? 0.10 : 0.42), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
                     )
                 }
             }
@@ -578,14 +653,24 @@ public struct RDQuietButtonStyle: ButtonStyle {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
-                            isSelected ? palette.accentBorder : palette.glassRimTop,
-                            isSelected ? palette.accentBorder.opacity(0.5) : palette.glassRimBottom
+                            isSelected
+                                ? (palette.isDark ? Color.white.opacity(0.38) : Color.white.opacity(0.85))
+                                : palette.glassRimTop,
+                            isSelected
+                                ? palette.accent.opacity(palette.isDark ? 0.28 : 0.22)
+                                : palette.glassRimBottom
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 0.9
                 )
+            )
+            .shadow(
+                color: Color.black.opacity(palette.isDark ? 0.16 : 0.04),
+                radius: 5,
+                x: 0,
+                y: 2
             )
             .opacity(isEnabled ? 1.0 : 0.48)
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
@@ -608,23 +693,46 @@ public struct RDDangerButtonStyle: ButtonStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule(style: .continuous)
+        let tintOpacity = configuration.isPressed
+            ? (filled ? 0.34 : 0.18)
+            : (filled ? 0.24 : 0.10)
+
         configuration.label
             .font(.system(size: 13.5, weight: .semibold))
-            .foregroundStyle(filled ? palette.dangerInk : palette.danger)
+            .foregroundStyle(palette.danger)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
             .background {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
-                    shape.fill(filled ? palette.danger.opacity(0.90) : palette.dangerSoft)
+                    shape.fill(palette.danger.opacity(tintOpacity))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(palette.isDark ? 0.12 : 0.42), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
                 }
-                .opacity(configuration.isPressed ? 0.8 : 1.0)
             }
             .overlay(
                 shape.strokeBorder(
-                    filled ? Color.white.opacity(0.40) : palette.danger.opacity(0.32),
+                    LinearGradient(
+                        colors: [
+                            palette.isDark ? Color.white.opacity(0.34) : Color.white.opacity(0.80),
+                            palette.danger.opacity(filled ? 0.42 : 0.28)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
                     lineWidth: 0.9
                 )
+            )
+            .shadow(
+                color: Color.black.opacity(palette.isDark ? 0.18 : 0.04),
+                radius: 5,
+                x: 0,
+                y: 2
             )
             .opacity(isEnabled ? 1.0 : 0.45)
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
@@ -653,29 +761,34 @@ public struct RDCapsuleGlassButtonStyle: ButtonStyle {
     public func makeBody(configuration: Configuration) -> some View {
         let fg: Color
         let bg: Color
+        let sheenTop: Double
         let borderTop: Color
         let borderBottom: Color
         switch tone {
         case .normal:
             fg = Color(hex: 0xF5F5F7)
-            bg = Color.white.opacity(configuration.isPressed ? 0.24 : 0.10)
+            bg = Color.white.opacity(configuration.isPressed ? 0.22 : 0.10)
+            sheenTop = 0.08
             borderTop = Color.white.opacity(0.34)
             borderBottom = Color.white.opacity(0.10)
         case .active:
             fg = Color.white
-            bg = Color(hex: 0x0A84FF).opacity(configuration.isPressed ? 0.72 : 0.85)
+            bg = Color(hex: 0x0A84FF).opacity(configuration.isPressed ? 0.38 : 0.28)
+            sheenTop = 0.18
             borderTop = Color.white.opacity(0.55)
-            borderBottom = Color(hex: 0x4DA3FF).opacity(0.35)
+            borderBottom = Color(hex: 0x5AC8FA).opacity(0.28)
         case .warning:
             fg = Color(hex: 0xFFB340)
             bg = Color(hex: 0xFF9F0A).opacity(configuration.isPressed ? 0.30 : 0.20)
+            sheenTop = 0.12
             borderTop = Color(hex: 0xFFD080).opacity(0.50)
             borderBottom = Color(hex: 0xFF9F0A).opacity(0.25)
         case .danger:
             fg = Color.white
-            bg = Color(hex: 0xFF453A).opacity(configuration.isPressed ? 0.74 : 0.86)
-            borderTop = Color.white.opacity(0.52)
-            borderBottom = Color(hex: 0xFF6961).opacity(0.35)
+            bg = Color(hex: 0xFF453A).opacity(configuration.isPressed ? 0.65 : 0.55)
+            sheenTop = 0.16
+            borderTop = Color.white.opacity(0.50)
+            borderBottom = Color(hex: 0xFF6961).opacity(0.30)
         }
 
         let shape = Capsule(style: .continuous)
@@ -688,6 +801,13 @@ public struct RDCapsuleGlassButtonStyle: ButtonStyle {
                 ZStack {
                     shape.fill(.ultraThinMaterial)
                     shape.fill(bg)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(sheenTop), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
                 }
             }
             .overlay(

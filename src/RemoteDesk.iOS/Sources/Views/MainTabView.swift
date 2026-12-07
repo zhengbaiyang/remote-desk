@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import RemoteDeskCore
 
 public enum MobileTab: String, CaseIterable, Identifiable, Sendable {
@@ -55,7 +56,7 @@ public struct MainTabView: View {
         let palette = activePalette
         let metrics = MobileLayoutMetrics(horizontalSizeClass: horizontalSizeClass)
 
-        ZStack(alignment: .top) {
+        ZStack(alignment: .bottom) {
             Group {
                 if horizontalSizeClass == .regular {
                     iPadSplitView(palette: palette)
@@ -67,8 +68,8 @@ public struct MainTabView: View {
             if let banner = vm.bannerMessage, !banner.isEmpty {
                 globalBanner(message: banner, palette: palette)
                     .padding(.horizontal, metrics.horizontalPadding)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.bottom, metrics.isCompact ? 76 : 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     .zIndex(10)
             }
 
@@ -80,7 +81,20 @@ public struct MainTabView: View {
         .environment(\.palette, palette)
         .environment(\.layoutMetrics, metrics)
         .preferredColorScheme(preferredScheme)
-        .animation(.easeOut(duration: 0.2), value: vm.bannerMessage)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: vm.bannerMessage)
+        .task(id: vm.bannerMessage) {
+            guard let msg = vm.bannerMessage, !msg.isEmpty else { return }
+            guard vm.bannerTone != .danger else { return }
+            do {
+                try await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                if vm.bannerMessage == msg {
+                    vm.dismissBanner()
+                }
+            } catch {
+                // Cancelled when banner is dismissed or replaced.
+            }
+        }
         .onChange(of: selectedTab) { newTab in
             if (newTab == .devices || newTab == .network) && vm.isLoggedIn && vm.syncedDevices.isEmpty {
                 Task { await vm.performCloudCheckin(silent: true) }
@@ -126,6 +140,11 @@ public struct MainTabView: View {
             ForEach(MobileTab.allCases) { tab in
                 let isSelected = (selectedTab == tab)
                 Button {
+                    if selectedTab != tab {
+                        let generator = UISelectionFeedbackGenerator()
+                        generator.prepare()
+                        generator.selectionChanged()
+                    }
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
                         selectedTab = tab
                     }
@@ -137,22 +156,45 @@ public struct MainTabView: View {
                             .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(isSelected ? palette.accent : palette.muted)
+                    .foregroundStyle(
+                        isSelected
+                            ? (palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent)
+                            : palette.muted
+                    )
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .background {
                         if isSelected {
-                            Capsule(style: .continuous)
-                                .fill(.thinMaterial)
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .fill(palette.accent.opacity(palette.isDark ? 0.18 : 0.12))
+                            let lensShape = Capsule(style: .continuous)
+                            ZStack {
+                                lensShape.fill(.ultraThinMaterial)
+                                lensShape.fill(palette.accent.opacity(palette.isDark ? 0.22 : 0.13))
+                                lensShape.fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(palette.isDark ? 0.16 : 0.55),
+                                            Color.clear
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .center
+                                    )
                                 )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(palette.glassRimTop.opacity(0.65), lineWidth: 0.8)
+                            }
+                            .overlay(
+                                lensShape.strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            palette.isDark ? Color.white.opacity(0.42) : Color.white.opacity(0.88),
+                                            palette.accent.opacity(palette.isDark ? 0.25 : 0.18),
+                                            palette.isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.42)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.85
                                 )
-                                .matchedGeometryEffect(id: "rdTabGlassLens", in: tabGlassNamespace)
+                            )
+                            .matchedGeometryEffect(id: "rdTabGlassLens", in: tabGlassNamespace)
                         }
                     }
                 }

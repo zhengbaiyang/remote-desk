@@ -56,6 +56,7 @@ public struct NetworkAccountView: View {
             }
 
             if let thumb = vm.settings.account?.serverCertThumbprint, !thumb.isEmpty {
+                let thumbShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.shield.fill")
                         .foregroundStyle(palette.purple)
@@ -65,7 +66,25 @@ public struct NetworkAccountView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.purpleSoft))
+                .background {
+                    ZStack {
+                        thumbShape.fill(.ultraThinMaterial)
+                        thumbShape.fill(palette.purpleSoft)
+                    }
+                }
+                .overlay(
+                    thumbShape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                palette.glassRimTop.opacity(0.65),
+                                palette.purple.opacity(0.24)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.8
+                    )
+                )
             }
 
             if vm.isLoggedIn, let acct = vm.settings.account {
@@ -122,7 +141,9 @@ public struct NetworkAccountView: View {
                 } label: {
                     HStack(spacing: 6) {
                         if vm.isAuthBusy {
-                            ProgressView().controlSize(.small).tint(.white)
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent)
                         }
                         Text(vm.isRegisterMode ? "注册并自动组网" : "登录并自动组网")
                     }
@@ -437,19 +458,23 @@ private struct TofuTlsMismatchSheet: View {
                 .rdSubtleCard()
 
                 HStack(spacing: 10) {
-                    Button("取消") {
+                    Button {
                         vm.pendingTlsMismatchPrompt = nil
                         dismiss()
+                    } label: {
+                        Text("取消")
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(RDQuietButtonStyle())
-                    .frame(maxWidth: .infinity)
 
-                    Button("信任新指纹并重试") {
+                    Button {
                         dismiss()
                         Task { await vm.trustPendingTlsFingerprintAndRetry() }
+                    } label: {
+                        Text("信任新指纹并重试")
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(RDPrimaryButtonStyle())
-                    .frame(maxWidth: .infinity)
                 }
                 .padding(.top, 6)
 
