@@ -655,7 +655,9 @@ public final class AgentRuntime: @unchecked Sendable {
             agentPort: cfg.agentPort > 0 ? cfg.agentPort : AgentIpcConstants.defaultAgentPort,
             securityPinRequired: cfg.securityPinRequired,
             gpuEncoder: gpus.first?.encoderName,
-            osVersion: AgentIpcConstants.getOsVersionDisplay()
+            osVersion: AgentIpcConstants.getOsVersionDisplay(),
+            controllable: true,
+            deviceRole: "host"
         )
 
         do {

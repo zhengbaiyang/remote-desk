@@ -46,6 +46,8 @@ data class SyncedDeviceInfo(
     val securityPinRequired: Boolean = false,
     val gpuEncoder: String? = null,
     val osVersion: String? = null,
+    val controllable: Boolean? = null,
+    val deviceRole: String? = null,
     val lastSeenAtUtc: Long = 0L,
     val isOnline: Boolean = false,
     val remoteControlState: String? = null,
@@ -60,6 +62,7 @@ data class SyncHealthResponse(
     val ok: Boolean,
     val version: String,
     val registrationMode: String,
+    val supportsControllerNodes: Boolean? = null,
 )
 
 data class SyncAuthResult(
@@ -88,6 +91,8 @@ data class SyncCheckinRequest(
     val securityPinRequired: Boolean = false,
     val gpuEncoder: String? = null,
     val osVersion: String? = null,
+    val controllable: Boolean? = null,
+    val deviceRole: String? = null,
 )
 
 data class SyncCheckinResult(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -20,6 +21,32 @@ from security import (
 ONLINE_TTL_SECONDS = 90
 REMOTE_SESSION_TTL_SECONDS = 45
 SESSION_TTL_SECONDS = 90 * 24 * 3600
+
+_MOBILE_OS_RE = re.compile(r"(?:^|[^a-z0-9])(ios|ipados|android)(?:$|[^a-z0-9])", re.IGNORECASE)
+
+
+def is_mobile_os_version(os_version: str | None) -> bool:
+    if not os_version:
+        return False
+    return _MOBILE_OS_RE.search(os_version.strip()) is not None
+
+
+def resolve_device_controllability(
+    *,
+    controllable: bool | None,
+    device_role: str | None,
+    os_version: str | None,
+    force_controller: bool = False,
+) -> tuple[bool, str]:
+    if force_controller:
+        return False, "controller"
+    if controllable is False:
+        return False, "controller"
+    if isinstance(device_role, str) and device_role.strip().lower() == "controller":
+        return False, "controller"
+    if is_mobile_os_version(os_version):
+        return False, "controller"
+    return True, "host"
 
 
 class StorageError(Exception):
@@ -56,6 +83,9 @@ def _row_to_device_dict(
 ) -> dict[str, object]:
     last_seen = int(row["last_seen_at"])
     info = session_info or {}
+    row_keys = set(row.keys())
+    controllable = bool(row["controllable"]) if "controllable" in row_keys else (not is_mobile_os_version(row["os_version"]))
+    device_role = str(row["device_role"]) if ("device_role" in row_keys and row["device_role"]) else ("host" if controllable else "controller")
     return {
         "id": row["id"],
         "deviceKey": row["device_key"],
@@ -70,6 +100,8 @@ def _row_to_device_dict(
         "securityPinRequired": bool(row["security_pin_required"]),
         "gpuEncoder": row["gpu_encoder"],
         "osVersion": row["os_version"],
+        "controllable": controllable,
+        "deviceRole": device_role,
         "lastSeenAtUtc": last_seen,
         "isOnline": (now_ts - last_seen) <= ONLINE_TTL_SECONDS,
         "remoteControlState": info.get("remoteControlState", "idle"),
@@ -138,6 +170,8 @@ class SyncDatabase:
                 security_pin_required INTEGER NOT NULL DEFAULT 0,
                 gpu_encoder TEXT,
                 os_version TEXT,
+                controllable INTEGER NOT NULL DEFAULT 1,
+                device_role TEXT NOT NULL DEFAULT 'host',
                 last_seen_at INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 UNIQUE (user_id, device_key),
@@ -164,7 +198,34 @@ class SyncDatabase:
             );
             """
         )
+        self._migrate_schema_locked()
         self._conn.commit()
+
+    def _migrate_schema_locked(self) -> None:
+        cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(devices)").fetchall()
+        }
+        if "controllable" not in cols:
+            self._conn.execute(
+                "ALTER TABLE devices ADD COLUMN controllable INTEGER NOT NULL DEFAULT 1"
+            )
+        if "device_role" not in cols:
+            self._conn.execute(
+                "ALTER TABLE devices ADD COLUMN device_role TEXT NOT NULL DEFAULT 'host'"
+            )
+
+        # Backfill legacy mobile rows (iOS / iPadOS / Android) as non-controllable controllers
+        # so they never pollute controllable device listings after server upgrade.
+        rows = self._conn.execute(
+            "SELECT id, os_version FROM devices WHERE controllable = 1 AND os_version IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            if is_mobile_os_version(row["os_version"]):
+                self._conn.execute(
+                    "UPDATE devices SET controllable = 0, device_role = 'controller', sunshine_ready = 0 WHERE id = ?",
+                    (row["id"],),
+                )
 
     def seed_env_invite_code(self, raw_invite_code: str, label: str = "env-default") -> None:
         cleaned = raw_invite_code.strip()
@@ -348,13 +409,17 @@ class SyncDatabase:
             self._conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             self._conn.commit()
 
-    def _allocate_virtual_ipv4(self, user_id: str) -> str:
+    def _allocate_virtual_ipv4(self, user_id: str, *, prefer_high_range: bool = False) -> str:
         rows = self._conn.execute(
             "SELECT virtual_ipv4 FROM devices WHERE user_id = ?",
             (user_id,),
         ).fetchall()
         used = {str(r["virtual_ipv4"]) for r in rows}
-        for host_octet in range(2, 255):
+        if prefer_high_range:
+            octets = list(range(254, 199, -1)) + list(range(2, 200))
+        else:
+            octets = list(range(2, 255))
+        for host_octet in octets:
             candidate = f"10.126.126.{host_octet}"
             if candidate not in used:
                 return candidate
@@ -374,59 +439,106 @@ class SyncDatabase:
         security_pin_required: bool,
         gpu_encoder: str | None,
         os_version: str | None,
+        *,
+        controllable: bool | None = None,
+        device_role: str | None = None,
+        force_controller: bool = False,
     ) -> tuple[dict[str, object], list[dict[str, object]], int]:
         now_ts = int(time.time())
+        is_controllable, resolved_role = resolve_device_controllability(
+            controllable=controllable,
+            device_role=device_role,
+            os_version=os_version,
+            force_controller=force_controller,
+        )
+        effective_sunshine_ready = bool(sunshine_ready) if is_controllable else False
+
         with self._lock:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 existing = self._conn.execute(
                     """
-                    SELECT id, virtual_ipv4, name
+                    SELECT id, virtual_ipv4, name, device_key
                     FROM devices
                     WHERE user_id = ? AND device_key = ?
                     """,
                     (user_id, device_key),
                 ).fetchone()
 
+                # Deduplicate reinstalled controller-only / mobile devices:
+                # if an offline controller row exists with the exact same (hostname, lan_ipv4, os_version),
+                # reuse its virtual IP and row instead of allocating a duplicate IP.
+                if existing is None and not is_controllable and lan_ipv4 and os_version:
+                    offline_cutoff = now_ts - ONLINE_TTL_SECONDS
+                    existing = self._conn.execute(
+                        """
+                        SELECT id, virtual_ipv4, name, device_key
+                        FROM devices
+                        WHERE user_id = ?
+                          AND controllable = 0
+                          AND hostname = ?
+                          AND lan_ipv4 = ?
+                          AND os_version = ?
+                          AND last_seen_at < ?
+                        ORDER BY last_seen_at DESC
+                        LIMIT 1
+                        """,
+                        (user_id, hostname, lan_ipv4, os_version, offline_cutoff),
+                    ).fetchone()
+
                 if existing is not None:
                     device_id = str(existing["id"])
+                    old_device_key = str(existing["device_key"])
                     effective_name = str(existing["name"]).strip() or name
                     self._conn.execute(
                         """
                         UPDATE devices
-                        SET name = ?, hostname = ?, lan_ipv4 = ?, lan_ipv6 = ?,
+                        SET device_key = ?, name = ?, hostname = ?, lan_ipv4 = ?, lan_ipv6 = ?,
                             sunshine_ready = ?, sunshine_port = ?, agent_port = ?,
                             security_pin_required = ?, gpu_encoder = ?, os_version = ?,
+                            controllable = ?, device_role = ?,
                             last_seen_at = ?
                         WHERE id = ? AND user_id = ?
                         """,
                         (
+                            device_key,
                             effective_name,
                             hostname,
                             lan_ipv4,
                             lan_ipv6,
-                            1 if sunshine_ready else 0,
+                            1 if effective_sunshine_ready else 0,
                             sunshine_port,
                             agent_port,
-                            1 if security_pin_required else 0,
+                            1 if (security_pin_required and is_controllable) else 0,
                             gpu_encoder,
                             os_version,
+                            1 if is_controllable else 0,
+                            resolved_role,
                             now_ts,
                             device_id,
                             user_id,
                         ),
                     )
+                    if old_device_key != device_key:
+                        self._conn.execute(
+                            "UPDATE remote_sessions SET controller_device_key = ? WHERE user_id = ? AND controller_device_key = ?",
+                            (device_key, user_id, old_device_key),
+                        )
                 else:
                     device_id = uuid.uuid4().hex
-                    virtual_ipv4 = self._allocate_virtual_ipv4(user_id)
+                    virtual_ipv4 = self._allocate_virtual_ipv4(
+                        user_id,
+                        prefer_high_range=(not is_controllable),
+                    )
                     self._conn.execute(
                         """
                         INSERT INTO devices (
                             id, user_id, device_key, name, hostname, virtual_ipv4,
                             lan_ipv4, lan_ipv6, sunshine_ready, sunshine_port, agent_port,
-                            security_pin_required, gpu_encoder, os_version, last_seen_at, created_at
+                            security_pin_required, gpu_encoder, os_version,
+                            controllable, device_role, last_seen_at, created_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             device_id,
@@ -437,12 +549,14 @@ class SyncDatabase:
                             virtual_ipv4,
                             lan_ipv4,
                             lan_ipv6,
-                            1 if sunshine_ready else 0,
+                            1 if effective_sunshine_ready else 0,
                             sunshine_port,
                             agent_port,
-                            1 if security_pin_required else 0,
+                            1 if (security_pin_required and is_controllable) else 0,
                             gpu_encoder,
                             os_version,
+                            1 if is_controllable else 0,
+                            resolved_role,
                             now_ts,
                             now_ts,
                         ),
@@ -453,9 +567,13 @@ class SyncDatabase:
                 self._conn.rollback()
                 raise
 
-            devices = self._build_device_list_locked(user_id, now_ts)
-        current = next(d for d in devices if d["id"] == device_id)
+            devices = self._build_device_list_locked(user_id, now_ts, include_controllers=False)
+            current = self._get_device_dict_locked(user_id, device_id, now_ts)
         return current, devices, now_ts
+
+    def _get_device_dict_locked(self, user_id: str, device_id: str, now_ts: int) -> dict[str, object]:
+        all_devices = self._build_device_list_locked(user_id, now_ts, include_controllers=True)
+        return next(d for d in all_devices if d["id"] == device_id)
 
     def _prune_expired_remote_sessions(self, now_ts: int) -> None:
         cutoff = now_ts - REMOTE_SESSION_TTL_SECONDS
@@ -464,7 +582,13 @@ class SyncDatabase:
             (cutoff,),
         )
 
-    def _build_device_list_locked(self, user_id: str, now_ts: int) -> list[dict[str, object]]:
+    def _build_device_list_locked(
+        self,
+        user_id: str,
+        now_ts: int,
+        *,
+        include_controllers: bool = False,
+    ) -> list[dict[str, object]]:
         cutoff = now_ts - REMOTE_SESSION_TTL_SECONDS
         rows = self._conn.execute(
             "SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC",
@@ -491,6 +615,8 @@ class SyncDatabase:
 
         devices: list[dict[str, object]] = []
         for row in rows:
+            if not include_controllers and not bool(row["controllable"]):
+                continue
             dkey = str(row["device_key"])
             info: dict[str, object] = {}
             if dkey in controlled_by:
@@ -597,42 +723,57 @@ class SyncDatabase:
             devices = self._build_device_list_locked(user_id, now_ts)
         return devices, now_ts
 
-    def list_devices(self, user_id: str) -> tuple[list[dict[str, object]], int]:
+    def list_devices(
+        self,
+        user_id: str,
+        *,
+        include_controllers: bool = False,
+    ) -> tuple[list[dict[str, object]], int]:
         now_ts = int(time.time())
         with self._lock:
-            devices = self._build_device_list_locked(user_id, now_ts)
+            devices = self._build_device_list_locked(
+                user_id,
+                now_ts,
+                include_controllers=include_controllers,
+            )
         return devices, now_ts
 
     def rename_device(self, user_id: str, device_id: str, new_name: str) -> dict[str, object]:
         now_ts = int(time.time())
         with self._lock:
-            cur = self._conn.execute(
+            row = self._conn.execute(
+                "SELECT id FROM devices WHERE (id = ? OR device_key = ?) AND user_id = ?",
+                (device_id, device_id, user_id),
+            ).fetchone()
+            if row is None:
+                raise StorageError(404, "DEVICE_NOT_FOUND", "未找到该设备或无权操作。")
+            resolved_id = str(row["id"])
+            self._conn.execute(
                 "UPDATE devices SET name = ? WHERE id = ? AND user_id = ?",
-                (new_name, device_id, user_id),
+                (new_name, resolved_id, user_id),
             )
             self._conn.commit()
-            if cur.rowcount == 0:
-                raise StorageError(404, "DEVICE_NOT_FOUND", "未找到该设备或无权操作。")
-            devices = self._build_device_list_locked(user_id, now_ts)
-        return next(d for d in devices if d["id"] == device_id)
+            return self._get_device_dict_locked(user_id, resolved_id, now_ts)
 
-    def delete_device(self, user_id: str, device_id: str) -> None:
+    def delete_device(self, user_id: str, device_id: str) -> tuple[list[dict[str, object]], int]:
+        now_ts = int(time.time())
         with self._lock:
             row = self._conn.execute(
-                "SELECT device_key FROM devices WHERE id = ? AND user_id = ?",
-                (device_id, user_id),
+                "SELECT id, device_key FROM devices WHERE (id = ? OR device_key = ?) AND user_id = ?",
+                (device_id, device_id, user_id),
             ).fetchone()
-            cur = self._conn.execute(
-                "DELETE FROM devices WHERE id = ? AND user_id = ?",
-                (device_id, user_id),
-            )
-            if cur.rowcount == 0:
-                self._conn.commit()
+            if row is None:
                 raise StorageError(404, "DEVICE_NOT_FOUND", "未找到该设备或无权删除。")
-            if row is not None:
-                dkey = str(row["device_key"])
-                self._conn.execute(
-                    "DELETE FROM remote_sessions WHERE user_id = ? AND (controller_device_key = ? OR target_device_key = ?)",
-                    (user_id, dkey, dkey),
-                )
+            resolved_id = str(row["id"])
+            dkey = str(row["device_key"])
+            self._conn.execute(
+                "DELETE FROM devices WHERE id = ? AND user_id = ?",
+                (resolved_id, user_id),
+            )
+            self._conn.execute(
+                "DELETE FROM remote_sessions WHERE user_id = ? AND (controller_device_key = ? OR target_device_key = ?)",
+                (user_id, dkey, dkey),
+            )
             self._conn.commit()
+            devices = self._build_device_list_locked(user_id, now_ts, include_controllers=False)
+        return devices, now_ts

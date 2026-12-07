@@ -417,6 +417,221 @@ class SyncServiceTests(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertTrue(acq_c["ok"])
 
+    def test_controller_checkin_excluded_from_controllable_devices_and_deduplicated(self) -> None:
+        status, health = self._request("GET", "/api/v1/health")
+        self.assertEqual(200, status)
+        self.assertTrue(health.get("supportsControllerNodes"))
+
+        status, reg = self._request(
+            "POST",
+            "/api/v1/auth/register",
+            {"username": "MobileOwner", "password": "password123", "inviteCode": "INVITE-2026"},
+        )
+        self.assertEqual(201, status)
+        token = str(reg["token"])
+
+        # Desktop host checks in -> controllable host at 10.126.126.2
+        status, host_chk = self._request(
+            "POST",
+            "/api/v1/devices/checkin",
+            {
+                "deviceKey": "dev-mac-1",
+                "name": "Mac Studio",
+                "hostname": "Mac-Studio.local",
+                "lanIpv4": "10.115.136.10",
+                "sunshineReady": True,
+                "osVersion": "macOS 26.5.0 (arm64)",
+                "controllable": True,
+                "deviceRole": "host",
+            },
+            token=token,
+        )
+        self.assertEqual(200, status)
+        self.assertEqual("10.126.126.2", host_chk["device"]["virtualIpv4"])
+        self.assertTrue(host_chk["device"]["controllable"])
+        self.assertEqual("host", host_chk["device"]["deviceRole"])
+
+        # iPhone checks in via dedicated /api/v1/controllers/checkin
+        status, ios_chk = self._request(
+            "POST",
+            "/api/v1/controllers/checkin",
+            {
+                "deviceKey": "ios-key-1",
+                "name": "iPhone",
+                "hostname": "iPhone",
+                "lanIpv4": "10.115.136.86",
+                "sunshineReady": False,
+                "osVersion": "iOS 27.2.1 (arm64)",
+            },
+            token=token,
+        )
+        self.assertEqual(200, status)
+        self.assertEqual("10.126.126.254", ios_chk["device"]["virtualIpv4"])
+        self.assertFalse(ios_chk["device"]["controllable"])
+        self.assertEqual("controller", ios_chk["device"]["deviceRole"])
+        # Returned controllable list must ONLY include Mac Studio, never iPhone
+        self.assertEqual(["dev-mac-1"], [d["deviceKey"] for d in ios_chk["devices"]])
+
+        # Legacy mobile client calling /api/v1/devices/checkin is also classified as controller-only
+        status, android_chk = self._request(
+            "POST",
+            "/api/v1/devices/checkin",
+            {
+                "deviceKey": "android-key-1",
+                "name": "Pixel 10",
+                "hostname": "Pixel-10",
+                "lanIpv4": "10.115.136.90",
+                "sunshineReady": False,
+                "osVersion": "Android 16 (arm64-v8a)",
+            },
+            token=token,
+        )
+        self.assertEqual(200, status)
+        self.assertEqual("10.126.126.253", android_chk["device"]["virtualIpv4"])
+        self.assertFalse(android_chk["device"]["controllable"])
+        self.assertEqual("controller", android_chk["device"]["deviceRole"])
+        self.assertEqual(["dev-mac-1"], [d["deviceKey"] for d in android_chk["devices"]])
+
+        # GET /api/v1/devices returns only controllable desktop hosts
+        status, dev_list = self._request("GET", "/api/v1/devices", token=token)
+        self.assertEqual(200, status)
+        self.assertEqual(["dev-mac-1"], [d["deviceKey"] for d in dev_list["devices"]])
+
+        # Age iPhone row past ONLINE_TTL_SECONDS, then reinstall with new deviceKey on same LAN IP
+        with self.db._lock:
+            self.db._conn.execute(
+                "UPDATE devices SET last_seen_at = last_seen_at - 300 WHERE device_key = ?",
+                ("ios-key-1",),
+            )
+            self.db._conn.commit()
+
+        status, ios_reinstall = self._request(
+            "POST",
+            "/api/v1/controllers/checkin",
+            {
+                "deviceKey": "ios-key-2-after-reinstall",
+                "name": "iPhone",
+                "hostname": "iPhone",
+                "lanIpv4": "10.115.136.86",
+                "sunshineReady": False,
+                "osVersion": "iOS 27.2.1 (arm64)",
+            },
+            token=token,
+        )
+        self.assertEqual(200, status)
+        # Reused the exact same virtual IP & row instead of allocating a duplicate!
+        self.assertEqual("10.126.126.254", ios_reinstall["device"]["virtualIpv4"])
+        self.assertEqual(ios_chk["device"]["id"], ios_reinstall["device"]["id"])
+
+        # includeControllers=1 confirms no duplicate iPhone row was created
+        status, all_nodes = self._request("GET", "/api/v1/devices?includeControllers=1", token=token)
+        self.assertEqual(200, status)
+        self.assertEqual(3, len(all_nodes["devices"]))
+
+        # Deleting a device returns updated devices list and permanently deletes it
+        mac_id = str(host_chk["device"]["id"])
+        status, del_resp = self._request("DELETE", f"/api/v1/devices/{mac_id}", token=token)
+        self.assertEqual(200, status)
+        self.assertTrue(del_resp["ok"])
+        self.assertEqual([], del_resp["devices"])
+
+        status, del_again = self._request("DELETE", f"/api/v1/devices/{mac_id}", token=token)
+        self.assertEqual(404, status)
+        self.assertEqual("DEVICE_NOT_FOUND", del_again["error"])
+
+    def test_legacy_db_migration_hides_existing_mobile_rows_and_allows_deletion(self) -> None:
+        import sqlite3
+        import time
+
+        legacy_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(legacy_dir.cleanup)
+        db_path = os.path.join(legacy_dir.name, "legacy.db")
+
+        # Create a v1.0 schema without controllable / device_role columns
+        conn = sqlite3.connect(db_path)
+        now_ts = int(time.time())
+        conn.executescript(
+            """
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                username_lower TEXT NOT NULL UNIQUE,
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                easytier_network_name TEXT NOT NULL UNIQUE,
+                easytier_network_secret TEXT NOT NULL,
+                agent_auth_key TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE devices (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                device_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                virtual_ipv4 TEXT NOT NULL,
+                lan_ipv4 TEXT,
+                lan_ipv6 TEXT,
+                sunshine_ready INTEGER NOT NULL DEFAULT 0,
+                sunshine_port INTEGER NOT NULL DEFAULT 47989,
+                agent_port INTEGER NOT NULL DEFAULT 47999,
+                security_pin_required INTEGER NOT NULL DEFAULT 0,
+                gpu_encoder TEXT,
+                os_version TEXT,
+                last_seen_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE invite_codes (
+                code_hash TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 0,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE remote_sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                controller_device_key TEXT NOT NULL,
+                target_device_key TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                last_heartbeat_at INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO users VALUES ('u1','owner','owner','00','00','rd-u1','sec','auth',?)",
+            (now_ts,),
+        )
+        conn.execute(
+            "INSERT INTO devices VALUES ('d-win','u1','k-win','Gaming PC','WIN','10.126.126.2','10.0.0.2',NULL,1,47989,47999,0,'NVENC','Microsoft Windows NT 10.0',?,?)",
+            (now_ts, now_ts),
+        )
+        for idx, ip in enumerate(["10.126.126.6", "10.126.126.7", "10.126.126.8"], start=1):
+            conn.execute(
+                "INSERT INTO devices VALUES (?,?,?,'iPhone','iPhone',?,'10.115.136.86',NULL,0,47989,47999,0,NULL,'iOS 27.2.1 (arm64)',?,?)",
+                (f"d-ios-{idx}", "u1", f"k-ios-{idx}", ip, now_ts - 600, now_ts - 600),
+            )
+        conn.commit()
+        conn.close()
+
+        migrated_db = SyncDatabase(db_path)
+        self.addCleanup(migrated_db.close)
+
+        controllable_devices, _ = migrated_db.list_devices("u1")
+        self.assertEqual(["d-win"], [d["id"] for d in controllable_devices])
+
+        # Legacy iPhone rows can still be explicitly deleted by id or device_key
+        remaining, _ = migrated_db.delete_device("u1", "d-ios-1")
+        self.assertEqual(["d-win"], [d["id"] for d in remaining])
+        remaining, _ = migrated_db.delete_device("u1", "k-ios-2")
+        self.assertEqual(["d-win"], [d["id"] for d in remaining])
+
 
 if __name__ == "__main__":
     unittest.main()

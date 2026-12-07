@@ -19,6 +19,7 @@ public partial class MainWindow
     private readonly DispatcherTimer accountSyncTimer = new() { Interval = TimeSpan.FromSeconds(20) };
 
     private IReadOnlyList<SyncedDeviceInfo> syncedDevices = [];
+    private long syncMutationVersion;
     private bool isRegisterMode;
     private bool isAccountBusy;
     private bool isSilentBootstrapRunning;
@@ -402,6 +403,7 @@ public partial class MainWindow
         if (!SecretProtector.TryUnprotect(acc.ProtectedSessionToken, out var token) || string.IsNullOrEmpty(token))
             return;
 
+        var startMutationVersion = syncMutationVersion;
         try
         {
             var profile = await syncApiClient.GetProfileAsync(acc.ServerUrl, token, acc.ServerCertThumbprint);
@@ -423,7 +425,9 @@ public partial class MainWindow
                 AgentPort: AgentIpcConstants.DefaultAgentPort,
                 SecurityPinRequired: settings.SecurityPinRequired,
                 GpuEncoder: gpus.FirstOrDefault()?.EncoderName,
-                OsVersion: Environment.OSVersion.VersionString);
+                OsVersion: Environment.OSVersion.VersionString,
+                Controllable: true,
+                DeviceRole: "host");
 
             var checkin = await syncApiClient.CheckinDeviceAsync(
                 acc.ServerUrl,
@@ -466,7 +470,8 @@ public partial class MainWindow
                 adoptedLocalName = checkin.Device.Name.Trim();
             }
 
-            syncedDevices = checkin.Devices;
+            if (syncMutationVersion == startMutationVersion)
+                syncedDevices = checkin.Devices;
             SaveSettings(settings with
             {
                 Account = updatedAccount,

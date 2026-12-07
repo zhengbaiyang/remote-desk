@@ -50,7 +50,11 @@ internal sealed record DeviceListItem(
             if (raw.Contains("Linux", StringComparison.OrdinalIgnoreCase)) return "Linux";
             if (raw.Contains("Windows", StringComparison.OrdinalIgnoreCase)) return "Windows";
             if (raw.Contains("Darwin", StringComparison.OrdinalIgnoreCase) || raw.Contains("macOS", StringComparison.OrdinalIgnoreCase)) return "macOS";
-            return raw.Length > 12 ? raw[..12] : raw;
+            if (raw.Contains("iPadOS", StringComparison.OrdinalIgnoreCase)) return "iPadOS";
+            if (DeviceIdentityHelper.IsMobileOsVersion(raw))
+                return raw.Contains("Android", StringComparison.OrdinalIgnoreCase) ? "Android" : "iOS";
+            var beforeParen = raw.Split('(', 2)[0].Trim();
+            return beforeParen.Length > 12 ? beforeParen[..12].Trim() : beforeParen;
         }
     }
 
@@ -215,6 +219,8 @@ public partial class MainWindow
     private int activeStreamCount;
 
     private DeviceProfile? editingDevice;
+    private DeviceListItem? pendingRemovalItem;
+    private bool isDeletingDevice;
     private DeviceListItem? pendingSecurityPinItem;
 
     private DeviceListItem? SelectedListItem => DeviceList.SelectedItem as DeviceListItem;
@@ -233,6 +239,8 @@ public partial class MainWindow
         foreach (var synced in syncedDevices)
         {
             var isSelf = string.Equals(synced.DeviceKey, localKey, StringComparison.OrdinalIgnoreCase);
+            if (!isSelf && !DeviceIdentityHelper.IsControllableDevice(synced))
+                continue;
             var preferredHost = !string.IsNullOrWhiteSpace(synced.VirtualIpv4) ? synced.VirtualIpv4 : synced.LanIpv4;
             var isLocalControlling = !isSelf &&
                 (IsHostControlledByLocal(preferredHost, synced.DeviceKey) ||
@@ -416,7 +424,7 @@ public partial class MainWindow
         ConnectButton.IsEnabled = !item.IsLocalDevice && !item.IsBlockedByRemoteControl && item.SupportsStream;
         PairButton.IsEnabled = !item.IsLocalDevice && !item.IsBlockedByRemoteControl && item.SupportsStream;
         EditDeviceButton.IsVisible = !item.IsCloudSynced && !item.IsLocalDevice;
-        DeleteDeviceButton.IsVisible = !item.IsCloudSynced && !item.IsLocalDevice;
+        DeleteDeviceButton.IsVisible = !item.IsLocalDevice;
         StreamOptionsCard.IsVisible = !item.IsLocalDevice;
 
         SyncStreamControls(item.Stream);
@@ -776,22 +784,96 @@ public partial class MainWindow
 
     private void DeleteDeviceClicked(object? sender, RoutedEventArgs e)
     {
-        if (SelectedListItem is not { IsCloudSynced: false, IsLocalDevice: false } item)
+        if (SelectedListItem is not { IsLocalDevice: false } item)
             return;
 
-        RemovalPromptText.Text = $"确定要从设备列表中移除「{item.Name} ({item.HostAddress})」吗？";
+        pendingRemovalItem = item;
+        RemovalPromptText.Text = item.IsCloudSynced
+            ? $"确定要从云端同步账号中永久移除「{item.Name}」吗？"
+            : $"确定要从设备列表中移除「{item.Name} ({item.HostAddress})」吗？";
         DeviceView.IsVisible = false;
         EditorView.IsVisible = false;
         RemovalView.IsVisible = true;
     }
 
-    private void KeepDeviceClicked(object? sender, RoutedEventArgs e) => ShowDevice();
-
-    private void ConfirmDeleteClicked(object? sender, RoutedEventArgs e)
+    private void KeepDeviceClicked(object? sender, RoutedEventArgs e)
     {
+        pendingRemovalItem = null;
+        ShowDevice();
+    }
+
+    private async void ConfirmDeleteClicked(object? sender, RoutedEventArgs e)
+    {
+        if (isDeletingDevice)
+            return;
+
+        var targetItem = pendingRemovalItem ?? SelectedListItem;
+        if (targetItem is { IsCloudSynced: true, SyncedDevice: { } synced })
+        {
+            if (!IsAccountLoggedIn() ||
+                settings.Account is not { } acc ||
+                !SecretProtector.TryUnprotect(acc.ProtectedSessionToken, out var token) ||
+                string.IsNullOrEmpty(token))
+            {
+                ShowStatus("当前未登录同步账号，无法移除云端设备。", warning: true);
+                pendingRemovalItem = null;
+                ShowDevice();
+                return;
+            }
+
+            isDeletingDevice = true;
+            syncMutationVersion++;
+            try
+            {
+                IReadOnlyList<SyncedDeviceInfo>? updatedDevices = null;
+                try
+                {
+                    updatedDevices = await syncApiClient.DeleteDeviceAsync(
+                        acc.ServerUrl,
+                        token,
+                        synced.Id,
+                        acc.ServerCertThumbprint,
+                        allowTrustOnFirstUse: string.IsNullOrEmpty(acc.ServerCertThumbprint));
+                }
+                catch (SyncApiException apiErr) when (apiErr.StatusCode == 404)
+                {
+                    // Already removed on server.
+                }
+
+                syncMutationVersion++;
+                syncedDevices = updatedDevices ?? syncedDevices
+                    .Where(d => !string.Equals(d.Id, synced.Id, StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(d.DeviceKey, synced.DeviceKey, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+
+                if (settings.DeviceAliases is not null && settings.DeviceAliases.ContainsKey(synced.DeviceKey))
+                {
+                    var aliases = new Dictionary<string, string>(settings.DeviceAliases, StringComparer.OrdinalIgnoreCase);
+                    aliases.Remove(synced.DeviceKey);
+                    SaveSettings(settings with { DeviceAliases = aliases.Count > 0 ? aliases : null });
+                }
+
+                pendingRemovalItem = null;
+                RefreshDevices(Math.Max(0, DeviceList.SelectedIndex - 1));
+                ShowStatus($"已从云端设备列表中移除「{targetItem.Name}」。");
+            }
+            catch (Exception error)
+            {
+                ShowStatus($"移除云端设备失败：{error.Message}", warning: true);
+                pendingRemovalItem = null;
+                ShowDevice();
+            }
+            finally
+            {
+                isDeletingDevice = false;
+            }
+            return;
+        }
+
         var idx = FindLocalDeviceIndex(SelectedListItem);
         if (idx < 0 || idx >= settings.Devices.Count)
         {
+            pendingRemovalItem = null;
             ShowDevice();
             return;
         }
@@ -801,6 +883,7 @@ public partial class MainWindow
             var devices = settings.Devices.ToList();
             var removedName = devices[idx].Name;
             devices.RemoveAt(idx);
+            pendingRemovalItem = null;
             SaveSettings(settings with { Devices = devices });
             RefreshDevices(Math.Max(0, idx - 1));
             ShowStatus($"已移除设备「{removedName}」。");

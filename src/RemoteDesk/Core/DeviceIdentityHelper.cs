@@ -19,6 +19,41 @@ internal static class DeviceIdentityHelper
 {
     public const int MaxDeviceNameLength = 40;
 
+    public static bool IsMobileOsVersion(string? osVersion)
+    {
+        if (string.IsNullOrWhiteSpace(osVersion))
+            return false;
+
+        var raw = osVersion.Trim().ToLowerInvariant();
+        var start = 0;
+        for (var i = 0; i <= raw.Length; i++)
+        {
+            var isAlnum = i < raw.Length && ((raw[i] >= 'a' && raw[i] <= 'z') || (raw[i] >= '0' && raw[i] <= '9'));
+            if (!isAlnum)
+            {
+                if (i > start)
+                {
+                    var token = raw.AsSpan(start, i - start);
+                    if (token.SequenceEqual("ios") || token.SequenceEqual("ipados") || token.SequenceEqual("android"))
+                        return true;
+                }
+                start = i + 1;
+            }
+        }
+        return false;
+    }
+
+    public static bool IsControllableDevice(SyncedDeviceInfo device)
+    {
+        if (device.Controllable == false)
+            return false;
+        if (string.Equals(device.DeviceRole?.Trim(), "controller", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (IsMobileOsVersion(device.OsVersion))
+            return false;
+        return true;
+    }
+
     public static string NormalizeDeviceName(string? rawName)
     {
         if (rawName is null)

@@ -214,6 +214,148 @@ final class SecurityAndSyncTests: XCTestCase {
         XCTAssertFalse(SecretProtector.isLegacyKeychainValue("aesgcm-u:AAAA"))
         XCTAssertFalse(SecretProtector.canUnprotect("keychain-u:u-1234"))
     }
+
+    func testMobileDeviceFilteringOsBadgesAndStableDeviceKey() {
+        // Mobile OS detection
+        XCTAssertTrue(DeviceIdentityHelper.isMobileOsVersion("iOS 27.2.1 (arm64)"))
+        XCTAssertTrue(DeviceIdentityHelper.isMobileOsVersion("iPadOS 18.4 (arm64)"))
+        XCTAssertTrue(DeviceIdentityHelper.isMobileOsVersion("Android 16 (arm64-v8a)"))
+        XCTAssertFalse(DeviceIdentityHelper.isMobileOsVersion("macOS 26.5.0 (arm64)"))
+        XCTAssertFalse(DeviceIdentityHelper.isMobileOsVersion("Microsoft Windows NT 10.0.22631.0"))
+        XCTAssertFalse(DeviceIdentityHelper.isMobileOsVersion("Ubuntu 24.04 Linux"))
+        XCTAssertFalse(DeviceIdentityHelper.isMobileOsVersion("BIOS 2.0"))
+        XCTAssertFalse(DeviceIdentityHelper.isMobileOsVersion(nil))
+
+        // OS badge parsing never truncates to dangling punctuation like "iOS 27.2.1 ("
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("iOS 27.2.1 (arm64)"), "iOS")
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("iPadOS 18.4 (arm64)"), "iPadOS")
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("Android 16 (arm64-v8a)"), "Android")
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("macOS 26.5.0 (arm64)"), "macOS")
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("Microsoft Windows NT 10.0"), "Windows")
+        XCTAssertEqual(DeviceIdentityHelper.parseOsBadge("FreeBSD 14.1 (amd64)"), "FreeBSD 14.1")
+
+        // Controllable device classification
+        let desktop = SyncedDeviceInfo(
+            id: "d1", deviceKey: "k-win", name: "Gaming PC", hostname: "WIN",
+            virtualIpv4: "10.126.126.2", sunshineReady: true, sunshinePort: 47989,
+            agentPort: 47999, securityPinRequired: false, osVersion: "Microsoft Windows NT 10.0",
+            lastSeenAtUtc: 100, isOnline: true
+        )
+        let legacyIos = SyncedDeviceInfo(
+            id: "d2", deviceKey: "k-ios", name: "iPhone", hostname: "iPhone",
+            virtualIpv4: "10.126.126.6", sunshineReady: false, sunshinePort: 47989,
+            agentPort: 47999, securityPinRequired: false, osVersion: "iOS 27.2.1 (arm64)",
+            lastSeenAtUtc: 100, isOnline: false
+        )
+        let explicitController = SyncedDeviceInfo(
+            id: "d3", deviceKey: "k-ctrl", name: "Laptop", hostname: "Laptop",
+            virtualIpv4: "10.126.126.254", sunshineReady: false, sunshinePort: 47989,
+            agentPort: 47999, securityPinRequired: false, osVersion: "macOS 26.5",
+            controllable: false, deviceRole: "controller",
+            lastSeenAtUtc: 100, isOnline: true
+        )
+        XCTAssertTrue(desktop.isControllableDevice)
+        XCTAssertFalse(legacyIos.isControllableDevice)
+        XCTAssertFalse(explicitController.isControllableDevice)
+
+        // StableDeviceKeyStore preserves key across settings.json reset via UserDefaults backup
+        let suiteName = "com.remotedesk.tests.stablekey.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        let key1 = StableDeviceKeyStore.resolveOrCreateKey(settingsKey: nil, userDefaults: ud, useKeychain: false)
+        XCTAssertEqual(key1.count, 32)
+        // Simulate wiped settings.json -> nil settingsKey recovers the exact same key from UserDefaults backup
+        let key2 = StableDeviceKeyStore.resolveOrCreateKey(settingsKey: nil, userDefaults: ud, useKeychain: false)
+        XCTAssertEqual(key1, key2)
+    }
+
+    func testSyncApiClientControllerCheckinAndDeleteDevice() async throws {
+        var capturedCheckinBody: [String: Any]?
+        var capturedDeletePath: String?
+
+        MockSyncURLProtocol.handler = { req in
+            let method = req.httpMethod ?? "GET"
+            let path = req.url?.path ?? ""
+            if method == "POST" && path == "/api/v1/controllers/checkin" {
+                if let stream = req.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n > 0 { data.append(buf, count: n) } else { break }
+                    }
+                    stream.close()
+                    capturedCheckinBody = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                } else if let body = req.httpBody {
+                    capturedCheckinBody = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+                }
+                return (200, """
+                {
+                  "device": {"id":"ctrl-1","deviceKey":"ios-k1","name":"iPhone","hostname":"iPhone","virtualIpv4":"10.126.126.254","sunshineReady":false,"sunshinePort":47989,"agentPort":47999,"securityPinRequired":false,"osVersion":"iOS 27.2.1 (arm64)","controllable":false,"deviceRole":"controller","lastSeenAtUtc":100,"isOnline":true},
+                  "devices": [{"id":"host-1","deviceKey":"win-k1","name":"PC","hostname":"PC","virtualIpv4":"10.126.126.2","sunshineReady":true,"sunshinePort":47989,"agentPort":47999,"securityPinRequired":false,"osVersion":"Windows 11","controllable":true,"deviceRole":"host","lastSeenAtUtc":100,"isOnline":true}],
+                  "serverTimeUtc": 100
+                }
+                """)
+            }
+            if method == "DELETE" && path == "/api/v1/devices/host-1" {
+                capturedDeletePath = path
+                return (200, #"{"ok":true,"devices":[],"serverTimeUtc":101}"#)
+            }
+            if method == "DELETE" && path == "/api/v1/devices/legacy-1" {
+                capturedDeletePath = path
+                return (200, #"{"ok":true}"#)
+            }
+            return (404, #"{"error":"NOT_FOUND","message":"not found"}"#)
+        }
+        defer { MockSyncURLProtocol.handler = nil }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockSyncURLProtocol.self]
+        let client = SyncApiClient(urlSession: URLSession(configuration: cfg))
+
+        let req = SyncCheckinRequest(
+            deviceKey: "ios-k1",
+            name: "iPhone",
+            hostname: "iPhone",
+            sunshineReady: true,
+            osVersion: "iOS 27.2.1 (arm64)"
+        )
+        let ctrlRes = try await client.checkinController(
+            serverUrl: "https://sync.test:11020",
+            sessionToken: "tok-1",
+            requestBody: req,
+            expectedThumbprint: nil,
+            allowTrustOnFirstUse: true
+        )
+        XCTAssertEqual(ctrlRes.device.virtualIpv4, "10.126.126.254")
+        XCTAssertFalse(ctrlRes.device.isControllableDevice)
+        XCTAssertEqual(ctrlRes.devices.map(\.id), ["host-1"])
+        XCTAssertEqual(capturedCheckinBody?["controllable"] as? Bool, false)
+        XCTAssertEqual(capturedCheckinBody?["deviceRole"] as? String, "controller")
+        XCTAssertEqual(capturedCheckinBody?["sunshineReady"] as? Bool, false)
+
+        let afterDelete = try await client.deleteDevice(
+            serverUrl: "https://sync.test:11020",
+            sessionToken: "tok-1",
+            deviceId: "host-1",
+            expectedThumbprint: nil,
+            allowTrustOnFirstUse: true
+        )
+        XCTAssertEqual(capturedDeletePath, "/api/v1/devices/host-1")
+        XCTAssertEqual(afterDelete, [])
+
+        // Legacy server returning only {"ok":true} also succeeds
+        let legacyDelete = try await client.deleteDevice(
+            serverUrl: "https://sync.test:11020",
+            sessionToken: "tok-1",
+            deviceId: "legacy-1",
+            expectedThumbprint: nil,
+            allowTrustOnFirstUse: true
+        )
+        XCTAssertNil(legacyDelete)
+    }
 }
 
 private final class MockSyncURLProtocol: URLProtocol, @unchecked Sendable {

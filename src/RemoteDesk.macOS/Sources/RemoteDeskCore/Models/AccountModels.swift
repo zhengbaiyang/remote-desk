@@ -105,6 +105,8 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
     public var securityPinRequired: Bool
     public var gpuEncoder: String?
     public var osVersion: String?
+    public var controllable: Bool?
+    public var deviceRole: String?
     public var lastSeenAtUtc: Int64
     public var isOnline: Bool
     public var remoteControlState: String?
@@ -112,6 +114,10 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
     public var controlledByDeviceName: String?
     public var controllingTargetDeviceKey: String?
     public var controllingTargetDeviceName: String?
+
+    public var isControllableDevice: Bool {
+        DeviceIdentityHelper.isControllableDevice(self)
+    }
 
     public init(
         id: String,
@@ -127,6 +133,8 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
         securityPinRequired: Bool,
         gpuEncoder: String? = nil,
         osVersion: String? = nil,
+        controllable: Bool? = nil,
+        deviceRole: String? = nil,
         lastSeenAtUtc: Int64,
         isOnline: Bool,
         remoteControlState: String? = nil,
@@ -148,6 +156,8 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
         self.securityPinRequired = securityPinRequired
         self.gpuEncoder = gpuEncoder
         self.osVersion = osVersion
+        self.controllable = controllable
+        self.deviceRole = deviceRole
         self.lastSeenAtUtc = lastSeenAtUtc
         self.isOnline = isOnline
         self.remoteControlState = remoteControlState
@@ -160,7 +170,7 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, deviceKey, name, hostname, virtualIpv4, lanIpv4, lanIpv6
         case sunshineReady, sunshinePort, agentPort, securityPinRequired
-        case gpuEncoder, osVersion, lastSeenAtUtc, isOnline
+        case gpuEncoder, osVersion, controllable, deviceRole, lastSeenAtUtc, isOnline
         case remoteControlState, controlledByDeviceKey, controlledByDeviceName
         case controllingTargetDeviceKey, controllingTargetDeviceName
     }
@@ -180,6 +190,8 @@ public struct SyncedDeviceInfo: Codable, Equatable, Sendable, Identifiable {
         self.securityPinRequired = try c.decodeIfPresent(Bool.self, forKey: .securityPinRequired) ?? false
         self.gpuEncoder = try c.decodeIfPresent(String.self, forKey: .gpuEncoder)
         self.osVersion = try c.decodeIfPresent(String.self, forKey: .osVersion)
+        self.controllable = try c.decodeIfPresent(Bool.self, forKey: .controllable)
+        self.deviceRole = try c.decodeIfPresent(String.self, forKey: .deviceRole)
         self.lastSeenAtUtc = try c.decodeIfPresent(Int64.self, forKey: .lastSeenAtUtc) ?? 0
         self.isOnline = try c.decodeIfPresent(Bool.self, forKey: .isOnline) ?? false
         self.remoteControlState = try c.decodeIfPresent(String.self, forKey: .remoteControlState)
@@ -194,11 +206,13 @@ public struct SyncHealthResponse: Codable, Equatable, Sendable {
     public var ok: Bool
     public var version: String
     public var registrationMode: String
+    public var supportsControllerNodes: Bool?
 
-    public init(ok: Bool, version: String, registrationMode: String) {
+    public init(ok: Bool, version: String, registrationMode: String, supportsControllerNodes: Bool? = nil) {
         self.ok = ok
         self.version = version
         self.registrationMode = registrationMode
+        self.supportsControllerNodes = supportsControllerNodes
     }
 }
 
@@ -240,6 +254,8 @@ public struct SyncCheckinRequest: Codable, Equatable, Sendable {
     public var securityPinRequired: Bool
     public var gpuEncoder: String?
     public var osVersion: String?
+    public var controllable: Bool?
+    public var deviceRole: String?
 
     public init(
         deviceKey: String,
@@ -252,7 +268,9 @@ public struct SyncCheckinRequest: Codable, Equatable, Sendable {
         agentPort: Int = 47999,
         securityPinRequired: Bool = false,
         gpuEncoder: String? = nil,
-        osVersion: String? = nil
+        osVersion: String? = nil,
+        controllable: Bool? = nil,
+        deviceRole: String? = nil
     ) {
         self.deviceKey = deviceKey
         self.name = name
@@ -265,6 +283,8 @@ public struct SyncCheckinRequest: Codable, Equatable, Sendable {
         self.securityPinRequired = securityPinRequired
         self.gpuEncoder = gpuEncoder
         self.osVersion = osVersion
+        self.controllable = controllable
+        self.deviceRole = deviceRole
     }
 }
 

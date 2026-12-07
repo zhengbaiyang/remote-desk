@@ -211,6 +211,7 @@ internal sealed class SyncApiClient
         string deviceId,
         string newName,
         string? expectedThumbprint,
+        bool allowTrustOnFirstUse = false,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
@@ -222,29 +223,31 @@ internal sealed class SyncApiClient
             token: sessionToken,
             body: new { name = newName },
             expectedThumbprint,
-            allowTrustOnFirstUse: false,
+            allowTrustOnFirstUse: allowTrustOnFirstUse,
             ct).ConfigureAwait(false);
         return dto.Device;
     }
 
-    public async Task DeleteDeviceAsync(
+    public async Task<IReadOnlyList<SyncedDeviceInfo>?> DeleteDeviceAsync(
         string serverUrl,
         string sessionToken,
         string deviceId,
         string? expectedThumbprint,
+        bool allowTrustOnFirstUse = false,
         CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
         var baseUrl = NormalizeServerUrl(serverUrl);
-        _ = await SendJsonAsync<OkWireDto>(
+        var (dto, _) = await SendJsonAsync<DeleteDeviceWireDto>(
             baseUrl,
             HttpMethod.Delete,
             $"/api/v1/devices/{Uri.EscapeDataString(deviceId)}",
             token: sessionToken,
             body: null,
             expectedThumbprint,
-            allowTrustOnFirstUse: false,
+            allowTrustOnFirstUse: allowTrustOnFirstUse,
             ct).ConfigureAwait(false);
+        return dto.Devices;
     }
 
     public Task<SyncSessionLeaseResult> AcquireRemoteSessionAsync(
@@ -454,6 +457,7 @@ internal sealed class SyncApiClient
 
     private sealed record ErrorWireDto(string? Error, string? Message);
     private sealed record OkWireDto(bool Ok);
+    private sealed record DeleteDeviceWireDto(bool Ok, IReadOnlyList<SyncedDeviceInfo>? Devices = null, long? ServerTimeUtc = null);
     private sealed record AuthWireDto(string Token, AccountUserInfo User, AccountMeshConfig MeshConfig);
     private sealed record ProfileWireDto(AccountUserInfo User, AccountMeshConfig MeshConfig);
     private sealed record CheckinWireDto(SyncedDeviceInfo Device, IReadOnlyList<SyncedDeviceInfo> Devices, long ServerTimeUtc);

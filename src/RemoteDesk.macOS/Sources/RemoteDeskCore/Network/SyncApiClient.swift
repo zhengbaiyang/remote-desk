@@ -163,6 +163,35 @@ public final class SyncApiClient: @unchecked Sendable {
         )
     }
 
+    public func checkinController(
+        serverUrl: String,
+        sessionToken: String,
+        requestBody: SyncCheckinRequest,
+        expectedThumbprint: String?,
+        allowTrustOnFirstUse: Bool = false
+    ) async throws -> SyncCheckinResult {
+        var controllerBody = requestBody
+        controllerBody.sunshineReady = false
+        controllerBody.controllable = false
+        controllerBody.deviceRole = "controller"
+        let baseUrl = try Self.normalizeServerUrl(serverUrl)
+        let (dto, observed): (CheckinWireDto, String?) = try await sendJson(
+            baseUrl: baseUrl,
+            method: "POST",
+            path: "/api/v1/controllers/checkin",
+            token: sessionToken,
+            bodyData: try encoder.encode(controllerBody),
+            expectedThumbprint: expectedThumbprint,
+            allowTrustOnFirstUse: allowTrustOnFirstUse
+        )
+        return SyncCheckinResult(
+            device: dto.device,
+            devices: dto.devices,
+            serverTimeUtc: dto.serverTimeUtc,
+            observedCertThumbprint: observed
+        )
+    }
+
     public func getDevices(
         serverUrl: String,
         sessionToken: String,
@@ -187,7 +216,8 @@ public final class SyncApiClient: @unchecked Sendable {
         sessionToken: String,
         deviceId: String,
         newName: String,
-        expectedThumbprint: String?
+        expectedThumbprint: String?,
+        allowTrustOnFirstUse: Bool = false
     ) async throws -> SyncedDeviceInfo {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else {
@@ -203,32 +233,35 @@ public final class SyncApiClient: @unchecked Sendable {
             token: sessionToken,
             bodyData: try encoder.encode(body),
             expectedThumbprint: expectedThumbprint,
-            allowTrustOnFirstUse: false
+            allowTrustOnFirstUse: allowTrustOnFirstUse
         )
         return dto.device
     }
 
+    @discardableResult
     public func deleteDevice(
         serverUrl: String,
         sessionToken: String,
         deviceId: String,
-        expectedThumbprint: String?
-    ) async throws {
+        expectedThumbprint: String?,
+        allowTrustOnFirstUse: Bool = false
+    ) async throws -> [SyncedDeviceInfo]? {
         let cleanId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else {
             throw RemoteDeskError.validationError("设备 ID 不能为空。")
         }
         let escapedId = cleanId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanId
         let baseUrl = try Self.normalizeServerUrl(serverUrl)
-        let _: (OkWireDto, String?) = try await sendJson(
+        let (dto, _): (DeleteDeviceWireDto, String?) = try await sendJson(
             baseUrl: baseUrl,
             method: "DELETE",
             path: "/api/v1/devices/\(escapedId)",
             token: sessionToken,
             bodyData: nil,
             expectedThumbprint: expectedThumbprint,
-            allowTrustOnFirstUse: false
+            allowTrustOnFirstUse: allowTrustOnFirstUse
         )
+        return dto.devices
     }
 
     public func acquireRemoteSession(
@@ -429,6 +462,7 @@ public final class SyncApiClient: @unchecked Sendable {
     private struct SessionReleaseBody: Encodable { let sessionId: String; let controllerDeviceKey: String }
     private struct ErrorWireDto: Decodable { let error: String?; let message: String? }
     private struct OkWireDto: Decodable { let ok: Bool }
+    private struct DeleteDeviceWireDto: Decodable { let ok: Bool; let devices: [SyncedDeviceInfo]?; let serverTimeUtc: Int64? }
     private struct AuthWireDto: Decodable { let token: String; let user: AccountUserInfo; let meshConfig: AccountMeshConfig }
     private struct ProfileWireDto: Decodable { let user: AccountUserInfo; let meshConfig: AccountMeshConfig }
     private struct CheckinWireDto: Decodable { let device: SyncedDeviceInfo; let devices: [SyncedDeviceInfo]; let serverTimeUtc: Int64 }

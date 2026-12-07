@@ -217,6 +217,55 @@ public struct PeerClassification: Equatable, Sendable {
 public enum DeviceIdentityHelper {
     public static let maxDeviceNameLength = 40
 
+    /// Returns true when an `osVersion` string identifies a mobile controller OS (iOS / iPadOS / Android).
+    public static func isMobileOsVersion(_ osVersion: String?) -> Bool {
+        guard let raw = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        let tokens = lower.split { ch in
+            !(ch.isASCII && (ch.isLetter || ch.isNumber))
+        }
+        return tokens.contains { token in
+            token == "ios" || token == "ipados" || token == "android"
+        }
+    }
+
+    /// Returns true when a synced device represents a controllable host rather than a controller-only / mobile node.
+    public static func isControllableDevice(_ device: SyncedDeviceInfo) -> Bool {
+        if device.controllable == false {
+            return false
+        }
+        if let role = device.deviceRole?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           role == "controller" {
+            return false
+        }
+        if isMobileOsVersion(device.osVersion) {
+            return false
+        }
+        return true
+    }
+
+    /// Parses a concise OS badge label without leaving dangling punctuation such as `"iOS 27.2.1 ("`.
+    public static func parseOsBadge(_ osVersion: String?) -> String? {
+        guard let raw = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.contains("windows") || lower.contains("win32") { return "Windows" }
+        if lower.contains("darwin") || lower.contains("macos") || lower.contains("os x") { return "macOS" }
+        if lower.contains("ipados") { return "iPadOS" }
+        if isMobileOsVersion(raw) {
+            return lower.contains("android") ? "Android" : "iOS"
+        }
+        if lower.contains("ubuntu") { return "Ubuntu" }
+        if lower.contains("linux") || lower.contains("debian") { return "Linux" }
+        let beforeParen = raw.split(separator: "(", maxSplits: 1).first.map(String.init) ?? raw
+        let cleaned = beforeParen.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return cleaned.count > 12 ? String(cleaned.prefix(12)).trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+    }
+
     public static func normalizeDeviceName(_ rawName: String?) throws -> String {
         guard let rawName else {
             throw RemoteDeskError.validationError("请输入 1 到 40 个字符的设备名称。")

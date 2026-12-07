@@ -189,6 +189,8 @@ public final class MobileAppViewModel: ObservableObject {
     @Published public var isPresentingDeviceSheet: Bool = false
     @Published public var editingManualDevice: DeviceProfile?
     @Published public var pendingDeleteDevice: UnifiedDeviceItem?
+    @Published public var isDeletingDevice: Bool = false
+    private var syncMutationVersion: UInt64 = 0
 
     @Published public var renamingDeviceItem: UnifiedDeviceItem?
     @Published public var renameDeviceInput: String = ""
@@ -269,13 +271,12 @@ public final class MobileAppViewModel: ObservableObject {
     }
 
     public var localDeviceKey: String {
-        if let existing = settings.localDeviceKey?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
-            return existing
+        let resolved = StableDeviceKeyStore.resolveOrCreateKey(settingsKey: settings.localDeviceKey)
+        if settings.localDeviceKey != resolved {
+            settings.localDeviceKey = resolved
+            persistSettingsQuietly()
         }
-        let generated = CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16))
-        settings.localDeviceKey = generated
-        persistSettingsQuietly()
-        return generated
+        return resolved
     }
 
     public var localDisplayName: String {
@@ -298,7 +299,10 @@ public final class MobileAppViewModel: ObservableObject {
     public var remoteSyncedDevices: [SyncedDeviceInfo] {
         let myKey = localDeviceKey
         return syncedDevices
-            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .filter {
+                $0.isControllableDevice &&
+                $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame
+            }
             .sorted { a, b in
                 if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
@@ -437,7 +441,10 @@ public final class MobileAppViewModel: ObservableObject {
         var cloudVirtualIps = Set<String>()
 
         let sortedCloud = syncedDevices
-            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .filter {
+                $0.isControllableDevice &&
+                $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame
+            }
             .sorted { a, b in
                 if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
                 let nameA = DeviceIdentityHelper.resolveSyncedDeviceDisplayName(
@@ -606,24 +613,48 @@ public final class MobileAppViewModel: ObservableObject {
 
     public func confirmDeleteDevice(_ item: UnifiedDeviceItem) async {
         pendingDeleteDevice = nil
+        if isDeletingDevice { return }
+        isDeletingDevice = true
+        defer { isDeletingDevice = false }
+
         if item.isCloudSynced, let synced = item.syncedDevice {
             guard let acct = settings.account,
                   let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty else {
                 showBanner("当前未登录同步账号，无法移除云端设备。", tone: .warning)
                 return
             }
+            syncMutationVersion &+= 1
             do {
-                try await syncApi.deleteDevice(
+                let updatedDevices = try await syncApi.deleteDevice(
                     serverUrl: acct.serverUrl,
                     sessionToken: token,
                     deviceId: synced.id,
-                    expectedThumbprint: acct.serverCertThumbprint
+                    expectedThumbprint: acct.serverCertThumbprint,
+                    allowTrustOnFirstUse: acct.serverCertThumbprint == nil
                 )
-                syncedDevices.removeAll { $0.id == synced.id }
+                syncMutationVersion &+= 1
+                if let updatedDevices {
+                    syncedDevices = updatedDevices
+                } else {
+                    syncedDevices.removeAll {
+                        $0.id == synced.id ||
+                        $0.deviceKey.caseInsensitiveCompare(synced.deviceKey) == .orderedSame
+                    }
+                }
                 settings.deviceAliases?.removeValue(forKey: synced.deviceKey)
                 persistSettingsQuietly()
                 rebuildUnifiedDevices()
                 showBanner("已移除云端设备「\(item.displayName)」。", tone: .ready)
+            } catch let SyncApiError.apiError(statusCode, _, _) where statusCode == 404 {
+                syncMutationVersion &+= 1
+                syncedDevices.removeAll {
+                    $0.id == synced.id ||
+                    $0.deviceKey.caseInsensitiveCompare(synced.deviceKey) == .orderedSame
+                }
+                settings.deviceAliases?.removeValue(forKey: synced.deviceKey)
+                persistSettingsQuietly()
+                rebuildUnifiedDevices()
+                showBanner("「\(item.displayName)」已从云端移除。", tone: .ready)
             } catch {
                 showBanner("移除云端设备失败：\(error.localizedDescription)", tone: .danger)
             }
@@ -652,7 +683,8 @@ public final class MobileAppViewModel: ObservableObject {
                         sessionToken: token,
                         deviceId: synced.id,
                         newName: normalized,
-                        expectedThumbprint: acct.serverCertThumbprint
+                        expectedThumbprint: acct.serverCertThumbprint,
+                        allowTrustOnFirstUse: acct.serverCertThumbprint == nil
                     )
                     if let idx = syncedDevices.firstIndex(where: { $0.id == updated.id }) {
                         syncedDevices[idx] = updated
@@ -1167,6 +1199,7 @@ public final class MobileAppViewModel: ObservableObject {
         }
         if isSyncingDevices { return }
         isSyncingDevices = true
+        let startMutationVersion = syncMutationVersion
         defer { isSyncingDevices = false }
 
         let v = ProcessInfo.processInfo.operatingSystemVersion
@@ -1183,28 +1216,66 @@ public final class MobileAppViewModel: ObservableObject {
             agentPort: AgentIpcConstants.defaultAgentPort,
             securityPinRequired: false,
             gpuEncoder: nil,
-            osVersion: osStr
+            osVersion: osStr,
+            controllable: false,
+            deviceRole: "controller"
         )
 
         do {
-            let result = try await syncApi.checkinDevice(
-                serverUrl: acct.serverUrl,
-                sessionToken: token,
-                requestBody: req,
-                expectedThumbprint: acct.serverCertThumbprint,
-                allowTrustOnFirstUse: acct.serverCertThumbprint == nil
-            )
-            syncedDevices = result.devices
-            if !result.device.virtualIpv4.isEmpty {
-                settings.account?.assignedVirtualIpv4 = result.device.virtualIpv4
+            let assignedVirtualIp: String?
+            let fetchedDevices: [SyncedDeviceInfo]
+            let observedThumbprint: String?
+
+            do {
+                let result = try await syncApi.checkinController(
+                    serverUrl: acct.serverUrl,
+                    sessionToken: token,
+                    requestBody: req,
+                    expectedThumbprint: acct.serverCertThumbprint,
+                    allowTrustOnFirstUse: acct.serverCertThumbprint == nil
+                )
+                assignedVirtualIp = result.device.virtualIpv4.isEmpty ? nil : result.device.virtualIpv4
+                fetchedDevices = result.devices
+                observedThumbprint = result.observedCertThumbprint
+            } catch let SyncApiError.apiError(statusCode, _, _) where statusCode == 404 {
+                // Legacy sync servers do not implement /api/v1/controllers/checkin.
+                // Never fall back to POST /api/v1/devices/checkin from mobile clients,
+                // as that would pollute the controllable desktop device list.
+                let devicesResult = try await syncApi.getDevices(
+                    serverUrl: acct.serverUrl,
+                    sessionToken: token,
+                    expectedThumbprint: acct.serverCertThumbprint,
+                    allowTrustOnFirstUse: acct.serverCertThumbprint == nil
+                )
+                assignedVirtualIp = nil
+                fetchedDevices = devicesResult.devices
+                observedThumbprint = nil
+            }
+
+            if syncMutationVersion == startMutationVersion {
+                syncedDevices = fetchedDevices
+            }
+
+            if let assignedVirtualIp {
+                settings.account?.assignedVirtualIpv4 = assignedVirtualIp
                 if var et = settings.easyTier {
-                    et.virtualIpv4 = "\(result.device.virtualIpv4)/24"
+                    et.virtualIpv4 = "\(assignedVirtualIp)/24"
                     et.autoAssignIpv4 = false
                     settings.easyTier = et
                     syncManualEasyTierFieldsFromSettings()
                 }
+            } else {
+                // On legacy servers without controller IP leases, let EasyTier no-tun use DHCP.
+                settings.account?.assignedVirtualIpv4 = nil
+                if var et = settings.easyTier {
+                    et.virtualIpv4 = nil
+                    et.autoAssignIpv4 = true
+                    settings.easyTier = et
+                    syncManualEasyTierFieldsFromSettings()
+                }
             }
-            if let obs = result.observedCertThumbprint, settings.account?.serverCertThumbprint == nil {
+
+            if let obs = observedThumbprint, settings.account?.serverCertThumbprint == nil {
                 settings.account?.serverCertThumbprint = obs
             }
             persistSettingsQuietly()
@@ -1214,9 +1285,13 @@ public final class MobileAppViewModel: ObservableObject {
             if !silent {
                 let remoteCount = remoteSyncedDevices.count
                 let onlineCount = onlineRemoteDeviceCount
-                syncAccountFeedback = "同步成功：虚拟 IP \(result.device.virtualIpv4)，共 \(remoteCount) 台远程设备（\(onlineCount) 台在线）。"
+                if let assignedVirtualIp {
+                    syncAccountFeedback = "同步成功：控制端虚拟 IP \(assignedVirtualIp)，共 \(remoteCount) 台可控设备（\(onlineCount) 台在线）。"
+                } else {
+                    syncAccountFeedback = "同步成功：共 \(remoteCount) 台可控设备（\(onlineCount) 台在线）。"
+                }
                 syncAccountFeedbackIsError = false
-                showBanner("已同步：\(onlineCount) 台在线 / 共 \(remoteCount) 台远程设备。", tone: .ready)
+                showBanner("已同步：\(onlineCount) 台在线 / 共 \(remoteCount) 台可控设备。", tone: .ready)
             }
         } catch let err as SyncApiError {
             if case let .certificateMismatch(expected, actual) = err {
@@ -1545,13 +1620,7 @@ public final class MobileAppViewModel: ObservableObject {
     }
 
     private static func parseOsBadge(_ osVersion: String?) -> String? {
-        guard let raw = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        let lower = raw.lowercased()
-        if lower.contains("windows") || lower.contains("win32") { return "Windows" }
-        if lower.contains("darwin") || lower.contains("macos") || lower.contains("os x") { return "macOS" }
-        if lower.contains("ios") || lower.contains("ipados") { return "iOS" }
-        if lower.contains("ubuntu") || lower.contains("linux") || lower.contains("debian") { return "Linux" }
-        return String(raw.prefix(12))
+        DeviceIdentityHelper.parseOsBadge(osVersion)
     }
 
     private static func resolveCloudDeviceBadge(

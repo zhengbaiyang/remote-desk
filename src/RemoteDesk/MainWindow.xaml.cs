@@ -200,6 +200,8 @@ public partial class MainWindow : Window
     private LocalHostPeerHost? localHostPeerHost;
     private AppSettings settings = new();
     private DeviceProfile? editingDevice;
+    private DeviceListItem? pendingRemovalItem;
+    private bool isDeletingDevice;
     private string? previousSelectedUniqueKeyBeforeAdd;
     private AppPage currentPage = AppPage.Remote;
     private bool isSyncingThemeToggle;
@@ -550,30 +552,122 @@ public partial class MainWindow : Window
         if (editingDevice is not { } device)
             return;
 
+        pendingRemovalItem = SelectedListItem;
         RemovalMessage.Text = $"将从本机列表中移除「{device.Name}」。之后可以重新添加该电脑。";
         EditorView.Visibility = Visibility.Collapsed;
         RemovalView.Visibility = Visibility.Visible;
         KeepDeviceButton.Focus();
     }
 
-    private void KeepDevice(object sender, RoutedEventArgs e)
+    private void RequestCloudOrManualRemoval(object sender, RoutedEventArgs e)
     {
-        RemovalView.Visibility = Visibility.Collapsed;
-        EditorView.Visibility = Visibility.Visible;
-        RemoveButton.Focus();
+        if (SelectedListItem is not { IsLocalDevice: false } item)
+            return;
+
+        pendingRemovalItem = item;
+        RemovalMessage.Text = item.IsCloudSynced
+            ? $"确定要从云端同步账号中永久移除「{item.Name}」吗？"
+            : $"将从本机列表中移除「{item.Name}」。之后可以重新添加该电脑。";
+        DeviceView.Visibility = Visibility.Collapsed;
+        EditorView.Visibility = Visibility.Collapsed;
+        SetDeviceListEnabled(false);
+        RemovalView.Visibility = Visibility.Visible;
+        KeepDeviceButton.Focus();
     }
 
-    private void RemoveDevice(object sender, RoutedEventArgs e)
+    private void KeepDevice(object sender, RoutedEventArgs e)
     {
+        pendingRemovalItem = null;
+        RemovalView.Visibility = Visibility.Collapsed;
+        if (editingDevice is not null)
+        {
+            EditorView.Visibility = Visibility.Visible;
+            RemoveButton.Focus();
+        }
+        else
+        {
+            ShowDevice();
+            FocusDeviceAction();
+        }
+    }
+
+    private async void RemoveDevice(object sender, RoutedEventArgs e)
+    {
+        if (isDeletingDevice)
+            return;
+
+        var targetItem = pendingRemovalItem ?? SelectedListItem;
+        if (targetItem is { IsCloudSynced: true, SyncedDevice: { } synced })
+        {
+            if (!IsAccountLoggedIn() ||
+                settings.Account is not { } acc ||
+                !SecretProtector.TryUnprotect(acc.ProtectedSessionToken, out var token) ||
+                string.IsNullOrEmpty(token))
+            {
+                ShowStatus("当前未登录同步账号，无法移除云端设备。", warning: true);
+                KeepDevice(sender, e);
+                return;
+            }
+
+            isDeletingDevice = true;
+            syncMutationVersion++;
+            try
+            {
+                IReadOnlyList<SyncedDeviceInfo>? updatedDevices = null;
+                try
+                {
+                    updatedDevices = await syncApiClient.DeleteDeviceAsync(
+                        acc.ServerUrl,
+                        token,
+                        synced.Id,
+                        acc.ServerCertThumbprint,
+                        allowTrustOnFirstUse: string.IsNullOrEmpty(acc.ServerCertThumbprint));
+                }
+                catch (SyncApiException apiErr) when (apiErr.StatusCode == 404)
+                {
+                    // Already deleted on server.
+                }
+
+                syncMutationVersion++;
+                syncedDevices = updatedDevices ?? syncedDevices
+                    .Where(d => !string.Equals(d.Id, synced.Id, StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(d.DeviceKey, synced.DeviceKey, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+
+                if (settings.DeviceAliases is not null && settings.DeviceAliases.ContainsKey(synced.DeviceKey))
+                {
+                    var aliases = new Dictionary<string, string>(settings.DeviceAliases, StringComparer.OrdinalIgnoreCase);
+                    aliases.Remove(synced.DeviceKey);
+                    SaveSettings(settings with { DeviceAliases = aliases.Count > 0 ? aliases : null });
+                }
+
+                pendingRemovalItem = null;
+                RefreshDevices(Math.Max(0, DeviceList.SelectedIndex - 1));
+                ShowStatus($"已从云端设备列表中移除「{targetItem.Name}」。");
+                FocusDeviceAction();
+            }
+            catch (Exception error)
+            {
+                ShowStatus($"移除云端设备失败：{error.Message}", warning: true);
+                KeepDevice(sender, e);
+            }
+            finally
+            {
+                isDeletingDevice = false;
+            }
+            return;
+        }
+
         try
         {
             var localIndex = FindLocalDeviceIndex(SelectedListItem);
-            if (editingDevice is null || localIndex < 0 || !ReferenceEquals(editingDevice, SelectedListItem?.LocalProfile))
+            if (localIndex < 0)
                 return;
 
             var listIndex = DeviceList.SelectedIndex;
             var devices = settings.Devices.ToList();
             devices.RemoveAt(localIndex);
+            pendingRemovalItem = null;
             SaveSettings(settings with { Devices = devices });
             RefreshDevices(Math.Max(0, listIndex - 1));
             ShowStatus("已从本机列表移除电脑。");
@@ -1029,6 +1123,8 @@ public partial class MainWindow : Window
         foreach (var synced in syncedDevices)
         {
             var isSelf = string.Equals(synced.DeviceKey, localKey, StringComparison.OrdinalIgnoreCase);
+            if (!isSelf && !DeviceIdentityHelper.IsControllableDevice(synced))
+                continue;
             var preferredHost = !string.IsNullOrWhiteSpace(synced.VirtualIpv4)
                 ? synced.VirtualIpv4
                 : synced.LanIpv4;
@@ -1244,6 +1340,9 @@ public partial class MainWindow : Window
 
         RenameDeviceButton.Visibility = Visibility.Visible;
         EditDeviceButton.Visibility = item.IsCloudSynced || (item.IsLocalDevice && item.LocalProfile is null)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        DeleteDeviceButton.Visibility = item.IsLocalDevice
             ? Visibility.Collapsed
             : Visibility.Visible;
 
@@ -1593,7 +1692,8 @@ public partial class MainWindow : Window
                         token,
                         synced.Id,
                         newName,
-                        acc.ServerCertThumbprint);
+                        acc.ServerCertThumbprint,
+                        allowTrustOnFirstUse: string.IsNullOrEmpty(acc.ServerCertThumbprint));
                     syncedDevices = syncedDevices
                         .Select(d => string.Equals(d.Id, updated.Id, StringComparison.OrdinalIgnoreCase) ? updated : d)
                         .ToArray();

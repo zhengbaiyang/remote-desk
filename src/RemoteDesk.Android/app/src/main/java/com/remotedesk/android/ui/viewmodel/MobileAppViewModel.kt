@@ -263,7 +263,10 @@ data class MobileAppUiState(
 
     val remoteSyncedDevices: List<SyncedDeviceInfo>
         get() = syncedDevices
-            .filter { !it.deviceKey.equals(localDeviceKey, ignoreCase = true) }
+            .filter {
+                DeviceIdentityHelper.isControllableDevice(it) &&
+                    !it.deviceKey.equals(localDeviceKey, ignoreCase = true)
+            }
             .sortedWith(
                 compareByDescending<SyncedDeviceInfo> { it.isOnline }
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
@@ -300,6 +303,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var activeTunnelSunshinePort: Int = 47989
     private var activeTunnelAgentPort: Int = AgentIpcConstants.DEFAULT_AGENT_PORT
     private var pollingJob: Job? = null
+    private var syncMutationVersion: Long = 0L
 
     private val _uiState = MutableStateFlow(MobileAppUiState())
     val uiState: StateFlow<MobileAppUiState> = _uiState.asStateFlow()
@@ -321,10 +325,15 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
             AppSettings()
         }
 
-        if (loadedSettings.localDeviceKey.isNullOrEmpty()) {
-            loadedSettings = loadedSettings.copy(
-                localDeviceKey = CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16)),
-            )
+        val savedBackupKey = prefs.getString(KEY_STABLE_DEVICE_KEY, null)?.trim()?.takeIf { it.isNotEmpty() }
+        val resolvedKey = loadedSettings.localDeviceKey?.trim()?.takeIf { it.isNotEmpty() }
+            ?: savedBackupKey
+            ?: CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16))
+        if (savedBackupKey != resolvedKey) {
+            prefs.edit().putString(KEY_STABLE_DEVICE_KEY, resolvedKey).apply()
+        }
+        if (loadedSettings.localDeviceKey != resolvedKey) {
+            loadedSettings = loadedSettings.copy(localDeviceKey = resolvedKey)
             persistSettingsQuietly(loadedSettings)
         }
 
@@ -552,7 +561,10 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
         val cloudVirtualIps = HashSet<String>()
 
         val sortedCloud = state.syncedDevices
-            .filter { !it.deviceKey.equals(myKey, ignoreCase = true) }
+            .filter {
+                DeviceIdentityHelper.isControllableDevice(it) &&
+                    !it.deviceKey.equals(myKey, ignoreCase = true)
+            }
             .sortedWith(
                 compareByDescending<SyncedDeviceInfo> { it.isOnline }
                     .thenBy(String.CASE_INSENSITIVE_ORDER) {
@@ -728,15 +740,18 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     showBanner("当前未登录同步账号，无法移除云端设备。", RDBadgeTone.WARNING)
                     return@launch
                 }
+                syncMutationVersion += 1L
                 try {
-                    withContext(Dispatchers.IO) {
+                    val updatedDevices = withContext(Dispatchers.IO) {
                         syncApi.deleteDevice(
                             serverUrl = acct.serverUrl,
                             sessionToken = token,
                             deviceId = item.syncedDevice.id,
                             expectedThumbprint = acct.serverCertThumbprint,
+                            allowTrustOnFirstUse = (acct.serverCertThumbprint == null),
                         )
                     }
+                    syncMutationVersion += 1L
                     val aliases = state.settings.deviceAliases?.toMutableMap()?.apply {
                         remove(item.syncedDevice.deviceKey)
                     }
@@ -745,11 +760,36 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     _uiState.update { s ->
                         s.copy(
                             settings = updatedSettings,
-                            syncedDevices = s.syncedDevices.filterNot { it.id == item.syncedDevice.id },
+                            syncedDevices = updatedDevices ?: s.syncedDevices.filterNot {
+                                it.id == item.syncedDevice.id ||
+                                    it.deviceKey.equals(item.syncedDevice.deviceKey, ignoreCase = true)
+                            },
                         )
                     }
                     rebuildUnifiedDevices()
                     showBanner("已移除云端设备「${item.displayName}」。", RDBadgeTone.READY)
+                } catch (e: SyncApiException.ApiError) {
+                    if (e.statusCode == 404) {
+                        syncMutationVersion += 1L
+                        val aliases = state.settings.deviceAliases?.toMutableMap()?.apply {
+                            remove(item.syncedDevice.deviceKey)
+                        }
+                        val updatedSettings = state.settings.copy(deviceAliases = aliases)
+                        persistSettingsQuietly(updatedSettings)
+                        _uiState.update { s ->
+                            s.copy(
+                                settings = updatedSettings,
+                                syncedDevices = s.syncedDevices.filterNot {
+                                    it.id == item.syncedDevice.id ||
+                                        it.deviceKey.equals(item.syncedDevice.deviceKey, ignoreCase = true)
+                                },
+                            )
+                        }
+                        rebuildUnifiedDevices()
+                        showBanner("「${item.displayName}」已从云端移除。", RDBadgeTone.READY)
+                    } else {
+                        showBanner("移除云端设备失败：${e.message ?: "未知错误"}", RDBadgeTone.DANGER)
+                    }
                 } catch (e: Exception) {
                     showBanner("移除云端设备失败：${e.message ?: "未知错误"}", RDBadgeTone.DANGER)
                 }
@@ -786,6 +826,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                             deviceId = synced.id,
                             newName = normalized,
                             expectedThumbprint = acct.serverCertThumbprint,
+                            allowTrustOnFirstUse = (acct.serverCertThumbprint == null),
                         )
                     }
                     updatedList = state.syncedDevices.map { if (it.id == updated.id) updated else it }
@@ -1426,6 +1467,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
         if (token.isNullOrEmpty() || state.isSyncingDevices) return
 
         _uiState.update { it.copy(isSyncingDevices = true) }
+        val startMutationVersion = syncMutationVersion
         try {
             val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
             val osStr = "Android ${Build.VERSION.RELEASE} ($abi)"
@@ -1441,30 +1483,58 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                 securityPinRequired = false,
                 gpuEncoder = null,
                 osVersion = osStr,
+                controllable = false,
+                deviceRole = "controller",
             )
 
-            val result = withContext(Dispatchers.IO) {
-                syncApi.checkinDevice(
-                    serverUrl = acct.serverUrl,
-                    sessionToken = token,
-                    requestBody = req,
-                    expectedThumbprint = acct.serverCertThumbprint,
-                    allowTrustOnFirstUse = (acct.serverCertThumbprint == null),
-                )
+            var assignedVirtualIp: String? = null
+            var observedThumbprint: String? = null
+            val fetchedDevices: List<SyncedDeviceInfo> = try {
+                val result = withContext(Dispatchers.IO) {
+                    syncApi.checkinController(
+                        serverUrl = acct.serverUrl,
+                        sessionToken = token,
+                        requestBody = req,
+                        expectedThumbprint = acct.serverCertThumbprint,
+                        allowTrustOnFirstUse = (acct.serverCertThumbprint == null),
+                    )
+                }
+                assignedVirtualIp = result.device.virtualIpv4.takeIf { it.isNotEmpty() }
+                observedThumbprint = result.observedCertThumbprint
+                result.devices
+            } catch (err: SyncApiException.ApiError) {
+                if (err.statusCode != 404) throw err
+                // Legacy sync servers do not implement /api/v1/controllers/checkin.
+                // Read devices only so Android never registers as a controllable host device.
+                withContext(Dispatchers.IO) {
+                    syncApi.getDevices(
+                        serverUrl = acct.serverUrl,
+                        sessionToken = token,
+                        expectedThumbprint = acct.serverCertThumbprint,
+                        allowTrustOnFirstUse = (acct.serverCertThumbprint == null),
+                    )
+                }.devices
             }
 
             var nextSettings = _uiState.value.settings
             var nextAccount = nextSettings.account ?: acct
-            if (result.device.virtualIpv4.isNotEmpty()) {
-                nextAccount = nextAccount.copy(assignedVirtualIpv4 = result.device.virtualIpv4)
+            if (assignedVirtualIp != null) {
+                nextAccount = nextAccount.copy(assignedVirtualIpv4 = assignedVirtualIp)
                 val nextEt = nextSettings.easyTier?.copy(
-                    virtualIpv4 = "${result.device.virtualIpv4}/24",
+                    virtualIpv4 = "$assignedVirtualIp/24",
                     autoAssignIpv4 = false,
                 )
                 nextSettings = nextSettings.copy(account = nextAccount, easyTier = nextEt)
+            } else {
+                nextAccount = nextAccount.copy(assignedVirtualIpv4 = null)
+                val nextEt = nextSettings.easyTier?.copy(
+                    virtualIpv4 = null,
+                    autoAssignIpv4 = true,
+                )
+                nextSettings = nextSettings.copy(account = nextAccount, easyTier = nextEt)
             }
-            if (result.observedCertThumbprint != null && nextAccount.serverCertThumbprint == null) {
-                nextAccount = nextAccount.copy(serverCertThumbprint = result.observedCertThumbprint)
+            if (observedThumbprint != null && nextAccount.serverCertThumbprint == null) {
+                nextAccount = nextAccount.copy(serverCertThumbprint = observedThumbprint)
                 nextSettings = nextSettings.copy(account = nextAccount)
             }
             persistSettingsQuietly(nextSettings)
@@ -1473,11 +1543,11 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     settings = nextSettings,
-                    syncedDevices = result.devices,
+                    syncedDevices = if (syncMutationVersion == startMutationVersion) fetchedDevices else it.syncedDevices,
                     manualEasyTierPeerUrl = et?.peerUrl ?: it.manualEasyTierPeerUrl,
                     manualEasyTierNetworkName = et?.networkName ?: it.manualEasyTierNetworkName,
                     manualEasyTierSecret = et?.networkSecret ?: it.manualEasyTierSecret,
-                    manualEasyTierVirtualIpv4 = et?.virtualIpv4 ?: it.manualEasyTierVirtualIpv4,
+                    manualEasyTierVirtualIpv4 = et?.virtualIpv4.orEmpty(),
                     manualEasyTierAutoAssign = et?.autoAssignIpv4 ?: it.manualEasyTierAutoAssign,
                 )
             }
@@ -1489,13 +1559,18 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val updated = _uiState.value
                 val remoteCount = updated.remoteSyncedDevices.size
                 val onlineCount = updated.onlineRemoteDeviceCount
+                val feedback = if (assignedVirtualIp != null) {
+                    "同步成功：控制端虚拟 IP $assignedVirtualIp，共 $remoteCount 台可控设备（$onlineCount 台在线）。"
+                } else {
+                    "同步成功：共 $remoteCount 台可控设备（$onlineCount 台在线）。"
+                }
                 _uiState.update {
                     it.copy(
-                        syncAccountFeedback = "同步成功：虚拟 IP ${result.device.virtualIpv4}，共 $remoteCount 台远程设备（$onlineCount 台在线）。",
+                        syncAccountFeedback = feedback,
                         syncAccountFeedbackIsError = false,
                     )
                 }
-                showBanner("已同步：$onlineCount 台在线 / 共 $remoteCount 台远程设备。", RDBadgeTone.READY)
+                showBanner("已同步：$onlineCount 台在线 / 共 $remoteCount 台可控设备。", RDBadgeTone.READY)
             }
         } catch (err: SyncApiException.CertificateMismatch) {
             _uiState.update {
@@ -1952,6 +2027,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     companion object {
         private const val PREFS_NAME = "remotedesk_ui_prefs"
+        private const val KEY_STABLE_DEVICE_KEY = "stable_local_device_key"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_TOUCH_MODE = "default_touch_mode"
         private const val KEY_HUD_VISIBLE = "hud_visible_by_default"

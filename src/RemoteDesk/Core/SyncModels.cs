@@ -57,12 +57,15 @@ internal sealed record SyncedDeviceInfo(
     string? ControlledByDeviceKey = null,
     string? ControlledByDeviceName = null,
     string? ControllingTargetDeviceKey = null,
-    string? ControllingTargetDeviceName = null);
+    string? ControllingTargetDeviceName = null,
+    bool? Controllable = null,
+    string? DeviceRole = null);
 
 internal sealed record SyncHealthResponse(
     bool Ok,
     string Version,
-    string RegistrationMode);
+    string RegistrationMode,
+    bool? SupportsControllerNodes = null);
 
 internal sealed record SyncAuthResult(
     string Token,
@@ -86,7 +89,9 @@ internal sealed record SyncCheckinRequest(
     int AgentPort,
     bool SecurityPinRequired,
     string? GpuEncoder,
-    string? OsVersion);
+    string? OsVersion,
+    bool? Controllable = null,
+    string? DeviceRole = null);
 
 internal sealed record SyncCheckinResult(
     SyncedDeviceInfo Device,

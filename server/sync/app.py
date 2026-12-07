@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from security import (
     RateLimiter,
@@ -126,15 +126,18 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        query = parse_qs(parsed_url.query)
         try:
             if method == "GET" and path == "/api/v1/health":
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "ok": True,
-                        "version": "1.0.0",
+                        "version": "1.1.0",
                         "registrationMode": "invite",
+                        "supportsControllerNodes": True,
                     },
                 )
                 return
@@ -164,7 +167,12 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
 
             if method == "POST" and path == "/api/v1/devices/checkin":
                 user = self._require_user()
-                self._handle_checkin(user)
+                self._handle_checkin(user, force_controller=False)
+                return
+
+            if method == "POST" and path == "/api/v1/controllers/checkin":
+                user = self._require_user()
+                self._handle_checkin(user, force_controller=True)
                 return
 
             if method == "POST" and path == "/api/v1/sessions/acquire":
@@ -184,13 +192,24 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/v1/devices":
                 user = self._require_user()
-                devices, now_ts = self.server.db.list_devices(user.id)
+                include_controllers = any(
+                    v.strip().lower() in ("1", "true", "yes")
+                    for v in query.get("includeControllers", [])
+                )
+                devices, now_ts = self.server.db.list_devices(
+                    user.id,
+                    include_controllers=include_controllers,
+                )
                 self._send_json(HTTPStatus.OK, {"devices": devices, "serverTimeUtc": now_ts})
                 return
 
             if path.startswith("/api/v1/devices/") and len(path) > len("/api/v1/devices/"):
-                device_id = path[len("/api/v1/devices/") :].strip("/")
-                if "/" in device_id or not device_id:
+                raw_device_id = path[len("/api/v1/devices/") :].strip("/")
+                if "/" in raw_device_id or not raw_device_id:
+                    self._send_error_json(404, "NOT_FOUND", "接口不存在。")
+                    return
+                device_id = unquote(raw_device_id).strip()
+                if not device_id or "/" in device_id:
                     self._send_error_json(404, "NOT_FOUND", "接口不存在。")
                     return
 
@@ -202,8 +221,15 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, {"device": updated})
                     return
                 if method == "DELETE":
-                    self.server.db.delete_device(user.id, device_id)
-                    self._send_json(HTTPStatus.OK, {"ok": True})
+                    devices, now_ts = self.server.db.delete_device(user.id, device_id)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "devices": devices,
+                            "serverTimeUtc": now_ts,
+                        },
+                    )
                     return
 
             self._send_error_json(404, "NOT_FOUND", "接口不存在。")
@@ -288,7 +314,7 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             self.server.db.delete_session(raw_token)
         self._send_json(HTTPStatus.OK, {"ok": True})
 
-    def _handle_checkin(self, user: UserRecord) -> None:
+    def _handle_checkin(self, user: UserRecord, *, force_controller: bool = False) -> None:
         body = self._read_json_body()
         device_key = validate_device_key(body.get("deviceKey"))
         name = validate_device_name(body.get("name"))
@@ -301,6 +327,10 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
         security_pin_required = bool(body.get("securityPinRequired", False))
         gpu_encoder = sanitize_optional_str(body.get("gpuEncoder"), 64)
         os_version = sanitize_optional_str(body.get("osVersion"), 64)
+        raw_controllable = body.get("controllable")
+        controllable = bool(raw_controllable) if isinstance(raw_controllable, bool) else None
+        raw_role = body.get("deviceRole") if body.get("deviceRole") is not None else body.get("role")
+        device_role = sanitize_optional_str(raw_role, 32)
 
         device, devices, now_ts = self.server.db.upsert_device_checkin(
             user_id=user.id,
@@ -315,6 +345,9 @@ class SyncRequestHandler(BaseHTTPRequestHandler):
             security_pin_required=security_pin_required,
             gpu_encoder=gpu_encoder,
             os_version=os_version,
+            controllable=controllable,
+            device_role=device_role,
+            force_controller=force_controller,
         )
         self._send_json(
             HTTPStatus.OK,

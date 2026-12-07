@@ -139,6 +139,7 @@ public final class AppViewModel: ObservableObject {
     @Published public var isPresentingDeviceSheet: Bool = false
     @Published public var editingManualDevice: DeviceProfile?
     @Published public var pendingDeleteDevice: UnifiedDeviceItem?
+    @Published public var isDeletingDevice: Bool = false
 
     @Published public var isRenamingSelectedDevice: Bool = false
     @Published public var renameDeviceInput: String = ""
@@ -212,6 +213,7 @@ public final class AppViewModel: ObservableObject {
     private var pendingControllingDesiredState: (isControlling: Bool, sessionId: String?)?
     private var heartbeatTimer: Timer?
     private var refreshTask: Task<Void, Never>?
+    private var syncMutationVersion: UInt64 = 0
 
     public init() {
         self.autoPairOrchestrator = AutoPairOrchestrator(peerClient: peerClient)
@@ -256,7 +258,10 @@ public final class AppViewModel: ObservableObject {
     public var remoteSyncedDevices: [SyncedDeviceInfo] {
         let myKey = localDeviceKey
         return syncedDevices
-            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .filter {
+                $0.isControllableDevice &&
+                $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame
+            }
             .sorted { a, b in
                 if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
                 return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
@@ -326,13 +331,15 @@ public final class AppViewModel: ObservableObject {
     }
 
     public var localDeviceKey: String {
-        if let existing = settings.localDeviceKey?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
-            return existing
+        let resolved = StableDeviceKeyStore.resolveOrCreateKey(
+            settingsKey: settings.localDeviceKey,
+            useKeychain: false
+        )
+        if settings.localDeviceKey != resolved {
+            settings.localDeviceKey = resolved
+            persistSettingsQuietly()
         }
-        let generated = CryptoHexHelpers.toLowerHex(CryptoHexHelpers.randomBytes(16))
-        settings.localDeviceKey = generated
-        persistSettingsQuietly()
-        return generated
+        return resolved
     }
 
     public var activeSessionCount: Int {
@@ -558,7 +565,10 @@ public final class AppViewModel: ObservableObject {
         var cloudVirtualIps = Set<String>()
 
         let sortedCloud = syncedDevices
-            .filter { $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame }
+            .filter {
+                $0.isControllableDevice &&
+                $0.deviceKey.caseInsensitiveCompare(myKey) != .orderedSame
+            }
             .sorted { a, b in
                 if a.isOnline != b.isOnline { return a.isOnline && !b.isOnline }
                 let nameA = DeviceIdentityHelper.resolveSyncedDeviceDisplayName(
@@ -746,24 +756,50 @@ public final class AppViewModel: ObservableObject {
 
     public func confirmDeleteDevice(_ item: UnifiedDeviceItem) async {
         pendingDeleteDevice = nil
+        if isDeletingDevice { return }
+        isDeletingDevice = true
+        defer { isDeletingDevice = false }
+
         if item.isCloudSynced, let synced = item.syncedDevice {
             guard let acct = settings.account,
                   let token = SecretProtector.tryUnprotect(acct.protectedSessionToken), !token.isEmpty else {
                 showBanner("当前未登录同步账号，无法删除云端设备。", tone: .warning)
                 return
             }
+            syncMutationVersion &+= 1
             do {
-                try await syncApi.deleteDevice(
+                let updatedDevices = try await syncApi.deleteDevice(
                     serverUrl: acct.serverUrl,
                     sessionToken: token,
                     deviceId: synced.id,
-                    expectedThumbprint: acct.serverCertThumbprint
+                    expectedThumbprint: acct.serverCertThumbprint,
+                    allowTrustOnFirstUse: acct.serverCertThumbprint == nil
                 )
-                syncedDevices.removeAll { $0.id == synced.id }
+                syncMutationVersion &+= 1
+                if let updatedDevices {
+                    syncedDevices = updatedDevices
+                } else {
+                    syncedDevices.removeAll {
+                        $0.id == synced.id ||
+                        $0.deviceKey.caseInsensitiveCompare(synced.deviceKey) == .orderedSame
+                    }
+                }
                 settings.deviceAliases?.removeValue(forKey: synced.deviceKey)
                 persistSettingsQuietly()
                 rebuildUnifiedDevices()
+                rebuildEasyTierPeerRows()
                 showBanner("已从云端设备列表中移除「\(item.displayName)」。", tone: .ready)
+            } catch let SyncApiError.apiError(statusCode, _, _) where statusCode == 404 {
+                syncMutationVersion &+= 1
+                syncedDevices.removeAll {
+                    $0.id == synced.id ||
+                    $0.deviceKey.caseInsensitiveCompare(synced.deviceKey) == .orderedSame
+                }
+                settings.deviceAliases?.removeValue(forKey: synced.deviceKey)
+                persistSettingsQuietly()
+                rebuildUnifiedDevices()
+                rebuildEasyTierPeerRows()
+                showBanner("「\(item.displayName)」已从云端移除。", tone: .ready)
             } catch {
                 showBanner("移除云端设备失败：\(error.localizedDescription)", tone: .danger)
             }
@@ -771,6 +807,7 @@ public final class AppViewModel: ObservableObject {
             settings.devices.removeAll { $0 == profile }
             persistSettingsQuietly()
             rebuildUnifiedDevices()
+            rebuildEasyTierPeerRows()
             showBanner("已移除手动设备「\(item.displayName)」。", tone: .ready)
         }
     }
@@ -794,7 +831,8 @@ public final class AppViewModel: ObservableObject {
                         sessionToken: token,
                         deviceId: synced.id,
                         newName: normalized,
-                        expectedThumbprint: acct.serverCertThumbprint
+                        expectedThumbprint: acct.serverCertThumbprint,
+                        allowTrustOnFirstUse: acct.serverCertThumbprint == nil
                     )
                     if let idx = syncedDevices.firstIndex(where: { $0.id == updated.id }) {
                         syncedDevices[idx] = updated
@@ -1206,6 +1244,7 @@ public final class AppViewModel: ObservableObject {
 
         if isSyncingDevices { return }
         isSyncingDevices = true
+        let startMutationVersion = syncMutationVersion
         defer { isSyncingDevices = false }
 
         let req = SyncCheckinRequest(
@@ -1219,7 +1258,9 @@ public final class AppViewModel: ObservableObject {
             agentPort: AgentIpcConstants.defaultAgentPort,
             securityPinRequired: securityPinRequired,
             gpuEncoder: gpuEncoders.first?.encoderName,
-            osVersion: AgentIpcConstants.getOsVersionDisplay()
+            osVersion: AgentIpcConstants.getOsVersionDisplay(),
+            controllable: true,
+            deviceRole: "host"
         )
 
         do {
@@ -1230,7 +1271,9 @@ public final class AppViewModel: ObservableObject {
                 expectedThumbprint: acct.serverCertThumbprint,
                 allowTrustOnFirstUse: acct.serverCertThumbprint == nil
             )
-            syncedDevices = result.devices
+            if syncMutationVersion == startMutationVersion {
+                syncedDevices = result.devices
+            }
             if !result.device.virtualIpv4.isEmpty {
                 settings.account?.assignedVirtualIpv4 = result.device.virtualIpv4
                 if var et = settings.easyTier {
@@ -1980,12 +2023,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     private static func parseOsBadge(_ osVersion: String?) -> String? {
-        guard let raw = osVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        let lower = raw.lowercased()
-        if lower.contains("windows") || lower.contains("win32") { return "Windows" }
-        if lower.contains("darwin") || lower.contains("macos") || lower.contains("os x") { return "macOS" }
-        if lower.contains("ubuntu") || lower.contains("linux") || lower.contains("debian") { return "Linux" }
-        return String(raw.prefix(12))
+        DeviceIdentityHelper.parseOsBadge(osVersion)
     }
 
     private static func resolveCloudDeviceBadge(

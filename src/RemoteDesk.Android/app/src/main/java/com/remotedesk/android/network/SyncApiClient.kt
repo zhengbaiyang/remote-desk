@@ -176,6 +176,37 @@ class SyncApiClient(
         )
     }
 
+    suspend fun checkinController(
+        serverUrl: String,
+        sessionToken: String,
+        requestBody: SyncCheckinRequest,
+        expectedThumbprint: String?,
+        allowTrustOnFirstUse: Boolean = false,
+    ): SyncCheckinResult {
+        val controllerBody = requestBody.copy(
+            sunshineReady = false,
+            controllable = false,
+            deviceRole = "controller",
+        )
+        val baseUrl = normalizeServerUrl(serverUrl)
+        val bodyJson = json.encodeToString(controllerBody)
+        val (dto, observed) = sendJson<CheckinWireDto>(
+            baseUrl = baseUrl,
+            method = "POST",
+            path = "/api/v1/controllers/checkin",
+            token = sessionToken,
+            bodyJson = bodyJson,
+            expectedThumbprint = expectedThumbprint,
+            allowTrustOnFirstUse = allowTrustOnFirstUse,
+        )
+        return SyncCheckinResult(
+            device = dto.device,
+            devices = dto.devices,
+            serverTimeUtc = dto.serverTimeUtc,
+            observedCertThumbprint = observed,
+        )
+    }
+
     suspend fun getDevices(
         serverUrl: String,
         sessionToken: String,
@@ -201,6 +232,7 @@ class SyncApiClient(
         deviceId: String,
         newName: String,
         expectedThumbprint: String?,
+        allowTrustOnFirstUse: Boolean = false,
     ): SyncedDeviceInfo {
         val cleanId = deviceId.trim()
         if (cleanId.isEmpty()) {
@@ -216,7 +248,7 @@ class SyncApiClient(
             token = sessionToken,
             bodyJson = bodyJson,
             expectedThumbprint = expectedThumbprint,
-            allowTrustOnFirstUse = false,
+            allowTrustOnFirstUse = allowTrustOnFirstUse,
         )
         return dto.device
     }
@@ -226,22 +258,24 @@ class SyncApiClient(
         sessionToken: String,
         deviceId: String,
         expectedThumbprint: String?,
-    ) {
+        allowTrustOnFirstUse: Boolean = false,
+    ): List<SyncedDeviceInfo>? {
         val cleanId = deviceId.trim()
         if (cleanId.isEmpty()) {
             throw RemoteDeskException.ValidationError("设备 ID 不能为空。")
         }
         val escapedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
         val baseUrl = normalizeServerUrl(serverUrl)
-        sendJson<OkWireDto>(
+        val (dto, _) = sendJson<DeleteDeviceWireDto>(
             baseUrl = baseUrl,
             method = "DELETE",
             path = "/api/v1/devices/$escapedId",
             token = sessionToken,
             bodyJson = null,
             expectedThumbprint = expectedThumbprint,
-            allowTrustOnFirstUse = false,
+            allowTrustOnFirstUse = allowTrustOnFirstUse,
         )
+        return dto.devices
     }
 
     suspend fun acquireRemoteSession(
@@ -461,6 +495,13 @@ class SyncApiClient(
 
     @Serializable
     private data class OkWireDto(val ok: Boolean)
+
+    @Serializable
+    private data class DeleteDeviceWireDto(
+        val ok: Boolean,
+        val devices: List<SyncedDeviceInfo>? = null,
+        val serverTimeUtc: Long? = null,
+    )
 
     @Serializable
     private data class AuthWireDto(

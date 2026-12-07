@@ -195,6 +195,22 @@ data class PeerClassification(
 
 object DeviceIdentityHelper {
     const val MAX_DEVICE_NAME_LENGTH = 40
+    private val MOBILE_OS_TOKEN_REGEX = Regex("[^a-z0-9]+")
+
+    fun isMobileOsVersion(osVersion: String?): Boolean {
+        val raw = osVersion?.trim()?.lowercase()
+        if (raw.isNullOrEmpty()) return false
+        return raw.split(MOBILE_OS_TOKEN_REGEX).any { token ->
+            token == "ios" || token == "ipados" || token == "android"
+        }
+    }
+
+    fun isControllableDevice(device: SyncedDeviceInfo): Boolean {
+        if (device.controllable == false) return false
+        if (device.deviceRole?.trim().equals("controller", ignoreCase = true)) return false
+        if (isMobileOsVersion(device.osVersion)) return false
+        return true
+    }
 
     fun normalizeDeviceName(rawName: String?): String {
         if (rawName == null) {

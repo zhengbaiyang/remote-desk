@@ -93,20 +93,38 @@ def normalize_prefix(raw_prefix: str | None) -> str:
 
 def hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
     salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
-    derived = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        dklen=_SCRYPT_DKLEN,
-    )
-    return salt.hex(), derived.hex()
+    if hasattr(hashlib, "scrypt"):
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=_SCRYPT_N,
+            r=_SCRYPT_R,
+            p=_SCRYPT_P,
+            dklen=_SCRYPT_DKLEN,
+        )
+        return salt.hex(), derived.hex()
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000, dklen=_SCRYPT_DKLEN)
+    return salt.hex(), f"pbkdf2:{derived.hex()}"
 
 
 def verify_password(password: str, salt_hex: str, expected_hash_hex: str) -> bool:
     try:
-        _, actual_hex = hash_password(password, salt_hex=salt_hex)
+        salt = bytes.fromhex(salt_hex)
+        if expected_hash_hex.startswith("pbkdf2:"):
+            derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000, dklen=_SCRYPT_DKLEN)
+            actual_hex = f"pbkdf2:{derived.hex()}"
+        elif hasattr(hashlib, "scrypt"):
+            derived = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=_SCRYPT_N,
+                r=_SCRYPT_R,
+                p=_SCRYPT_P,
+                dklen=_SCRYPT_DKLEN,
+            )
+            actual_hex = derived.hex()
+        else:
+            return False
     except ValueError:
         return False
     return hmac.compare_digest(actual_hex, expected_hash_hex)

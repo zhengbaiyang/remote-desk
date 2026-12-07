@@ -232,6 +232,22 @@ public struct RemoteControlView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("重命名") {
+                vm.selectDevice(item.uniqueKey)
+                vm.beginRenameSelectedDevice()
+            }
+            if !item.isCloudSynced {
+                Button("编辑") {
+                    vm.selectDevice(item.uniqueKey)
+                    vm.presentEditSelectedDeviceSheet()
+                }
+            }
+            Divider()
+            Button("移除设备", role: .destructive) {
+                vm.pendingDeleteDevice = item
+            }
+        }
     }
 
     // MARK: - Right Empty View
@@ -328,6 +344,7 @@ public struct RemoteControlView: View {
                         vm.pendingDeleteDevice = device
                     }
                     .buttonStyle(RDDangerButtonStyle(horizontalPadding: 10, verticalPadding: 6))
+                    .disabled(vm.isDeletingDevice)
                 }
             }
 

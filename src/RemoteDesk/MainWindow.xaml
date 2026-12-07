@@ -632,11 +632,19 @@
                                                 </StackPanel>
                                             </Button>
                                             <Button x:Name="EditDeviceButton" Click="EditDevice" Style="{StaticResource QuietButton}"
-                                                    VerticalAlignment="Center" AutomationProperties.Name="编辑电脑"
+                                                    VerticalAlignment="Center" Margin="0,0,8,0" AutomationProperties.Name="编辑电脑"
                                                     AutomationProperties.AutomationId="EditDevice">
                                                 <StackPanel Orientation="Horizontal">
                                                     <TextBlock Text="&#xE70F;" Style="{StaticResource Icon}" FontSize="12.5" Margin="0,0,6,0" />
                                                     <TextBlock Text="编辑" VerticalAlignment="Center" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button x:Name="DeleteDeviceButton" Click="RequestCloudOrManualRemoval" Style="{StaticResource QuietButton}"
+                                                    Foreground="{DynamicResource Danger}" VerticalAlignment="Center" Visibility="Collapsed"
+                                                    AutomationProperties.Name="移除设备" AutomationProperties.AutomationId="DeleteDevice">
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="&#xE74D;" Style="{StaticResource Icon}" FontSize="12.5" Margin="0,0,6,0" />
+                                                    <TextBlock Text="移除" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Button>
                                         </StackPanel>
