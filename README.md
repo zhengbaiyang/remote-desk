@@ -2,7 +2,7 @@
   <img src="src/RemoteDesk/Assets/remotedesk.png" alt="RemoteDesk 项目标志" width="84" height="84">
 </p>
 
-<h1 align="center">RemoteDesk 2.1</h1>
+<h1 align="center">RemoteDesk 2.2</h1>
 
 <p align="center">
   <strong>面向 Windows、Ubuntu 与 macOS 的跨平台一体化零配置高刷远程桌面平台</strong>
@@ -44,9 +44,9 @@
 
 ---
 
-## 为什么选择 RemoteDesk 2.1？
+## 为什么选择 RemoteDesk 2.2？
 
-| 对比维度 | 传统方案（手动 Moonlight + RustDesk） | RemoteDesk 2.1 一体化平台 |
+| 对比维度 | 传统方案（手动 Moonlight + RustDesk） | RemoteDesk 2.2 一体化平台 |
 | --- | --- | --- |
 | **控屏体验** | 仅作为外部启动器，另弹窗打开第三方软件 | **内置原生 `RemoteDesk.StreamCore.dll`**，连接、D3D11 硬解与键鼠音视频全在主程序内完成 |
 | **操作模式** | Moonlight 默认全屏锁鼠，日常办公易迷失焦点 | **UU 远程风格 UI**：窗口/全屏随时切，顶部悬浮工具栏与「办公自由 / 游戏锁鼠」双模式 |
