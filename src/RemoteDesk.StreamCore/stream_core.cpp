@@ -625,3 +625,9 @@ int RD_CALL rd_stream_copy_latest_frame(uint64_t last_seen_frame_index, uint8_t*
     return RdVideoCopyLatestFrame(last_seen_frame_index, dst_bgra, dst_capacity_bytes, out_info);
 #endif
 }
+
+#ifdef __APPLE__
+RD_API int RD_CALL rd_stream_acquire_latest_pixel_buffer(uint64_t last_seen_frame_index, void** out_pixel_buffer, RdVideoFrameInfo* out_info) {
+    return RdVideoAcquireLatestPixelBuffer(last_seen_frame_index, out_pixel_buffer, out_info);
+}
+#endif

@@ -1,5 +1,8 @@
 import Foundation
 import Darwin
+#if canImport(CoreVideo)
+import CoreVideo
+#endif
 
 public struct VideoFrameInfo: Equatable, Sendable {
     public var width: Int32
@@ -92,6 +95,7 @@ public final class StreamCoreBridge: @unchecked Sendable {
     public typealias FnStreamSetSharpening = @convention(c) (Int32) -> Void
     public typealias FnStreamSetFrameCallback = @convention(c) (UnsafeMutableRawPointer?) -> Void
     public typealias FnStreamCopyLatestFrame = @convention(c) (UInt64, UnsafeMutablePointer<UInt8>?, Int32, UnsafeMutableRawPointer?) -> Int32
+    public typealias FnStreamAcquireLatestPixelBuffer = @convention(c) (UInt64, UnsafeMutablePointer<UnsafeMutableRawPointer?>?, UnsafeMutableRawPointer?) -> Int32
     public typealias FnInputMousePosition = @convention(c) (Int16, Int16, Int16, Int16) -> Int32
     public typealias FnInputMouseMove = @convention(c) (Int16, Int16) -> Int32
     public typealias FnInputMouseButton = @convention(c) (UInt8, Int32) -> Int32
@@ -115,6 +119,7 @@ public final class StreamCoreBridge: @unchecked Sendable {
     private var fnStreamSetSharpening: FnStreamSetSharpening?
     private var fnStreamSetFrameCallback: FnStreamSetFrameCallback?
     private var fnStreamCopyLatestFrame: FnStreamCopyLatestFrame?
+    private var fnStreamAcquireLatestPixelBuffer: FnStreamAcquireLatestPixelBuffer?
     private var fnInputMousePosition: FnInputMousePosition?
     private var fnInputMouseMove: FnInputMouseMove?
     private var fnInputMouseButton: FnInputMouseButton?
@@ -270,6 +275,7 @@ public final class StreamCoreBridge: @unchecked Sendable {
         fnStreamSetSharpening = try resolveSymbol(h, "rd_stream_set_sharpening", as: FnStreamSetSharpening.self)
         fnStreamSetFrameCallback = try resolveSymbol(h, "rd_stream_set_frame_callback", as: FnStreamSetFrameCallback.self)
         fnStreamCopyLatestFrame = try resolveSymbol(h, "rd_stream_copy_latest_frame", as: FnStreamCopyLatestFrame.self)
+        fnStreamAcquireLatestPixelBuffer = try? resolveSymbol(h, "rd_stream_acquire_latest_pixel_buffer", as: FnStreamAcquireLatestPixelBuffer.self)
         fnInputMousePosition = try resolveSymbol(h, "rd_input_mouse_position", as: FnInputMousePosition.self)
         fnInputMouseMove = try resolveSymbol(h, "rd_input_mouse_move", as: FnInputMouseMove.self)
         fnInputMouseButton = try resolveSymbol(h, "rd_input_mouse_button", as: FnInputMouseButton.self)
@@ -344,6 +350,26 @@ public final class StreamCoreBridge: @unchecked Sendable {
         let info = Self.unpackVideoFrameInfo(infoBuf.baseAddress!)
         return (rc, info)
     }
+
+    #if canImport(CoreVideo)
+    public func streamAcquireLatestPixelBuffer(lastSeenFrameIndex: UInt64) -> (pixelBuffer: CVPixelBuffer, info: VideoFrameInfo)? {
+        guard isLoaded, let fn = fnStreamAcquireLatestPixelBuffer else {
+            return nil
+        }
+        let infoBuf = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.videoFrameInfoSize, alignment: 8)
+        defer { infoBuf.deallocate() }
+        infoBuf.initializeMemory(as: UInt8.self, repeating: 0)
+
+        var rawPtr: UnsafeMutableRawPointer?
+        let rc = fn(lastSeenFrameIndex, &rawPtr, infoBuf.baseAddress)
+        let info = Self.unpackVideoFrameInfo(infoBuf.baseAddress!)
+        guard rc > 0, let rawPtr else {
+            return nil
+        }
+        let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeRetainedValue()
+        return (pixelBuffer, info)
+    }
+    #endif
 
     @discardableResult
     public func sendMousePosition(x: Int16, y: Int16, refWidth: Int16, refHeight: Int16) -> Int32 {
@@ -608,6 +634,13 @@ public final class NativeStreamSession: @unchecked Sendable {
             capacityBytes: capacityBytes
         )
     }
+
+    #if canImport(CoreVideo)
+    public func acquireLatestPixelBuffer(after lastSeenFrameIndex: UInt64) -> (pixelBuffer: CVPixelBuffer, info: VideoFrameInfo)? {
+        guard isStarted else { return nil }
+        return bridge.streamAcquireLatestPixelBuffer(lastSeenFrameIndex: lastSeenFrameIndex)
+    }
+    #endif
 
     public func resize(pixelWidth: Int, pixelHeight: Int) {
         bridge.streamResize(width: Int32(pixelWidth), height: Int32(pixelHeight))

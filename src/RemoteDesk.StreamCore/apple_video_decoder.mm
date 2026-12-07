@@ -120,6 +120,7 @@ struct AppleVideoState {
     std::vector<uint8_t> payloadBuffer;
     std::vector<uint8_t> casScratch;
     std::vector<uint8_t> buffers[2];
+    CVPixelBufferRef latestPixelBuffer = nullptr;
     int frontIdx = 0;
     int latestWidth = 0;
     int latestHeight = 0;
@@ -224,6 +225,38 @@ bool PublishPixelBuffer(AppleVideoState& s, CVImageBufferRef imageBuffer) {
         return false;
     }
 
+#if TARGET_OS_IPHONE
+    const int dstStride = static_cast<int>(CVPixelBufferGetBytesPerRow(imageBuffer));
+    s.streamW = w;
+    s.streamH = h;
+
+    CFRetain(imageBuffer);
+    CVPixelBufferRef oldPixelBuffer = nullptr;
+    RdVideoFrameInfo readyInfo{};
+    RdFrameReadyCallback cb = nullptr;
+    {
+        std::lock_guard<std::mutex> frameLock(s.frameMutex);
+        oldPixelBuffer = s.latestPixelBuffer;
+        s.latestPixelBuffer = imageBuffer;
+        s.latestWidth = w;
+        s.latestHeight = h;
+        s.latestStride = dstStride;
+        ++s.latestFrameIndex;
+        readyInfo.width = w;
+        readyInfo.height = h;
+        readyInfo.stride = dstStride;
+        readyInfo.frame_index = s.latestFrameIndex;
+        cb = s.frameCallback;
+    }
+    if (oldPixelBuffer) {
+        CFRelease(oldPixelBuffer);
+    }
+
+    if (cb) {
+        cb(&readyInfo);
+    }
+    return true;
+#else
     if (CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
         return false;
     }
@@ -272,10 +305,14 @@ bool PublishPixelBuffer(AppleVideoState& s, CVImageBufferRef imageBuffer) {
         ApplyCpuCasSharpening(s.casScratch.data(), s.buffers[backIdx].data(), w, h, dstStride, sharpPct);
     }
 
+    CFRetain(imageBuffer);
+    CVPixelBufferRef oldPixelBuffer = nullptr;
     RdVideoFrameInfo readyInfo{};
     RdFrameReadyCallback cb = nullptr;
     {
         std::lock_guard<std::mutex> frameLock(s.frameMutex);
+        oldPixelBuffer = s.latestPixelBuffer;
+        s.latestPixelBuffer = imageBuffer;
         s.frontIdx = backIdx;
         s.latestWidth = w;
         s.latestHeight = h;
@@ -287,11 +324,15 @@ bool PublishPixelBuffer(AppleVideoState& s, CVImageBufferRef imageBuffer) {
         readyInfo.frame_index = s.latestFrameIndex;
         cb = s.frameCallback;
     }
+    if (oldPixelBuffer) {
+        CFRelease(oldPixelBuffer);
+    }
 
     if (cb) {
         cb(&readyInfo);
     }
     return true;
+#endif
 }
 
 void DecompressionOutputCallback(
@@ -351,7 +392,13 @@ bool CreateDecompressionSessionLocked(AppleVideoState& s, CMVideoFormatDescripti
         return false;
     }
 
+#if TARGET_OS_IPHONE
+    const int32_t pixelFormat = s.fullColorRange
+        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+#else
     const int32_t pixelFormat = kCVPixelFormatType_32BGRA;
+#endif
     CFNumberRef pixelFmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
     CFNumberRef widthNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &s.streamW);
     CFNumberRef heightNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &s.streamH);
@@ -857,13 +904,19 @@ int RdVideoSetup(int videoFormat, int width, int height, int redrawRate, void* /
     g_video.lastBitrateKbps = 0;
     g_video.windowStart = std::chrono::steady_clock::now();
 
+    CVPixelBufferRef oldSetupBuffer = nullptr;
     {
         std::lock_guard<std::mutex> frameLock(g_video.frameMutex);
+        oldSetupBuffer = g_video.latestPixelBuffer;
+        g_video.latestPixelBuffer = nullptr;
         g_video.frontIdx = 0;
         g_video.latestWidth = 0;
         g_video.latestHeight = 0;
         g_video.latestStride = 0;
         g_video.latestFrameIndex = 0;
+    }
+    if (oldSetupBuffer) {
+        CFRelease(oldSetupBuffer);
     }
 
     if ((videoFormat & VIDEO_FORMAT_MASK_AV1) && !IsAv1HardwareSupported()) {
@@ -901,8 +954,11 @@ void RdVideoCleanup() {
     g_video.payloadBuffer.clear();
     g_video.casScratch.clear();
 
+    CVPixelBufferRef oldCleanupBuffer = nullptr;
     {
         std::lock_guard<std::mutex> frameLock(g_video.frameMutex);
+        oldCleanupBuffer = g_video.latestPixelBuffer;
+        g_video.latestPixelBuffer = nullptr;
         g_video.buffers[0].clear();
         g_video.buffers[1].clear();
         g_video.frontIdx = 0;
@@ -910,6 +966,9 @@ void RdVideoCleanup() {
         g_video.latestHeight = 0;
         g_video.latestStride = 0;
         g_video.latestFrameIndex = 0;
+    }
+    if (oldCleanupBuffer) {
+        CFRelease(oldCleanupBuffer);
     }
 }
 
@@ -1137,7 +1196,11 @@ void RdVideoGetSnapshot(RdStreamStats* outStats) {
     outStats->active_chroma_444 = (g_video.videoFormat & VIDEO_FORMAT_MASK_YUV444) ? 1 : 0;
     outStats->active_full_range = g_video.fullColorRange ? 1 : 0;
     outStats->active_hdr = g_video.hdrActive ? 1 : 0;
+#if TARGET_OS_IPHONE
+    outStats->renderer_shader = 1;
+#else
     outStats->renderer_shader = 0;
+#endif
 }
 
 void RdVideoSetFrameCallback(RdFrameReadyCallback callback) {
@@ -1171,7 +1234,36 @@ int RdVideoCopyLatestFrame(uint64_t lastSeenFrameIndex, uint8_t* dstBgra, int ds
     if (!dstBgra || dstCapacityBytes < requiredBytes) {
         return -1;
     }
+    if (g_video.buffers[g_video.frontIdx].size() < static_cast<size_t>(requiredBytes)) {
+        return 0;
+    }
 
     std::memcpy(dstBgra, g_video.buffers[g_video.frontIdx].data(), static_cast<size_t>(requiredBytes));
+    return 1;
+}
+
+int RdVideoAcquireLatestPixelBuffer(uint64_t lastSeenFrameIndex, void** outPixelBuffer, RdVideoFrameInfo* outInfo) {
+    if (outPixelBuffer) {
+        *outPixelBuffer = nullptr;
+    }
+    std::lock_guard<std::mutex> frameLock(g_video.frameMutex);
+    if (outInfo) {
+        outInfo->width = g_video.latestWidth;
+        outInfo->height = g_video.latestHeight;
+        outInfo->stride = g_video.latestStride;
+        outInfo->frame_index = g_video.latestFrameIndex;
+    }
+    if (g_video.latestFrameIndex == 0 ||
+        g_video.latestFrameIndex <= lastSeenFrameIndex ||
+        !g_video.latestPixelBuffer ||
+        g_video.latestWidth <= 0 ||
+        g_video.latestHeight <= 0) {
+        return 0;
+    }
+    if (!outPixelBuffer) {
+        return -1;
+    }
+    CFRetain(g_video.latestPixelBuffer);
+    *outPixelBuffer = g_video.latestPixelBuffer;
     return 1;
 }

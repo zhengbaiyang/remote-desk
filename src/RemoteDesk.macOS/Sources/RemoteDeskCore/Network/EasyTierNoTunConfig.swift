@@ -50,6 +50,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
     public var peerUrls: [String]
     public var portForwards: [EasyTierPortForwardRule]
     public var enableEncryption: Bool
+    public var latencyFirst: Bool
     public var listeners: [String]
 
     public init(
@@ -62,6 +63,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
         peerUrls: [String] = [],
         portForwards: [EasyTierPortForwardRule] = [],
         enableEncryption: Bool = true,
+        latencyFirst: Bool = true,
         listeners: [String] = []
     ) {
         self.instanceName = instanceName
@@ -73,6 +75,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
         self.peerUrls = peerUrls
         self.portForwards = portForwards
         self.enableEncryption = enableEncryption
+        self.latencyFirst = latencyFirst
         self.listeners = listeners
     }
 
@@ -122,6 +125,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
             peerUrls: normalizedPeers,
             portForwards: portForwards,
             enableEncryption: enableEncryption,
+            latencyFirst: latencyFirst,
             listeners: listeners
         )
     }
@@ -176,6 +180,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
         lines.append("[flags]")
         lines.append("no_tun = true")
         lines.append("enable_encryption = \(enableEncryption ? "true" : "false")")
+        lines.append("latency_first = \(latencyFirst ? "true" : "false")")
         lines.append("")
         return lines.joined(separator: "\n")
     }
@@ -207,6 +212,7 @@ public struct EasyTierNoTunConfig: Codable, Equatable, Sendable {
 public enum EasyTierNoTunConfigBuilder {
     public static let defaultInstanceName = "remotedesk-ios"
     public static let defaultBindHost = "127.0.0.1"
+    public static let defaultListeners = ["udp://0.0.0.0:0"]
     public static let defaultHttpsPort = 47984
     public static let defaultSunshinePort = 47989
     public static let defaultAgentPort = 47999
@@ -264,7 +270,9 @@ public enum EasyTierNoTunConfigBuilder {
         agentPort: Int = defaultAgentPort,
         hostname: String? = nil,
         instanceName: String = defaultInstanceName,
-        enableEncryption: Bool = true
+        enableEncryption: Bool = true,
+        latencyFirst: Bool = true,
+        listeners: [String] = defaultListeners
     ) throws -> EasyTierNoTunConfig {
         let rules: [EasyTierPortForwardRule]
         if let rawTarget = targetVirtualIp?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty {
@@ -288,7 +296,8 @@ public enum EasyTierNoTunConfigBuilder {
             peerUrls: peerUrls,
             portForwards: rules,
             enableEncryption: enableEncryption,
-            listeners: []
+            latencyFirst: latencyFirst,
+            listeners: listeners
         )
         return try config.validated()
     }

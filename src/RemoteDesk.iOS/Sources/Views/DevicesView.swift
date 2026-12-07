@@ -25,8 +25,11 @@ public struct DevicesView: View {
                 }
             }
             .padding(.horizontal, metrics.horizontalPadding)
-            .padding(.vertical, metrics.verticalPadding)
+            .padding(.top, metrics.verticalPadding)
+            .padding(.bottom, metrics.isCompact ? 96 : metrics.verticalPadding)
         }
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassBackdrop())
         .refreshable {
             await vm.refreshAllRuntimeState(includeCloudSync: true)
         }
@@ -145,16 +148,9 @@ public struct DevicesView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(palette.cardBorder, lineWidth: 1)
-        )
+        .liquidGlassCapsule()
     }
 
     // MARK: - Device Grid
@@ -262,14 +258,11 @@ public struct DevicesView: View {
                         Label("移除设备", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 18))
-                        .foregroundStyle(palette.muted)
-                        .padding(7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.quiet)
-                        )
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 34, height: 34)
+                        .liquidGlassCapsule()
                 }
             }
         }
@@ -365,7 +358,7 @@ private struct ManualHostEditorSheet: View {
                 }
                 .padding(20)
             }
-            .background(palette.windowSurface.ignoresSafeArea())
+            .background(LiquidGlassBackdrop())
             .navigationTitle(editingDevice == nil ? "添加主机" : "编辑主机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -443,7 +436,7 @@ private struct SecurityPinPromptSheet: View {
                 Spacer()
             }
             .padding(20)
-            .background(palette.windowSurface.ignoresSafeArea())
+            .background(LiquidGlassBackdrop())
             .navigationTitle("安全密码验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -506,7 +499,7 @@ private struct ManualPinPairingSheet: View {
                 Spacer()
             }
             .padding(24)
-            .background(palette.windowSurface.ignoresSafeArea())
+            .background(LiquidGlassBackdrop())
             .navigationTitle("手动 PIN 配对")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -551,7 +544,7 @@ private struct RenameDeviceSheet: View {
                 Spacer()
             }
             .padding(20)
-            .background(palette.windowSurface.ignoresSafeArea())
+            .background(LiquidGlassBackdrop())
             .navigationTitle("重命名设备")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

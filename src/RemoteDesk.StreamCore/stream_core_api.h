@@ -147,6 +147,9 @@ typedef void (RD_CALL *RdFrameReadyCallback)(const RdVideoFrameInfo* info);
 
 RD_API void RD_CALL rd_stream_set_frame_callback(RdFrameReadyCallback callback);
 RD_API int RD_CALL rd_stream_copy_latest_frame(uint64_t last_seen_frame_index, uint8_t* dst_bgra, int dst_capacity_bytes, RdVideoFrameInfo* out_info);
+#ifdef __APPLE__
+RD_API int RD_CALL rd_stream_acquire_latest_pixel_buffer(uint64_t last_seen_frame_index, void** out_pixel_buffer, RdVideoFrameInfo* out_info);
+#endif
 
 #ifdef __cplusplus
 }

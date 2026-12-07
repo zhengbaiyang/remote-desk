@@ -1010,7 +1010,7 @@ public struct RemoteSessionView: View {
                 }
                 .ignoresSafeArea()
 
-                // Click-through Telemetry HUD
+                // Click-through Telemetry HUD (clamped to safe area)
                 if controller.isHudVisible {
                     VStack {
                         HStack {
@@ -1019,23 +1019,25 @@ public struct RemoteSessionView: View {
                         }
                         Spacer()
                     }
-                    .padding(.top, 16)
-                    .padding(.trailing, 16)
+                    .padding(.top, max(geo.safeAreaInsets.top, 8) + 8)
+                    .padding(.trailing, max(geo.safeAreaInsets.trailing, 12) + 4)
+                    .opacity(isCapsuleExpanded ? 0.12 : 1.0)
+                    .animation(.easeOut(duration: 0.16), value: isCapsuleExpanded)
                     .allowsHitTesting(false)
                 }
 
-                // Collapsible Virtual Hotkey Strip (docked above bottom edge)
+                // Collapsible Virtual Hotkey Strip (docked above bottom safe area)
                 if controller.isHotkeyStripVisible {
                     VStack {
                         Spacer()
                         virtualHotkeyStrip
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
+                            .padding(.horizontal, max(max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing), 12))
+                            .padding(.bottom, max(geo.safeAreaInsets.bottom, 10) + 6)
                     }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // Draggable Edge-Snapping Auto-Translucent Dynamic Capsule
+                // Draggable Edge-Snapping Auto-Translucent Dynamic Capsule / Top Control Dock
                 floatingDynamicCapsule(in: geo)
 
                 // Connecting / Error Status Card
@@ -1052,9 +1054,13 @@ public struct RemoteSessionView: View {
                             .foregroundStyle(Color(hex: 0xF5F5F7))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
-                            .background(Capsule().fill(Color(hex: 0x1C1C1E).opacity(0.92)))
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
-                            .padding(.bottom, controller.isHotkeyStripVisible ? 68 : 24)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(Capsule(style: .continuous).fill(Color(hex: 0x0D1119).opacity(0.65)))
+                            )
+                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
+                            .padding(.bottom, (controller.isHotkeyStripVisible ? 68 : 20) + geo.safeAreaInsets.bottom)
                     }
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -1111,52 +1117,72 @@ public struct RemoteSessionView: View {
         }
     }
 
-    // MARK: - Draggable Edge-Snapping Dynamic Capsule
+    // MARK: - Draggable Edge-Snapping Dynamic Capsule & Safe-Area Top Dock
 
     @ViewBuilder
     private func floatingDynamicCapsule(in geo: GeometryProxy) -> some View {
         let size = geo.size
-        let safeTop = max(geo.safeAreaInsets.top + 14, 24)
+        let safeTop = max(geo.safeAreaInsets.top + 22, 28)
         let safeBottom = max(size.height - max(geo.safeAreaInsets.bottom, 16) - 28, safeTop + 40)
-        let baseX = min(max(capsuleNormalizedPos.x * size.width, 72), max(72, size.width - 72))
+        let safeMarginX = max(max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing) + 78, 86)
+        let baseX = min(max(capsuleNormalizedPos.x * size.width, safeMarginX), max(safeMarginX, size.width - safeMarginX))
         let baseY = min(max(capsuleNormalizedPos.y * size.height, safeTop), safeBottom)
 
-        Group {
-            if isCapsuleExpanded {
-                expandedCapsulePanel
-            } else {
-                collapsedCapsulePill
-            }
-        }
-        .opacity(isCapsuleExpanded ? 1.0 : (isCapsuleDimmed ? 0.45 : 0.96))
-        .position(x: baseX + capsuleDragOffset.width, y: baseY + capsuleDragOffset.height)
-        .gesture(
-            DragGesture()
-                .onChanged { value in
-                    wakeCapsule()
-                    capsuleDragOffset = value.translation
-                }
-                .onEnded { value in
-                    let finalX = baseX + value.translation.width
-                    let finalY = baseY + value.translation.height
-                    let snapped = snapToNearestEdge(
-                        point: CGPoint(x: finalX, y: finalY),
-                        size: size,
-                        safeTop: safeTop,
-                        safeBottom: safeBottom
-                    )
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                        capsuleNormalizedPos = CGPoint(
-                            x: snapped.x / max(size.width, 1),
-                            y: snapped.y / max(size.height, 1)
-                        )
-                        capsuleDragOffset = .zero
+        if isCapsuleExpanded {
+            let sideMargin = max(max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing), 12)
+            let dockMaxWidth = min(560.0, max(280.0, size.width - sideMargin * 2))
+
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            isCapsuleExpanded = false
+                        }
+                        armDimTimer()
                     }
-                    armDimTimer()
+
+                VStack(spacing: 0) {
+                    expandedCapsulePanel(maxWidth: dockMaxWidth)
+                        .padding(.top, max(geo.safeAreaInsets.top, 6) + 8)
+                        .padding(.horizontal, sideMargin)
+                    Spacer(minLength: 0)
                 }
-        )
-        .animation(.easeOut(duration: 0.18), value: isCapsuleExpanded)
-        .animation(.easeInOut(duration: 0.25), value: isCapsuleDimmed)
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+        } else {
+            collapsedCapsulePill
+                .opacity(isCapsuleDimmed ? 0.45 : 0.96)
+                .position(x: baseX + capsuleDragOffset.width, y: baseY + capsuleDragOffset.height)
+                .gesture(
+                    DragGesture()
+                        .onChanged { value in
+                            wakeCapsule()
+                            capsuleDragOffset = value.translation
+                        }
+                        .onEnded { value in
+                            let finalX = baseX + value.translation.width
+                            let finalY = baseY + value.translation.height
+                            let snapped = snapToNearestEdge(
+                                point: CGPoint(x: finalX, y: finalY),
+                                size: size,
+                                safeTop: safeTop,
+                                safeBottom: safeBottom,
+                                marginX: safeMarginX
+                            )
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                capsuleNormalizedPos = CGPoint(
+                                    x: snapped.x / max(size.width, 1),
+                                    y: snapped.y / max(size.height, 1)
+                                )
+                                capsuleDragOffset = .zero
+                            }
+                            armDimTimer()
+                        }
+                )
+                .animation(.easeInOut(duration: 0.25), value: isCapsuleDimmed)
+        }
     }
 
     private var collapsedCapsulePill: some View {
@@ -1179,29 +1205,47 @@ public struct RemoteSessionView: View {
                 if controller.latestMetrics.rttMs > 0 {
                     Text("\(controller.latestMetrics.rttMs)ms")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color(hex: 0x98989D))
+                        .foregroundStyle(Color(hex: 0xD1D1D6))
                 }
 
                 Image(systemName: "chevron.down.circle.fill")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.75))
+                    .foregroundStyle(Color.white.opacity(0.82))
             }
-            .padding(.horizontal, 13)
+            .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color(hex: 0x1C1C1E).opacity(0.84))
-            )
+            .background {
+                let pill = Capsule(style: .continuous)
+                ZStack {
+                    pill.fill(.ultraThinMaterial)
+                    pill.fill(Color(hex: 0x0D1119).opacity(0.58))
+                    pill.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.14), Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .shadow(color: Color.black.opacity(0.45), radius: 12, x: 0, y: 5)
+            }
             .overlay(
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.45), Color.white.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
             )
-            .shadow(color: Color.black.opacity(0.45), radius: 10, x: 0, y: 4)
         }
         .buttonStyle(.plain)
     }
 
-    private var expandedCapsulePanel: some View {
+    @ViewBuilder
+    private func expandedCapsulePanel(maxWidth: CGFloat) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Circle()
@@ -1215,12 +1259,20 @@ public struct RemoteSessionView: View {
 
                 Text(controller.linkHint)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xD1D1D6))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.12)))
+                    .foregroundStyle(Color(hex: 0xE5E5EA))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.14)))
+                    .lineLimit(1)
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
+
+                Button {
+                    controller.cancelAndDisconnect()
+                } label: {
+                    Label("断开", systemImage: "xmark.circle.fill")
+                }
+                .buttonStyle(RDCapsuleGlassButtonStyle(tone: .danger, horizontalPadding: 10, verticalPadding: 5))
 
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -1229,8 +1281,8 @@ public struct RemoteSessionView: View {
                     armDimTimer()
                 } label: {
                     Image(systemName: "chevron.up.circle.fill")
-                        .font(.system(size: 17))
-                        .foregroundStyle(Color.white.opacity(0.75))
+                        .font(.system(size: 19))
+                        .foregroundStyle(Color.white.opacity(0.84))
                 }
                 .buttonStyle(.plain)
             }
@@ -1340,10 +1392,14 @@ public struct RemoteSessionView: View {
                         Label("电源", systemImage: "power")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color(hex: 0xF5F5F7))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.11)))
-                            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(Capsule(style: .continuous).fill(Color.white.opacity(0.10)))
+                            )
+                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.26), lineWidth: 0.9))
                     }
                     .disabled(!controller.hasPeerChannel)
 
@@ -1353,32 +1409,16 @@ public struct RemoteSessionView: View {
                         Image(systemName: "questionmark.circle")
                     }
                     .buttonStyle(RDCapsuleGlassButtonStyle())
-
-                    Button {
-                        controller.cancelAndDisconnect()
-                    } label: {
-                        Label("断开", systemImage: "xmark.circle.fill")
-                    }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: .danger))
                 }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .frame(maxWidth: 460)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(hex: 0x1C1C1E).opacity(0.90))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.5), radius: 16, x: 0, y: 6)
+        .frame(maxWidth: maxWidth)
+        .liquidGlassDarkPanel(cornerRadius: 22)
     }
 
-    private func snapToNearestEdge(point: CGPoint, size: CGSize, safeTop: CGFloat, safeBottom: CGFloat) -> CGPoint {
-        let marginX: CGFloat = isCapsuleExpanded ? min(210, size.width * 0.44) : 78
+    private func snapToNearestEdge(point: CGPoint, size: CGSize, safeTop: CGFloat, safeBottom: CGFloat, marginX: CGFloat) -> CGPoint {
         let clampedX = min(max(point.x, marginX), max(marginX, size.width - marginX))
         let clampedY = min(max(point.y, safeTop), safeBottom)
 
@@ -1442,14 +1482,7 @@ public struct RemoteSessionView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(hex: 0x1C1C1E).opacity(0.88))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
+        .liquidGlassDarkPanel(cornerRadius: 20)
     }
 
     @ViewBuilder
@@ -1489,14 +1522,7 @@ public struct RemoteSessionView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(hex: 0x1C1C1E).opacity(0.84))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-        )
+        .liquidGlassDarkPanel(cornerRadius: 16)
     }
 
     // MARK: - Center Connecting / Error Card
@@ -1535,14 +1561,7 @@ public struct RemoteSessionView: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
         .frame(maxWidth: 380)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(hex: 0x1C1C1E).opacity(0.92))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
+        .liquidGlassDarkPanel(cornerRadius: 24)
         .padding(24)
     }
 }

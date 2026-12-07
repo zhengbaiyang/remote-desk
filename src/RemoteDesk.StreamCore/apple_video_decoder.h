@@ -17,3 +17,4 @@ void RdVideoSetSharpening(int sharpeningPercent);
 void RdVideoGetSnapshot(RdStreamStats* outStats);
 void RdVideoSetFrameCallback(RdFrameReadyCallback callback);
 int RdVideoCopyLatestFrame(uint64_t lastSeenFrameIndex, uint8_t* dstBgra, int dstCapacityBytes, RdVideoFrameInfo* outInfo);
+int RdVideoAcquireLatestPixelBuffer(uint64_t lastSeenFrameIndex, void** outPixelBuffer, RdVideoFrameInfo* outInfo);

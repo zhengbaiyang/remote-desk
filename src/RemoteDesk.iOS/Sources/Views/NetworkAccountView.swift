@@ -22,8 +22,11 @@ public struct NetworkAccountView: View {
                 peerTopologyCard
             }
             .padding(.horizontal, metrics.horizontalPadding)
-            .padding(.vertical, metrics.verticalPadding)
+            .padding(.top, metrics.verticalPadding)
+            .padding(.bottom, metrics.isCompact ? 96 : metrics.verticalPadding)
         }
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassBackdrop())
         .refreshable {
             await vm.refreshAllRuntimeState(includeCloudSync: true)
         }
@@ -453,7 +456,7 @@ private struct TofuTlsMismatchSheet: View {
                 Spacer()
             }
             .padding(20)
-            .background(palette.windowSurface.ignoresSafeArea())
+            .background(LiquidGlassBackdrop())
             .navigationTitle("TOFU 安全校验")
             .navigationBarTitleDisplayMode(.inline)
         }

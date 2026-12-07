@@ -279,6 +279,7 @@ REQUIRED_SYMBOLS=(
     _rd_input_send_hotkey
     _rd_stream_set_frame_callback
     _rd_stream_copy_latest_frame
+    _rd_stream_acquire_latest_pixel_buffer
 )
 
 for sym in "${REQUIRED_SYMBOLS[@]}"; do

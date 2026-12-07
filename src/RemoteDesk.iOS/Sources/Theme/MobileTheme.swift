@@ -30,12 +30,18 @@ public struct MobilePalette: Sendable {
     public let cardBorder: Color
     public let focus: Color
 
-    // Surfaces & Elevation
+    // Surfaces & Elevation (iOS 26/27 Liquid Glass palette)
     public let windowSurface: Color
     public let rail: Color
     public let card: Color
     public let surfaceElevated: Color
     public let surfaceSubtle: Color
+    public let ambientPrimary: Color
+    public let ambientSecondary: Color
+    public let ambientTertiary: Color
+    public let glassVeil: Color
+    public let glassRimTop: Color
+    public let glassRimBottom: Color
 
     // Interactive Controls
     public let quiet: Color
@@ -79,14 +85,20 @@ public struct MobilePalette: Sendable {
         rim: Color.black.opacity(0.11),
         cardBorder: Color.black.opacity(0.08),
         focus: Color(hex: 0x007AFF),
-        windowSurface: Color(hex: 0xF5F5F7),
-        rail: Color(hex: 0xEBECEF),
-        card: Color(hex: 0xFFFFFF),
-        surfaceElevated: Color(hex: 0xF8F8FA),
-        surfaceSubtle: Color(hex: 0xEFEFF2),
-        quiet: Color(hex: 0xF2F2F5),
-        hover: Color(hex: 0xE8E8ED),
-        pressed: Color(hex: 0xDDDDE3),
+        windowSurface: Color(hex: 0xEEF3FA),
+        rail: Color(hex: 0xE7EEF8),
+        card: Color.white.opacity(0.64),
+        surfaceElevated: Color.white.opacity(0.46),
+        surfaceSubtle: Color(hex: 0xDCE6F5).opacity(0.65),
+        ambientPrimary: Color(hex: 0x4EA3FF).opacity(0.24),
+        ambientSecondary: Color(hex: 0x7A77FF).opacity(0.18),
+        ambientTertiary: Color(hex: 0x38D4B8).opacity(0.14),
+        glassVeil: Color.white.opacity(0.44),
+        glassRimTop: Color.white.opacity(0.88),
+        glassRimBottom: Color.white.opacity(0.24),
+        quiet: Color.white.opacity(0.54),
+        hover: Color.white.opacity(0.72),
+        pressed: Color(hex: 0xDDE6F4).opacity(0.75),
         primary: Color(hex: 0x007AFF),
         primaryInk: Color.white,
         deviceSelected: Color(hex: 0x007AFF).opacity(0.08),
@@ -120,14 +132,20 @@ public struct MobilePalette: Sendable {
         rim: Color.white.opacity(0.12),
         cardBorder: Color.white.opacity(0.08),
         focus: Color(hex: 0x0A84FF),
-        windowSurface: Color(hex: 0x1C1C1E),
-        rail: Color(hex: 0x161618),
-        card: Color(hex: 0x242426),
-        surfaceElevated: Color(hex: 0x2C2C2E),
-        surfaceSubtle: Color(hex: 0x323235),
-        quiet: Color(hex: 0x2C2C2E),
-        hover: Color(hex: 0x353538),
-        pressed: Color(hex: 0x3E3E42),
+        windowSurface: Color(hex: 0x0B0F17),
+        rail: Color(hex: 0x101622),
+        card: Color.white.opacity(0.08),
+        surfaceElevated: Color.white.opacity(0.06),
+        surfaceSubtle: Color.white.opacity(0.11),
+        ambientPrimary: Color(hex: 0x0A84FF).opacity(0.26),
+        ambientSecondary: Color(hex: 0x5E5CE6).opacity(0.22),
+        ambientTertiary: Color(hex: 0x1E9E8E).opacity(0.14),
+        glassVeil: Color(hex: 0x1A202E).opacity(0.48),
+        glassRimTop: Color.white.opacity(0.32),
+        glassRimBottom: Color.white.opacity(0.07),
+        quiet: Color.white.opacity(0.11),
+        hover: Color.white.opacity(0.16),
+        pressed: Color.white.opacity(0.22),
         primary: Color(hex: 0x0A84FF),
         primaryInk: Color.white,
         deviceSelected: Color(hex: 0x0A84FF).opacity(0.13),
@@ -235,63 +253,239 @@ public enum MobileThemeApplier {
     }
 }
 
-// MARK: - Card & Field Modifiers
+// MARK: - iOS 26/27 Liquid Glass Backdrop & Surface Primitives
 
-public struct RDCardModifier: ViewModifier {
+public struct LiquidGlassBackdrop: View {
     @Environment(\.palette) private var palette
-    var padding: CGFloat = 15
-    var cornerRadius: CGFloat = 16
+
+    public init() {}
+
+    public var body: some View {
+        ZStack {
+            palette.windowSurface
+
+            GeometryReader { geo in
+                let w = max(geo.size.width, 320)
+                let h = max(geo.size.height, 320)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [palette.ambientPrimary, palette.ambientPrimary.opacity(0.0)],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: w * 0.62
+                        )
+                    )
+                    .frame(width: w * 1.15, height: w * 1.15)
+                    .position(x: w * 0.16, y: h * 0.10)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [palette.ambientSecondary, palette.ambientSecondary.opacity(0.0)],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: w * 0.58
+                        )
+                    )
+                    .frame(width: w * 1.05, height: w * 1.05)
+                    .position(x: w * 0.88, y: h * 0.34)
+
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [palette.ambientTertiary, palette.ambientTertiary.opacity(0.0)],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: w * 0.55
+                        )
+                    )
+                    .frame(width: w * 0.95, height: w * 0.95)
+                    .position(x: w * 0.35, y: h * 0.86)
+            }
+            .allowsHitTesting(false)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+public struct LiquidGlassCardModifier: ViewModifier {
+    @Environment(\.palette) private var palette
+    var padding: CGFloat = 16
+    var cornerRadius: CGFloat = 24
+    var tint: Color? = nil
 
     public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
             .padding(padding)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(palette.card)
-                    .shadow(
-                        color: palette.isDark ? Color.black.opacity(0.24) : Color.black.opacity(0.05),
-                        radius: 8,
-                        x: 0,
-                        y: 2
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(tint ?? palette.glassVeil)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(palette.isDark ? 0.10 : 0.42),
+                                Color.white.opacity(0.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .center
+                        )
                     )
-            )
+                }
+                .shadow(
+                    color: palette.isDark ? Color.black.opacity(0.36) : Color(hex: 0x0D1B2A).opacity(0.09),
+                    radius: 16,
+                    x: 0,
+                    y: 7
+                )
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(palette.cardBorder, lineWidth: 1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [palette.glassRimTop, palette.glassRimBottom, palette.glassRimTop.opacity(0.35)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
             )
+    }
+}
+
+public struct RDCardModifier: ViewModifier {
+    var padding: CGFloat = 16
+    var cornerRadius: CGFloat = 24
+
+    public func body(content: Content) -> some View {
+        content.modifier(LiquidGlassCardModifier(padding: padding, cornerRadius: cornerRadius))
     }
 }
 
 public struct RDSubtleCardModifier: ViewModifier {
     @Environment(\.palette) private var palette
     var padding: CGFloat = 12
-    var cornerRadius: CGFloat = 12
+    var cornerRadius: CGFloat = 16
 
     public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
             .padding(padding)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(palette.surfaceElevated)
-            )
+            .background {
+                ZStack {
+                    shape.fill(.thinMaterial)
+                    shape.fill(palette.surfaceElevated)
+                }
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(palette.line, lineWidth: 1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [palette.glassRimTop.opacity(0.72), palette.line],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            )
+    }
+}
+
+public struct LiquidGlassCapsuleModifier: ViewModifier {
+    @Environment(\.palette) private var palette
+    var tint: Color? = nil
+
+    public func body(content: Content) -> some View {
+        let shape = Capsule(style: .continuous)
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(tint ?? palette.glassVeil)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(palette.isDark ? 0.12 : 0.45),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .shadow(
+                    color: palette.isDark ? Color.black.opacity(0.38) : Color(hex: 0x0D1B2A).opacity(0.11),
+                    radius: 14,
+                    x: 0,
+                    y: 6
+                )
+            }
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [palette.glassRimTop, palette.glassRimBottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
+            )
+    }
+}
+
+public struct LiquidGlassDarkOverlayModifier: ViewModifier {
+    var cornerRadius: CGFloat = 22
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(Color(hex: 0x0D1119).opacity(0.62))
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.14), Color.clear],
+                            startPoint: .topLeading,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .shadow(color: Color.black.opacity(0.45), radius: 18, x: 0, y: 8)
+            }
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.42), Color.white.opacity(0.12), Color.white.opacity(0.24)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
             )
     }
 }
 
 public extension View {
-    func rdCard(padding: CGFloat = 15, cornerRadius: CGFloat = 16) -> some View {
+    func rdCard(padding: CGFloat = 16, cornerRadius: CGFloat = 24) -> some View {
         modifier(RDCardModifier(padding: padding, cornerRadius: cornerRadius))
     }
 
-    func rdSubtleCard(padding: CGFloat = 12, cornerRadius: CGFloat = 12) -> some View {
+    func rdSubtleCard(padding: CGFloat = 12, cornerRadius: CGFloat = 16) -> some View {
         modifier(RDSubtleCardModifier(padding: padding, cornerRadius: cornerRadius))
+    }
+
+    func liquidGlassCapsule(tint: Color? = nil) -> some View {
+        modifier(LiquidGlassCapsuleModifier(tint: tint))
+    }
+
+    func liquidGlassDarkPanel(cornerRadius: CGFloat = 22) -> some View {
+        modifier(LiquidGlassDarkOverlayModifier(cornerRadius: cornerRadius))
     }
 }
 
-// MARK: - Button Styles
+// MARK: - Button Styles (Liquid Glass Capsules)
 
 public struct RDPrimaryButtonStyle: ButtonStyle {
     @Environment(\.palette) private var palette
@@ -305,62 +499,97 @@ public struct RDPrimaryButtonStyle: ButtonStyle {
     }
 
     public func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule(style: .continuous)
         configuration.label
             .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(palette.primaryInk)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
                         LinearGradient(
-                            colors: [palette.accentGradientTop, palette.accentGradientBottom],
-                            startPoint: .top,
-                            endPoint: .bottom
+                            colors: [
+                                palette.accentGradientTop.opacity(0.92),
+                                palette.accentGradientBottom.opacity(0.84)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         )
                     )
-                    .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.45)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                }
+                .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.45)
+            }
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.62), Color.white.opacity(0.18)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.0
+                )
             )
-            .shadow(color: palette.accent.opacity(isEnabled ? 0.22 : 0.0), radius: 5, x: 0, y: 2)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .shadow(color: palette.accent.opacity(isEnabled ? 0.30 : 0.0), radius: 10, x: 0, y: 4)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
 public struct RDQuietButtonStyle: ButtonStyle {
     @Environment(\.palette) private var palette
     @Environment(\.isEnabled) private var isEnabled
-    var horizontalPadding: CGFloat = 13
+    var horizontalPadding: CGFloat = 14
     var verticalPadding: CGFloat = 9
     var isSelected: Bool = false
 
-    public init(horizontalPadding: CGFloat = 13, verticalPadding: CGFloat = 9, isSelected: Bool = false) {
+    public init(horizontalPadding: CGFloat = 14, verticalPadding: CGFloat = 9, isSelected: Bool = false) {
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
         self.isSelected = isSelected
     }
 
     public func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule(style: .continuous)
         configuration.label
             .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
             .foregroundStyle(isSelected ? palette.accent : palette.ink)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(
                         isSelected
                             ? palette.accentSoft
                             : (configuration.isPressed ? palette.pressed : palette.quiet)
                     )
-            )
+                }
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(isSelected ? palette.accentBorder : palette.line, lineWidth: 1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            isSelected ? palette.accentBorder : palette.glassRimTop,
+                            isSelected ? palette.accentBorder.opacity(0.5) : palette.glassRimBottom
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
             )
             .opacity(isEnabled ? 1.0 : 0.48)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
@@ -368,31 +597,38 @@ public struct RDDangerButtonStyle: ButtonStyle {
     @Environment(\.palette) private var palette
     @Environment(\.isEnabled) private var isEnabled
     var filled: Bool = false
-    var horizontalPadding: CGFloat = 13
+    var horizontalPadding: CGFloat = 14
     var verticalPadding: CGFloat = 9
 
-    public init(filled: Bool = false, horizontalPadding: CGFloat = 13, verticalPadding: CGFloat = 9) {
+    public init(filled: Bool = false, horizontalPadding: CGFloat = 14, verticalPadding: CGFloat = 9) {
         self.filled = filled
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
     }
 
     public func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule(style: .continuous)
         configuration.label
             .font(.system(size: 13.5, weight: .semibold))
             .foregroundStyle(filled ? palette.dangerInk : palette.danger)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(filled ? palette.danger : palette.dangerSoft)
-                    .opacity(configuration.isPressed ? 0.8 : 1.0)
-            )
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(filled ? palette.danger.opacity(0.90) : palette.dangerSoft)
+                }
+                .opacity(configuration.isPressed ? 0.8 : 1.0)
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(palette.danger.opacity(filled ? 0 : 0.28), lineWidth: 1)
+                shape.strokeBorder(
+                    filled ? Color.white.opacity(0.40) : palette.danger.opacity(0.32),
+                    lineWidth: 0.9
+                )
             )
             .opacity(isEnabled ? 1.0 : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: configuration.isPressed)
     }
 }
 
@@ -405,10 +641,10 @@ public struct RDCapsuleGlassButtonStyle: ButtonStyle {
     }
 
     var tone: Tone = .normal
-    var horizontalPadding: CGFloat = 10
-    var verticalPadding: CGFloat = 6
+    var horizontalPadding: CGFloat = 11
+    var verticalPadding: CGFloat = 7
 
-    public init(tone: Tone = .normal, horizontalPadding: CGFloat = 10, verticalPadding: CGFloat = 6) {
+    public init(tone: Tone = .normal, horizontalPadding: CGFloat = 11, verticalPadding: CGFloat = 7) {
         self.tone = tone
         self.horizontalPadding = horizontalPadding
         self.verticalPadding = verticalPadding
@@ -417,39 +653,55 @@ public struct RDCapsuleGlassButtonStyle: ButtonStyle {
     public func makeBody(configuration: Configuration) -> some View {
         let fg: Color
         let bg: Color
-        let border: Color
+        let borderTop: Color
+        let borderBottom: Color
         switch tone {
         case .normal:
             fg = Color(hex: 0xF5F5F7)
-            bg = Color.white.opacity(configuration.isPressed ? 0.24 : 0.11)
-            border = Color.white.opacity(0.16)
+            bg = Color.white.opacity(configuration.isPressed ? 0.24 : 0.10)
+            borderTop = Color.white.opacity(0.34)
+            borderBottom = Color.white.opacity(0.10)
         case .active:
             fg = Color.white
-            bg = Color(hex: 0x0A84FF).opacity(configuration.isPressed ? 0.78 : 0.92)
-            border = Color(hex: 0x4DA3FF).opacity(0.55)
+            bg = Color(hex: 0x0A84FF).opacity(configuration.isPressed ? 0.72 : 0.85)
+            borderTop = Color.white.opacity(0.55)
+            borderBottom = Color(hex: 0x4DA3FF).opacity(0.35)
         case .warning:
-            fg = Color(hex: 0xFF9F0A)
-            bg = Color(hex: 0xFF9F0A).opacity(configuration.isPressed ? 0.28 : 0.18)
-            border = Color(hex: 0xFF9F0A).opacity(0.35)
+            fg = Color(hex: 0xFFB340)
+            bg = Color(hex: 0xFF9F0A).opacity(configuration.isPressed ? 0.30 : 0.20)
+            borderTop = Color(hex: 0xFFD080).opacity(0.50)
+            borderBottom = Color(hex: 0xFF9F0A).opacity(0.25)
         case .danger:
             fg = Color.white
-            bg = Color(hex: 0xFF453A).opacity(configuration.isPressed ? 0.78 : 0.90)
-            border = Color(hex: 0xFF6961).opacity(0.45)
+            bg = Color(hex: 0xFF453A).opacity(configuration.isPressed ? 0.74 : 0.86)
+            borderTop = Color.white.opacity(0.52)
+            borderBottom = Color(hex: 0xFF6961).opacity(0.35)
         }
 
+        let shape = Capsule(style: .continuous)
         return configuration.label
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(fg)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical, verticalPadding)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(bg)
-            )
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    shape.fill(bg)
+                }
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(border, lineWidth: 1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [borderTop, borderBottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
             )
+            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
+            .animation(.spring(response: 0.20, dampingFraction: 0.80), value: configuration.isPressed)
     }
 }
 
@@ -503,7 +755,12 @@ public struct RDStatusBadge: View {
         .padding(.vertical, 4)
         .background(
             Capsule(style: .continuous)
-                .fill(bg)
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule(style: .continuous).fill(bg))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(palette.glassRimTop.opacity(0.45), lineWidth: 0.7)
         )
     }
 }
@@ -514,19 +771,28 @@ public struct RDTextFieldStyle: TextFieldStyle {
     public init() {}
 
     public func _body(configuration: TextField<Self._Label>) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         configuration
             .textFieldStyle(.plain)
             .font(.system(size: 14))
             .foregroundStyle(palette.ink)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(palette.inputBg)
-            )
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10.5)
+            .background {
+                ZStack {
+                    shape.fill(.thinMaterial)
+                    shape.fill(palette.inputBg.opacity(palette.isDark ? 0.55 : 0.72))
+                }
+            }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(palette.fieldBorder, lineWidth: 1)
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [palette.glassRimTop.opacity(0.7), palette.fieldBorder],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
             )
     }
 }

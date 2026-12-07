@@ -31,6 +31,7 @@ public struct MainTabView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedTab: MobileTab = .devices
+    @Namespace private var tabGlassNamespace
 
     public init() {}
 
@@ -87,39 +88,79 @@ public struct MainTabView: View {
         }
     }
 
-    // MARK: - iPhone Compact TabView
+    // MARK: - iPhone Compact Floating Liquid Glass Tab Bar
 
     @ViewBuilder
     private func iPhoneTabView(palette: MobilePalette) -> some View {
-        TabView(selection: $selectedTab) {
-            NavigationStack {
-                DevicesView(onSwitchToNetworkTab: { selectedTab = .network })
-                    .background(palette.windowSurface.ignoresSafeArea())
-            }
-            .tabItem {
-                Label(MobileTab.devices.title, systemImage: MobileTab.devices.iconName)
-            }
-            .tag(MobileTab.devices)
+        ZStack(alignment: .bottom) {
+            LiquidGlassBackdrop()
 
-            NavigationStack {
-                NetworkAccountView(onSwitchToDevicesTab: { selectedTab = .devices })
-                    .background(palette.windowSurface.ignoresSafeArea())
+            Group {
+                switch selectedTab {
+                case .devices:
+                    NavigationStack {
+                        DevicesView(onSwitchToNetworkTab: { selectedTab = .network })
+                    }
+                case .network:
+                    NavigationStack {
+                        NetworkAccountView(onSwitchToDevicesTab: { selectedTab = .devices })
+                    }
+                case .settings:
+                    NavigationStack {
+                        SettingsView()
+                    }
+                }
             }
-            .tabItem {
-                Label(MobileTab.network.title, systemImage: MobileTab.network.iconName)
-            }
-            .tag(MobileTab.network)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            NavigationStack {
-                SettingsView()
-                    .background(palette.windowSurface.ignoresSafeArea())
-            }
-            .tabItem {
-                Label(MobileTab.settings.title, systemImage: MobileTab.settings.iconName)
-            }
-            .tag(MobileTab.settings)
+            floatingLiquidGlassTabBar(palette: palette)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
         }
         .tint(palette.accent)
+    }
+
+    @ViewBuilder
+    private func floatingLiquidGlassTabBar(palette: MobilePalette) -> some View {
+        HStack(spacing: 4) {
+            ForEach(MobileTab.allCases) { tab in
+                let isSelected = (selectedTab == tab)
+                Button {
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: tab.iconName)
+                            .font(.system(size: 17, weight: isSelected ? .semibold : .regular))
+                        Text(tab.title)
+                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? palette.accent : palette.muted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background {
+                        if isSelected {
+                            Capsule(style: .continuous)
+                                .fill(.thinMaterial)
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .fill(palette.accent.opacity(palette.isDark ? 0.18 : 0.12))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(palette.glassRimTop.opacity(0.65), lineWidth: 0.8)
+                                )
+                                .matchedGeometryEffect(id: "rdTabGlassLens", in: tabGlassNamespace)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(5)
+        .liquidGlassCapsule()
     }
 
     // MARK: - iPad Regular NavigationSplitView
@@ -169,6 +210,8 @@ public struct MainTabView: View {
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .background(LiquidGlassBackdrop())
             .navigationTitle("RemoteDesk")
         } detail: {
             NavigationStack {
@@ -182,7 +225,6 @@ public struct MainTabView: View {
                         SettingsView()
                     }
                 }
-                .background(palette.windowSurface.ignoresSafeArea())
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -225,15 +267,7 @@ public struct MainTabView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(palette.card)
-                .shadow(color: Color.black.opacity(0.14), radius: 12, x: 0, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.cardBorder, lineWidth: 1)
-        )
+        .liquidGlassCapsule()
     }
 
     @ViewBuilder
@@ -251,15 +285,7 @@ public struct MainTabView: View {
             }
             .padding(.horizontal, 26)
             .padding(.vertical, 22)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(palette.card)
-                    .shadow(color: Color.black.opacity(0.25), radius: 18, x: 0, y: 6)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(palette.cardBorder, lineWidth: 1)
-            )
+            .modifier(LiquidGlassCardModifier(padding: 0, cornerRadius: 24))
             .padding(32)
         }
     }

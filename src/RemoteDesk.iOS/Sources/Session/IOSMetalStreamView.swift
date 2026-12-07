@@ -3,6 +3,7 @@ import UIKit
 import Metal
 import MetalKit
 import CoreGraphics
+import CoreVideo
 import RemoteDeskCore
 
 // MARK: - Touch Interaction Mode
@@ -46,8 +47,9 @@ struct VertexUniforms {
 
 struct CasUniforms {
     float sharpness;
-    float2 invTextureSize;
-    float _pad;
+    float invTexW;
+    float invTexH;
+    float isFullRange;
 };
 
 vertex VertexOut rd_fullscreen_vertex(
@@ -84,13 +86,72 @@ fragment float4 rd_cas_fragment(
         return float4(e, 1.0);
     }
 
-    float2 d = u.invTextureSize;
+    float2 d = float2(u.invTexW, u.invTexH);
     float3 b = frameTex.sample(s, in.texCoord + float2( 0.0, -d.y)).rgb;
     float3 dL = frameTex.sample(s, in.texCoord + float2(-d.x,  0.0)).rgb;
     float3 f = frameTex.sample(s, in.texCoord + float2( d.x,  0.0)).rgb;
     float3 h = frameTex.sample(s, in.texCoord + float2( 0.0,  d.y)).rgb;
 
     // FidelityFX CAS adaptive contrast sharpening weight
+    float3 mn = min(min(min(dL, e), min(f, b)), h);
+    float3 mx = max(max(max(dL, e), max(f, b)), h);
+    float3 invMx = 1.0 / max(mx, float3(1e-5));
+    float3 amp = saturate(min(mn, 1.0 - mx) * invMx);
+    amp = sqrt(amp);
+
+    float peak = -1.0 / mix(8.0, 5.0, sharp);
+    float3 w = amp * peak;
+    float3 rcpWeight = 1.0 / (1.0 + 4.0 * w);
+    float3 outColor = saturate((e + (b + dL + f + h) * w) * rcpWeight);
+    return float4(outColor, 1.0);
+}
+
+inline float3 rd_nv12_sample_rgb(
+    texture2d<float> yTex,
+    texture2d<float> uvTex,
+    sampler s,
+    float2 uv,
+    float isFullRange
+) {
+    float yRaw = yTex.sample(s, uv).r;
+    float2 uvRaw = uvTex.sample(s, uv).rg;
+    float y;
+    float cb;
+    float cr;
+    if (isFullRange > 0.5) {
+        y = yRaw;
+        cb = uvRaw.x - 0.5;
+        cr = uvRaw.y - 0.5;
+    } else {
+        y = (yRaw - (16.0 / 255.0)) * (255.0 / 219.0);
+        cb = (uvRaw.x - (128.0 / 255.0)) * (255.0 / 224.0);
+        cr = (uvRaw.y - (128.0 / 255.0)) * (255.0 / 224.0);
+    }
+    float r = y + 1.5748 * cr;
+    float g = y - 0.187324 * cb - 0.468124 * cr;
+    float b = y + 1.8556 * cb;
+    return saturate(float3(r, g, b));
+}
+
+fragment float4 rd_nv12_cas_fragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> yTex [[texture(0)]],
+    texture2d<float> uvTex [[texture(1)]],
+    constant CasUniforms& u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float3 e = rd_nv12_sample_rgb(yTex, uvTex, s, in.texCoord, u.isFullRange);
+    float sharp = clamp(u.sharpness, 0.0, 1.0);
+    if (sharp <= 0.001) {
+        return float4(e, 1.0);
+    }
+
+    float2 d = float2(u.invTexW, u.invTexH);
+    float3 b = rd_nv12_sample_rgb(yTex, uvTex, s, in.texCoord + float2( 0.0, -d.y), u.isFullRange);
+    float3 dL = rd_nv12_sample_rgb(yTex, uvTex, s, in.texCoord + float2(-d.x,  0.0), u.isFullRange);
+    float3 f = rd_nv12_sample_rgb(yTex, uvTex, s, in.texCoord + float2( d.x,  0.0), u.isFullRange);
+    float3 h = rd_nv12_sample_rgb(yTex, uvTex, s, in.texCoord + float2( 0.0,  d.y), u.isFullRange);
+
     float3 mn = min(min(min(dL, e), min(f, b)), h);
     float3 mx = max(max(max(dL, e), max(f, b)), h);
     float3 invMx = 1.0 / max(mx, float3(1e-5));
@@ -116,7 +177,7 @@ private struct IOSCasUniforms {
     var sharpness: Float
     var invTexW: Float
     var invTexH: Float
-    var pad: Float = 0
+    var isFullRange: Float
 }
 
 // MARK: - Hidden IME Proxy UITextField
@@ -142,8 +203,14 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     public weak var session: NativeStreamSession? {
         didSet {
             lastCopiedFrameIndex = 0
+            needsRedraw = true
             if session == nil {
                 hasValidFrame = false
+                activeYTexture = nil
+                activeUvTexture = nil
+                activeYCvTex = nil
+                activeUvCvTex = nil
+                isNv12Frame = false
             }
         }
     }
@@ -154,7 +221,9 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     public var streamHeight: Int = 1080 {
         didSet { clampVirtualCursor() }
     }
-    public var sharpeningNormalized: Float = 0.30
+    public var sharpeningNormalized: Float = 0.30 {
+        didSet { needsRedraw = true }
+    }
 
     public var touchMode: IOSTouchMode = .trackpad {
         didSet {
@@ -171,12 +240,21 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     // Metal pipeline
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
+    private var nv12PipelineState: MTLRenderPipelineState?
+    private var textureCache: CVMetalTextureCache?
     private var videoTexture: MTLTexture?
+    private var activeYTexture: MTLTexture?
+    private var activeUvTexture: MTLTexture?
+    private var activeYCvTex: CVMetalTexture?
+    private var activeUvCvTex: CVMetalTexture?
+    private var activeIsFullRange: Bool = true
+    private var isNv12Frame: Bool = false
     private var videoTexWidth: Int = 0
     private var videoTexHeight: Int = 0
     private var stagingBGRA: [UInt8] = []
     private var lastCopiedFrameIndex: UInt64 = 0
     private var hasValidFrame: Bool = false
+    private var needsRedraw: Bool = true
 
     // Viewport zoom & pan
     public private(set) var zoomScale: CGFloat = 1.0
@@ -242,20 +320,32 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
 
         guard let dev = device else { return }
         commandQueue = dev.makeCommandQueue()
+        var cache: CVMetalTextureCache?
+        if CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache) == kCVReturnSuccess {
+            textureCache = cache
+        }
 
         do {
             let library = try dev.makeLibrary(source: kIOSMetalCasShaderSource, options: nil)
-            guard let vFn = library.makeFunction(name: "rd_fullscreen_vertex"),
-                  let fFn = library.makeFunction(name: "rd_cas_fragment") else {
-                return
+            if let vFn = library.makeFunction(name: "rd_fullscreen_vertex"),
+               let fFn = library.makeFunction(name: "rd_cas_fragment") {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vFn
+                desc.fragmentFunction = fFn
+                desc.colorAttachments[0].pixelFormat = colorPixelFormat
+                pipelineState = try dev.makeRenderPipelineState(descriptor: desc)
             }
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vFn
-            desc.fragmentFunction = fFn
-            desc.colorAttachments[0].pixelFormat = colorPixelFormat
-            pipelineState = try dev.makeRenderPipelineState(descriptor: desc)
+            if let vFn = library.makeFunction(name: "rd_fullscreen_vertex"),
+               let nv12Fn = library.makeFunction(name: "rd_nv12_cas_fragment") {
+                let nv12Desc = MTLRenderPipelineDescriptor()
+                nv12Desc.vertexFunction = vFn
+                nv12Desc.fragmentFunction = nv12Fn
+                nv12Desc.colorAttachments[0].pixelFormat = colorPixelFormat
+                nv12PipelineState = try dev.makeRenderPipelineState(descriptor: nv12Desc)
+            }
         } catch {
             pipelineState = nil
+            nv12PipelineState = nil
         }
     }
 
@@ -364,6 +454,7 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     public func resetZoom() {
         zoomScale = 1.0
         panOffset = .zero
+        needsRedraw = true
         updateVirtualCursorLayerPosition()
         onZoomChanged?(zoomScale)
     }
@@ -391,6 +482,7 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         let w = max(1, Int(size.width.rounded()))
         let h = max(1, Int(size.height.rounded()))
+        needsRedraw = true
         session?.resize(pixelWidth: w, pixelHeight: h)
         DispatchQueue.main.async { [weak self] in
             self?.updateVirtualCursorLayerPosition()
@@ -398,7 +490,10 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
     }
 
     public func draw(in view: MTKView) {
-        pullLatestFrameIfAvailable()
+        let gotNewFrame = pullLatestFrameIfAvailable()
+        if !gotNewFrame && !needsRedraw && hasValidFrame {
+            return
+        }
 
         guard let drawable = currentDrawable,
               let rpd = currentRenderPassDescriptor,
@@ -408,56 +503,161 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
             return
         }
 
-        if hasValidFrame, let pipeline = pipelineState, let tex = videoTexture {
-            let drawW = max(1, Int(drawableSize.width.rounded()))
-            let drawH = max(1, Int(drawableSize.height.rounded()))
-            let rect = StreamViewportMapper.computeLetterboxRect(
-                hostWidth: drawW,
-                hostHeight: drawH,
-                streamWidth: max(1, videoTexWidth),
-                streamHeight: max(1, videoTexHeight)
-            )
-            encoder.setViewport(MTLViewport(
-                originX: 0,
-                originY: 0,
-                width: Double(drawW),
-                height: Double(drawH),
-                znear: 0.0,
-                zfar: 1.0
-            ))
-            encoder.setRenderPipelineState(pipeline)
+        if hasValidFrame, videoTexWidth > 0, videoTexHeight > 0 {
+            let activePipeline: MTLRenderPipelineState?
+            if isNv12Frame {
+                activePipeline = (activeYTexture != nil && activeUvTexture != nil) ? nv12PipelineState : nil
+            } else {
+                activePipeline = (videoTexture != nil) ? pipelineState : nil
+            }
 
-            let scaleFactor = contentScaleFactor > 0 ? contentScaleFactor : UIScreen.main.scale
-            let baseScaleX = Float(rect.drawWidth) / Float(drawW)
-            let baseScaleY = Float(rect.drawHeight) / Float(drawH)
-            let panXNorm = Float(panOffset.width * scaleFactor * 2.0) / Float(drawW)
-            let panYNorm = -Float(panOffset.height * scaleFactor * 2.0) / Float(drawH)
-            var vUniforms = IOSVertexUniforms(
-                scaleX: baseScaleX * Float(zoomScale),
-                scaleY: baseScaleY * Float(zoomScale),
-                offsetX: panXNorm,
-                offsetY: panYNorm
-            )
-            encoder.setVertexBytes(&vUniforms, length: MemoryLayout<IOSVertexUniforms>.stride, index: 0)
+            if let pipeline = activePipeline {
+                let drawW = max(1, Int(drawableSize.width.rounded()))
+                let drawH = max(1, Int(drawableSize.height.rounded()))
+                let rect = StreamViewportMapper.computeLetterboxRect(
+                    hostWidth: drawW,
+                    hostHeight: drawH,
+                    streamWidth: max(1, videoTexWidth),
+                    streamHeight: max(1, videoTexHeight)
+                )
+                encoder.setViewport(MTLViewport(
+                    originX: 0,
+                    originY: 0,
+                    width: Double(drawW),
+                    height: Double(drawH),
+                    znear: 0.0,
+                    zfar: 1.0
+                ))
+                encoder.setRenderPipelineState(pipeline)
 
-            encoder.setFragmentTexture(tex, index: 0)
-            var cUniforms = IOSCasUniforms(
-                sharpness: min(max(sharpeningNormalized, 0.0), 1.0),
-                invTexW: 1.0 / Float(max(1, videoTexWidth)),
-                invTexH: 1.0 / Float(max(1, videoTexHeight))
-            )
-            encoder.setFragmentBytes(&cUniforms, length: MemoryLayout<IOSCasUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                let scaleFactor = contentScaleFactor > 0 ? contentScaleFactor : UIScreen.main.scale
+                let baseScaleX = Float(rect.drawWidth) / Float(drawW)
+                let baseScaleY = Float(rect.drawHeight) / Float(drawH)
+                let panXNorm = Float(panOffset.width * scaleFactor * 2.0) / Float(drawW)
+                let panYNorm = -Float(panOffset.height * scaleFactor * 2.0) / Float(drawH)
+                var vUniforms = IOSVertexUniforms(
+                    scaleX: baseScaleX * Float(zoomScale),
+                    scaleY: baseScaleY * Float(zoomScale),
+                    offsetX: panXNorm,
+                    offsetY: panYNorm
+                )
+                encoder.setVertexBytes(&vUniforms, length: MemoryLayout<IOSVertexUniforms>.stride, index: 0)
+
+                if isNv12Frame {
+                    encoder.setFragmentTexture(activeYTexture, index: 0)
+                    encoder.setFragmentTexture(activeUvTexture, index: 1)
+                } else {
+                    encoder.setFragmentTexture(videoTexture, index: 0)
+                }
+                var cUniforms = IOSCasUniforms(
+                    sharpness: min(max(sharpeningNormalized, 0.0), 1.0),
+                    invTexW: 1.0 / Float(max(1, videoTexWidth)),
+                    invTexH: 1.0 / Float(max(1, videoTexHeight)),
+                    isFullRange: activeIsFullRange ? 1.0 : 0.0
+                )
+                encoder.setFragmentBytes(&cUniforms, length: MemoryLayout<IOSCasUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
         }
 
         encoder.endEncoding()
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        needsRedraw = false
     }
 
-    private func pullLatestFrameIfAvailable() {
-        guard let session, session.isStarted, let dev = device else { return }
+    @discardableResult
+    private func pullLatestFrameIfAvailable() -> Bool {
+        guard let session, session.isStarted, let dev = device else { return false }
 
+        // Fast zero-copy path: bind VideoToolbox CVPixelBuffer directly via CVMetalTextureCache
+        if let cache = textureCache,
+           let acquired = session.acquireLatestPixelBuffer(after: lastCopiedFrameIndex) {
+            let pb = acquired.pixelBuffer
+            let info = acquired.info
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            guard w > 0, h > 0 else { return false }
+
+            let planeCount = CVPixelBufferGetPlaneCount(pb)
+            if planeCount >= 2 {
+                let yW = CVPixelBufferGetWidthOfPlane(pb, 0)
+                let yH = CVPixelBufferGetHeightOfPlane(pb, 0)
+                let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+                let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+                var yCvTex: CVMetalTexture?
+                var uvCvTex: CVMetalTexture?
+                let rcY = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    cache,
+                    pb,
+                    nil,
+                    .r8Unorm,
+                    yW,
+                    yH,
+                    0,
+                    &yCvTex
+                )
+                let rcUv = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    cache,
+                    pb,
+                    nil,
+                    .rg8Unorm,
+                    uvW,
+                    uvH,
+                    1,
+                    &uvCvTex
+                )
+                if rcY == kCVReturnSuccess, rcUv == kCVReturnSuccess,
+                   let yCv = yCvTex, let uvCv = uvCvTex,
+                   let yMtl = CVMetalTextureGetTexture(yCv),
+                   let uvMtl = CVMetalTextureGetTexture(uvCv) {
+                    activeYCvTex = yCv
+                    activeUvCvTex = uvCv
+                    activeYTexture = yMtl
+                    activeUvTexture = uvMtl
+                    videoTexture = nil
+                    isNv12Frame = true
+                    activeIsFullRange = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    updateStreamDimensionsIfNeeded(w: w, h: h)
+                    lastCopiedFrameIndex = info.frameIndex
+                    hasValidFrame = true
+                    needsRedraw = true
+                    return true
+                }
+            } else {
+                var bgraCvTex: CVMetalTexture?
+                let rc = CVMetalTextureCacheCreateTextureFromImage(
+                    kCFAllocatorDefault,
+                    cache,
+                    pb,
+                    nil,
+                    .bgra8Unorm,
+                    w,
+                    h,
+                    0,
+                    &bgraCvTex
+                )
+                if rc == kCVReturnSuccess,
+                   let cv = bgraCvTex,
+                   let mtl = CVMetalTextureGetTexture(cv) {
+                    activeYCvTex = cv
+                    activeUvCvTex = nil
+                    activeYTexture = nil
+                    activeUvTexture = nil
+                    videoTexture = mtl
+                    isNv12Frame = false
+                    updateStreamDimensionsIfNeeded(w: w, h: h)
+                    lastCopiedFrameIndex = info.frameIndex
+                    hasValidFrame = true
+                    needsRedraw = true
+                    return true
+                }
+            }
+        }
+
+        // Legacy BGRA copy fallback (only used if zero-copy symbol is unavailable)
         let targetW = max(streamWidth, videoTexWidth > 0 ? videoTexWidth : 1920)
         let targetH = max(streamHeight, videoTexHeight > 0 ? videoTexHeight : 1080)
         let minCap = max(targetW * targetH * 4, 3840 * 2160 * 4)
@@ -475,15 +675,15 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
         }
 
         guard copied > 0, info.width > 0, info.height > 0, info.frameIndex != lastCopiedFrameIndex else {
-            return
+            return false
         }
 
         let w = Int(info.width)
         let h = Int(info.height)
         let strideBytes = info.stride > 0 ? Int(info.stride) : (w * 4)
-        guard strideBytes * h <= stagingBGRA.count else { return }
+        guard strideBytes * h <= stagingBGRA.count else { return false }
 
-        if videoTexture == nil || videoTexWidth != w || videoTexHeight != h {
+        if videoTexture == nil || isNv12Frame || videoTexWidth != w || videoTexHeight != h {
             let desc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
                 width: w,
@@ -492,14 +692,12 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
             )
             desc.usage = [.shaderRead]
             videoTexture = dev.makeTexture(descriptor: desc)
-            videoTexWidth = w
-            videoTexHeight = h
-            streamWidth = w
-            streamHeight = h
-            DispatchQueue.main.async { [weak self] in
-                self?.clampVirtualCursor()
-                self?.updateVirtualCursorLayerPosition()
-            }
+            isNv12Frame = false
+            activeYTexture = nil
+            activeUvTexture = nil
+            activeYCvTex = nil
+            activeUvCvTex = nil
+            updateStreamDimensionsIfNeeded(w: w, h: h)
         }
 
         if let tex = videoTexture {
@@ -514,6 +712,22 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
             }
             lastCopiedFrameIndex = info.frameIndex
             hasValidFrame = true
+            needsRedraw = true
+            return true
+        }
+        return false
+    }
+
+    private func updateStreamDimensionsIfNeeded(w: Int, h: Int) {
+        if videoTexWidth != w || videoTexHeight != h {
+            videoTexWidth = w
+            videoTexHeight = h
+            streamWidth = w
+            streamHeight = h
+            DispatchQueue.main.async { [weak self] in
+                self?.clampVirtualCursor()
+                self?.updateVirtualCursorLayerPosition()
+            }
         }
     }
 
@@ -769,6 +983,7 @@ public final class IOSMetalStreamUIView: MTKView, MTKViewDelegate, UIGestureReco
                 height: (loc.y - cy) - anchorDy * ratio + moveDy * 0.25
             )
             clampPanOffset()
+            needsRedraw = true
             updateVirtualCursorLayerPosition()
             onZoomChanged?(zoomScale)
         case .ended, .cancelled:

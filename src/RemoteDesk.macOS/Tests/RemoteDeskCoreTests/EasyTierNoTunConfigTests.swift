@@ -30,7 +30,8 @@ final class EasyTierNoTunConfigTests: XCTestCase {
         XCTAssertTrue(toml.contains("[network_identity]\nnetwork_name = \"rd_team_net\"\nnetwork_secret = \"superSecret123\""))
         XCTAssertTrue(toml.contains("[[peer]]\nuri = \"tcp://203.0.113.10:11010\""))
         XCTAssertTrue(toml.contains("[[peer]]\nuri = \"wss://203.0.113.10:11012\""))
-        XCTAssertTrue(toml.contains("[flags]\nno_tun = true"))
+        XCTAssertTrue(toml.contains("listeners = [\"udp://0.0.0.0:0\"]"))
+        XCTAssertTrue(toml.contains("[flags]\nno_tun = true\nenable_encryption = true\nlatency_first = true"))
 
         // Verify all required TCP + UDP port_forward rules (CIDR stripped from targetVirtualIp)
         let expectedTcpPorts = [47984, 47989, 47999, 48010]
@@ -82,9 +83,11 @@ final class EasyTierNoTunConfigTests: XCTestCase {
             networkSecret: "secret_val",
             peerUrls: ["tcp://1.2.3.4:11010"],
             assignedVirtualIp: "   ",
-            targetVirtualIp: nil
+            targetVirtualIp: nil,
+            listeners: []
         )
         XCTAssertTrue(emptyIpConfig.toToml().contains("dhcp = true"))
+        XCTAssertTrue(emptyIpConfig.toToml().contains("listeners = []"))
         XCTAssertFalse(emptyIpConfig.toToml().contains("ipv4 ="))
     }
 

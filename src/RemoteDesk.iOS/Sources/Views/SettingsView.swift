@@ -28,8 +28,11 @@ public struct SettingsView: View {
                 aboutCard
             }
             .padding(.horizontal, metrics.horizontalPadding)
-            .padding(.vertical, metrics.verticalPadding)
+            .padding(.top, metrics.verticalPadding)
+            .padding(.bottom, metrics.isCompact ? 96 : metrics.verticalPadding)
         }
+        .scrollContentBackground(.hidden)
+        .background(LiquidGlassBackdrop())
         .navigationTitle("设置")
     }
 
