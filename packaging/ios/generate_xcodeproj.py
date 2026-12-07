@@ -76,7 +76,7 @@ def resolve_default_version(repo_root: Path) -> str:
     return "2.2.1"
 
 
-def build_asset_catalog_json() -> tuple[str, str]:
+def build_asset_catalog_json() -> tuple[str, str, str]:
     root_contents = json.dumps(
         {"info": {"author": "xcode", "version": 1}},
         indent=2,
@@ -96,7 +96,48 @@ def build_asset_catalog_json() -> tuple[str, str]:
         {"images": images, "info": {"author": "xcode", "version": 1}},
         indent=2,
     ) + "\n"
-    return root_contents, appicon_contents
+
+    # Adaptive LaunchBackground matching iOS systemGroupedBackground (#F2F2F7 Light / #000000 Dark)
+    # so cold launch avoids a harsh pure-white flash in Dark Mode and transitions smoothly into SwiftUI.
+    launch_bg_contents = json.dumps(
+        {
+            "colors": [
+                {
+                    "color": {
+                        "color-space": "srgb",
+                        "components": {
+                            "alpha": "1.000",
+                            "blue": "0.969",
+                            "green": "0.949",
+                            "red": "0.949",
+                        },
+                    },
+                    "idiom": "universal",
+                },
+                {
+                    "appearances": [
+                        {
+                            "appearance": "luminosity",
+                            "value": "dark",
+                        }
+                    ],
+                    "color": {
+                        "color-space": "srgb",
+                        "components": {
+                            "alpha": "1.000",
+                            "blue": "0.000",
+                            "green": "0.000",
+                            "red": "0.000",
+                        },
+                    },
+                    "idiom": "universal",
+                },
+            ],
+            "info": {"author": "xcode", "version": 1},
+        },
+        indent=2,
+    ) + "\n"
+    return root_contents, appicon_contents, launch_bg_contents
 
 
 def render_info_plist(
@@ -375,25 +416,34 @@ def generate_pbxproj(
         f"\t\t}};"
     )
 
-    # Linker flags preserving all rd_* and easytier_ffi C ABI symbols for dlopen/dlsym
-    other_ldflags = [
+    # Base system libraries shared by iphoneos and iphonesimulator.
+    # Device-only static archives (libRemoteDesk.StreamCore.a, libeasytier_ffi.a) are scoped to
+    # [sdk=iphoneos*] so iOS Simulator builds cleanly without device-slice static libs while
+    # iphoneos builds preserve all rd_* and easytier_ffi C ABI symbols for dlopen/dlsym.
+    base_ldflags_block = "\n".join(
+        f"\t\t\t\t\t{pbx_quote(flag)}," for flag in REQUIRED_SYSTEM_LIBS
+    )
+    iphoneos_ldflags = [
+        "$(inherited)",
         f"-Wl,-force_load,$(SRCROOT)/{rel_native_out}/libRemoteDesk.StreamCore.a",
         f"-Wl,-force_load,$(SRCROOT)/{rel_native_out}/libeasytier_ffi.a",
         "-Wl,-export_dynamic",
-        *REQUIRED_SYSTEM_LIBS,
     ]
-    other_ldflags_block = "\n".join(f"\t\t\t\t\t{pbx_quote(flag)}," for flag in other_ldflags)
+    iphoneos_ldflags_block = "\n".join(
+        f"\t\t\t\t\t{pbx_quote(flag)}," for flag in iphoneos_ldflags
+    )
 
     def render_target_cfg(cfg_id: str, cfg_name: str, is_release: bool) -> str:
         swift_opt = '"-O"' if is_release else '"-Onone"'
-        active_arch = "NO" if is_release else "NO"
+        active_arch = "NO" if is_release else "YES"
         debug_info = '"dwarf-with-dsym"' if is_release else "dwarf"
         extra_debug = "" if is_release else "\n\t\t\t\tENABLE_TESTABILITY = YES;"
         return (
             f"\t\t{cfg_id} /* {cfg_name} */ = {{\n"
             f"\t\t\tisa = XCBuildConfiguration;\n"
             f"\t\t\tbuildSettings = {{\n"
-            f"\t\t\t\tARCHS = arm64;\n"
+            f'\t\t\t\tARCHS = "$(ARCHS_STANDARD)";\n'
+            f'\t\t\t\t"ARCHS[sdk=iphoneos*]" = arm64;\n'
             f"\t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;\n"
             f"\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n"
             f"\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n"
@@ -417,14 +467,17 @@ def generate_pbxproj(
             f"\t\t\t\tMARKETING_VERSION = {pbx_quote(version)};\n"
             f"\t\t\t\tONLY_ACTIVE_ARCH = {active_arch};\n"
             f"\t\t\t\tOTHER_LDFLAGS = (\n"
-            f"{other_ldflags_block}\n"
+            f"{base_ldflags_block}\n"
+            f"\t\t\t\t);\n"
+            f'\t\t\t\t"OTHER_LDFLAGS[sdk=iphoneos*]" = (\n'
+            f"{iphoneos_ldflags_block}\n"
             f"\t\t\t\t);\n"
             f"\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = {pbx_quote(bundle_id)};\n"
             f"\t\t\t\tPRODUCT_NAME = {product_name};\n"
             f"\t\t\t\tSDKROOT = iphoneos;\n"
             f"\t\t\t\tSTRIP_INSTALLED_PRODUCT = NO;\n"
             f"\t\t\t\tSTRIP_STYLE = debugging;\n"
-            f"\t\t\t\tSUPPORTED_PLATFORMS = iphoneos;\n"
+            f'\t\t\t\tSUPPORTED_PLATFORMS = "iphoneos iphonesimulator";\n'
             f"\t\t\t\tSWIFT_OPTIMIZATION_LEVEL = {swift_opt};\n"
             f"\t\t\t\tSWIFT_VERSION = 5.0;\n"
             f'\t\t\t\tTARGETED_DEVICE_FAMILY = "1,2";\n'
@@ -450,7 +503,7 @@ def generate_pbxproj(
             f"\t\t\t\tENABLE_BITCODE = NO;{extra}\n"
             f"\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 16.0;\n"
             f"\t\t\t\tSDKROOT = iphoneos;\n"
-            f"\t\t\t\tSUPPORTED_PLATFORMS = iphoneos;\n"
+            f'\t\t\t\tSUPPORTED_PLATFORMS = "iphoneos iphonesimulator";\n'
             f"\t\t\t\tSWIFT_OPTIMIZATION_LEVEL = {pbx_quote(opt)};\n"
             f"\t\t\t\tSWIFT_VERSION = 5.0;\n"
             f'\t\t\t\tTARGETED_DEVICE_FAMILY = "1,2";\n'
@@ -719,6 +772,7 @@ def validate_pbxproj(text: str, known_ids: set[str]) -> None:
     required_tokens = [
         "IPHONEOS_DEPLOYMENT_TARGET = 16.0;",
         'TARGETED_DEVICE_FAMILY = "1,2";',
+        'SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";',
         "CODE_SIGNING_ALLOWED = NO;",
         "CODE_SIGNING_REQUIRED = NO;",
         "ENABLE_BITCODE = NO;",
@@ -808,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
         build_number=build_number,
     )
     xcscheme_text = render_xcscheme(target_id)
-    root_assets_json, appicon_json = build_asset_catalog_json()
+    root_assets_json, appicon_json, launch_bg_json = build_asset_catalog_json()
 
     if args.dry_run:
         print(
@@ -824,6 +878,7 @@ def main(argv: list[str] | None = None) -> int:
     write_lf(output_dir / "Info.plist", rendered_plist)
     write_lf(assets_dir / "Contents.json", root_assets_json)
     write_lf(assets_dir / "AppIcon.appiconset" / "Contents.json", appicon_json)
+    write_lf(assets_dir / "LaunchBackground.colorset" / "Contents.json", launch_bg_json)
 
     xcodeproj_dir = output_dir / "RemoteDeskIOS.xcodeproj"
     write_lf(xcodeproj_dir / "project.pbxproj", pbxproj_text)

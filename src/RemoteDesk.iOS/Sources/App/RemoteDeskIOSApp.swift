@@ -12,6 +12,9 @@ public struct RemoteDeskIOSApp: App {
         WindowGroup {
             MainTabView()
                 .environmentObject(vm)
+                .task {
+                    await vm.handleInitialSceneReady()
+                }
                 .fullScreenCover(item: $vm.activeSessionLaunch) { launch in
                     RemoteSessionView(
                         launch: launch,
@@ -31,11 +34,18 @@ public struct RemoteDeskIOSApp: App {
                 }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                IOSAudioSessionConfigurator.configureLowLatencyPlayback()
-                Task {
-                    await vm.refreshAllRuntimeState(includeCloudSync: true)
+            switch phase {
+            case .active:
+                if OrientationManager.shared.isSessionActive {
+                    IOSAudioSessionConfigurator.configureLowLatencyPlayback()
                 }
+                vm.handleSceneDidBecomeActive()
+            case .background:
+                vm.handleSceneDidEnterBackground()
+            case .inactive:
+                break
+            @unknown default:
+                break
             }
         }
     }

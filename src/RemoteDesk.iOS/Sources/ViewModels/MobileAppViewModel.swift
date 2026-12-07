@@ -140,8 +140,9 @@ public final class MobileAppViewModel: ObservableObject {
     private var cachedIdentity: GameStreamIdentity?
 
     // MARK: - Navigation & Theme
-    @Published public var themeMode: AppThemeMode = .light {
+    @Published public var themeMode: AppThemeMode = .system {
         didSet {
+            guard !isBootstrappingInitialState else { return }
             UserDefaults.standard.set(themeMode.rawValue, forKey: Self.themeModeDefaultsKey)
             settings.useDarkTheme = (themeMode == .dark)
             MobileThemeApplier.apply(themeMode)
@@ -160,21 +161,25 @@ public final class MobileAppViewModel: ObservableObject {
 
     @Published public var defaultTouchMode: IOSTouchMode = .directTouch {
         didSet {
+            guard !isBootstrappingInitialState else { return }
             UserDefaults.standard.set(defaultTouchMode.rawValue, forKey: Self.touchModeDefaultsKey)
         }
     }
     @Published public var hudVisibleByDefault: Bool = false {
         didSet {
+            guard !isBootstrappingInitialState else { return }
             UserDefaults.standard.set(hudVisibleByDefault, forKey: Self.hudVisibleDefaultsKey)
         }
     }
     @Published public var preferLandscapeSession: Bool = true {
         didSet {
+            guard !isBootstrappingInitialState else { return }
             UserDefaults.standard.set(preferLandscapeSession, forKey: Self.preferLandscapeDefaultsKey)
         }
     }
     @Published public var trackpadSensitivity: Double = 1.25 {
         didSet {
+            guard !isBootstrappingInitialState else { return }
             UserDefaults.standard.set(trackpadSensitivity, forKey: Self.trackpadSensDefaultsKey)
         }
     }
@@ -237,6 +242,11 @@ public final class MobileAppViewModel: ObservableObject {
     private var activeTunnelSunshinePort: Int = 47989
     private var activeTunnelAgentPort: Int = AgentIpcConstants.defaultAgentPort
     private var heartbeatTimer: Timer?
+    private var isBootstrappingInitialState: Bool = false
+    private var hasCompletedInitialSceneBoot: Bool = false
+    private var isStartingEasyTier: Bool = false
+    private var runtimeRefreshTask: Task<Void, Never>?
+    private var lastRuntimeRefreshStartedAt: Date = .distantPast
 
     public init() {
         self.autoPairOrchestrator = AutoPairOrchestrator(peerClient: peerClient)
@@ -245,6 +255,7 @@ public final class MobileAppViewModel: ObservableObject {
 
     deinit {
         heartbeatTimer?.invalidate()
+        runtimeRefreshTask?.cancel()
     }
 
     // MARK: - Computed Properties
@@ -332,6 +343,9 @@ public final class MobileAppViewModel: ObservableObject {
     // MARK: - Startup & Lifecycle
 
     private func loadInitialState() {
+        isBootstrappingInitialState = true
+        defer { isBootstrappingInitialState = false }
+
         do {
             settings = try settingsStore.load()
         } catch {
@@ -348,9 +362,8 @@ public final class MobileAppViewModel: ObservableObject {
            let savedMode = AppThemeMode(rawValue: savedRaw) {
             themeMode = savedMode
         } else {
-            themeMode = settings.useDarkTheme ? .dark : .light
+            themeMode = settings.useDarkTheme ? .dark : .system
         }
-        MobileThemeApplier.apply(themeMode)
 
         if let touchRaw = UserDefaults.standard.string(forKey: Self.touchModeDefaultsKey),
            let touch = IOSTouchMode(rawValue: touchRaw) {
@@ -376,38 +389,96 @@ public final class MobileAppViewModel: ObservableObject {
             showResetTlsTrustButton = (acct.serverCertThumbprint?.isEmpty == false)
         }
         syncManualEasyTierFieldsFromSettings()
-
-        refreshLocalSystemInfo()
-        refreshCapabilities()
         rebuildUnifiedDevices()
+
+        // Intentionally do NOT invoke network probes, ProcessInfo.hostName, dlopen/dlsym,
+        // VideoToolbox, or EasyTier FFI during init() so SwiftUI renders frame 1 immediately.
+        // Runtime startup runs asynchronously after MainTabView mounts and scenePhase == .active.
+    }
+
+    /// Called from `RemoteDeskIOSApp`'s `.task` after the root `MainTabView` is mounted.
+    /// Waits for first-frame presentation before starting any local-network / EasyTier / cloud tasks
+    /// so iOS never freezes on a white launch screen or stalls Local Network permission alerts.
+    public func handleInitialSceneReady() async {
+        MobileThemeApplier.apply(themeMode)
+        await Task.yield()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        guard !Task.isCancelled else { return }
+
+        hasCompletedInitialSceneBoot = true
+        if UIApplication.shared.applicationState == .active {
+            startBackgroundLoop()
+        }
+    }
+
+    public func handleSceneDidBecomeActive() {
+        MobileThemeApplier.apply(themeMode)
+        guard hasCompletedInitialSceneBoot else { return }
         startBackgroundLoop()
+    }
+
+    public func handleSceneDidEnterBackground() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+        runtimeRefreshTask?.cancel()
+        runtimeRefreshTask = nil
     }
 
     public func startBackgroundLoop() {
         heartbeatTimer?.invalidate()
-        Task { [weak self] in
-            await self?.refreshAllRuntimeState(includeCloudSync: true)
-        }
+        scheduleRuntimeRefresh(includeCloudSync: true, minInterval: 2.0)
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refreshAllRuntimeState(includeCloudSync: true)
+                guard let self, UIApplication.shared.applicationState == .active else { return }
+                self.scheduleRuntimeRefresh(includeCloudSync: true, minInterval: 0)
             }
         }
     }
 
+    private func scheduleRuntimeRefresh(includeCloudSync: Bool, minInterval: TimeInterval) {
+        if runtimeRefreshTask != nil {
+            return
+        }
+        let now = Date()
+        if minInterval > 0 && now.timeIntervalSince(lastRuntimeRefreshStartedAt) < minInterval {
+            return
+        }
+        lastRuntimeRefreshStartedAt = now
+        runtimeRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.runtimeRefreshTask = nil }
+            await self.refreshAllRuntimeState(includeCloudSync: includeCloudSync)
+        }
+    }
+
     public func refreshAllRuntimeState(includeCloudSync: Bool) async {
-        refreshLocalSystemInfo()
-        refreshCapabilities()
+        await refreshLocalSystemInfoAsync()
+        await refreshCapabilitiesAsync()
+        guard !Task.isCancelled else { return }
+
         if includeCloudSync && isLoggedIn {
             await performCloudCheckin(silent: true)
         }
-        await ensureEasyTierStartedIfConfigured()
-        await refreshEasyTierStatus()
+        guard !Task.isCancelled else { return }
+
+        if UIApplication.shared.applicationState == .active {
+            await ensureEasyTierStartedIfConfigured()
+            await refreshEasyTierStatus()
+        }
         rebuildUnifiedDevices()
     }
 
     public func refreshLocalSystemInfo() {
-        localNetworkInfo = HostNetworkInfoProvider.getLocalNetworkInfo()
+        localNetworkInfo = IOSLocalNetworkProbe.collectLocalNetworkInfo(hostName: UIDevice.current.name)
+    }
+
+    public func refreshLocalSystemInfoAsync() async {
+        let hostName = UIDevice.current.name
+        let info = await Task.detached(priority: .utility) {
+            IOSLocalNetworkProbe.collectLocalNetworkInfo(hostName: hostName)
+        }.value
+        guard !Task.isCancelled else { return }
+        localNetworkInfo = info
     }
 
     public func refreshCapabilities() {
@@ -418,6 +489,24 @@ public final class MobileAppViewModel: ObservableObject {
         let summary = StreamViewportMapper.formatCapabilitySummary(mask)
         codecCapabilityHint = scAvail ? "\(summary) · VideoToolbox" : "\(summary)（等待原生库就绪）"
         easyTierAvailable = easyTierBridge.isAvailable
+    }
+
+    public func refreshCapabilitiesAsync() async {
+        let bridge = easyTierBridge
+        let result = await Task.detached(priority: .utility) { () -> (Bool, UInt32, Bool) in
+            let scAvail = StreamCoreBridge.shared.isAvailable()
+            let mask = StreamCoreBridge.shared.querySupportedCodecs()
+            let etAvail = bridge.isAvailable
+            return (scAvail, mask, etAvail)
+        }.value
+        guard !Task.isCancelled else { return }
+
+        let (scAvail, mask, etAvail) = result
+        streamCoreAvailable = scAvail
+        supportedCodecMask = mask
+        let summary = StreamViewportMapper.formatCapabilitySummary(mask)
+        codecCapabilityHint = scAvail ? "\(summary) · VideoToolbox" : "\(summary)（等待原生库就绪）"
+        easyTierAvailable = etAvail
     }
 
     // MARK: - Banner Helpers
@@ -1343,15 +1432,22 @@ public final class MobileAppViewModel: ObservableObject {
     // MARK: - EasyTier No-Tun Control
 
     private func ensureEasyTierStartedIfConfigured() async {
-        guard easyTierBridge.isAvailable, !easyTierRunning else { return }
+        guard !easyTierRunning, !isStartingEasyTier else { return }
         guard let et = settings.easyTier, et.enabled, !et.networkName.isEmpty, !et.networkSecret.isEmpty else {
             return
         }
+        let bridge = easyTierBridge
+        let available = await Task.detached(priority: .utility) { bridge.isAvailable }.value
+        guard available else { return }
         await startEasyTier(silent: true)
     }
 
     public func startEasyTier(silent: Bool = false) async {
-        guard easyTierBridge.isAvailable else {
+        guard !isStartingEasyTier else { return }
+        let bridge = easyTierBridge
+        let available = await Task.detached(priority: .utility) { bridge.isAvailable }.value
+        easyTierAvailable = available
+        guard available else {
             easyTierDetailMessage = "未链接 libeasytier_ffi.a（等待原生库构建）"
             if !silent { showBanner("当前构建未包含 EasyTier FFI 原生库，请使用局域网直连或重新打包。", tone: .warning) }
             return
@@ -1361,6 +1457,9 @@ public final class MobileAppViewModel: ObservableObject {
             return
         }
 
+        isStartingEasyTier = true
+        defer { isStartingEasyTier = false }
+
         do {
             let targetIp = activeTunnelTargetIp ?? remoteSyncedDevices.first(where: { $0.isOnline && !$0.virtualIpv4.isEmpty })?.virtualIpv4
             let noTunCfg = try buildNoTunConfig(
@@ -1369,7 +1468,11 @@ public final class MobileAppViewModel: ObservableObject {
                 sunshinePort: activeTunnelSunshinePort,
                 agentPort: activeTunnelAgentPort
             )
-            try easyTierBridge.start(config: noTunCfg)
+            // Offload Rust FFI startup (Tokio runtime + UDP sockets) off @MainActor so the UI
+            // remains responsive and iOS can present Local Network permission prompts cleanly.
+            try await Task.detached(priority: .utility) {
+                try bridge.start(config: noTunCfg)
+            }.value
             easyTierRunning = true
             easyTierDetailMessage = "EasyTier no-tun 隧道运行中（无需 VPN 权限）"
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -1385,7 +1488,10 @@ public final class MobileAppViewModel: ObservableObject {
     }
 
     public func stopEasyTier(silent: Bool = false) async {
-        try? easyTierBridge.stop()
+        let bridge = easyTierBridge
+        await Task.detached(priority: .utility) {
+            try? bridge.stop()
+        }.value
         easyTierRunning = false
         activeTunnelTargetIp = nil
         easyTierPeerRows = []
@@ -1419,14 +1525,22 @@ public final class MobileAppViewModel: ObservableObject {
     }
 
     public func refreshEasyTierStatus() async {
-        easyTierAvailable = easyTierBridge.isAvailable
-        guard easyTierBridge.isAvailable else {
+        let bridge = easyTierBridge
+        let snapshot = await Task.detached(priority: .utility) { () -> (Bool, Bool, [EasyTierNetworkInstanceInfo]) in
+            let available = bridge.isAvailable
+            guard available else { return (false, false, []) }
+            let infos = (try? bridge.collectNetworkInfos()) ?? []
+            return (true, bridge.isRunning, infos)
+        }.value
+
+        let (available, bridgeRunning, infos) = snapshot
+        easyTierAvailable = available
+        guard available else {
             easyTierDetailMessage = "未链接 EasyTier FFI 原生库"
             return
         }
-        let infos = (try? easyTierBridge.collectNetworkInfos()) ?? []
         let primary = infos.first
-        let running = easyTierBridge.isRunning || (primary?.running ?? false)
+        let running = bridgeRunning || (primary?.running ?? false)
         easyTierRunning = running
         if let v4 = infos.compactMap(\.localVirtualIpv4).first(where: { !$0.isEmpty }) {
             easyTierVirtualIpv4 = v4
@@ -1448,7 +1562,9 @@ public final class MobileAppViewModel: ObservableObject {
         sunshinePort: Int,
         agentPort: Int
     ) async -> Bool {
-        guard easyTierBridge.isAvailable,
+        let bridge = easyTierBridge
+        let available = await Task.detached(priority: .utility) { bridge.isAvailable }.value
+        guard available,
               let config = settings.easyTier,
               !config.networkName.isEmpty,
               !config.networkSecret.isEmpty else {
@@ -1463,14 +1579,18 @@ public final class MobileAppViewModel: ObservableObject {
         if needsReconfigure {
             do {
                 if let mesh = settings.account?.meshConfig {
-                    try easyTierBridge.reconfigure(
-                        forTargetVirtualIp: targetVirtualIp,
-                        sunshinePort: sunshinePort,
-                        agentPort: agentPort,
-                        meshConfig: mesh,
-                        assignedVirtualIp: settings.account?.assignedVirtualIpv4,
-                        hostname: localDisplayName
-                    )
+                    let assignedIp = settings.account?.assignedVirtualIpv4
+                    let displayName = localDisplayName
+                    try await Task.detached(priority: .utility) {
+                        try bridge.reconfigure(
+                            forTargetVirtualIp: targetVirtualIp,
+                            sunshinePort: sunshinePort,
+                            agentPort: agentPort,
+                            meshConfig: mesh,
+                            assignedVirtualIp: assignedIp,
+                            hostname: displayName
+                        )
+                    }.value
                 } else {
                     let noTunCfg = try buildNoTunConfig(
                         from: config,
@@ -1478,7 +1598,9 @@ public final class MobileAppViewModel: ObservableObject {
                         sunshinePort: sunshinePort,
                         agentPort: agentPort
                     )
-                    try easyTierBridge.start(config: noTunCfg)
+                    try await Task.detached(priority: .utility) {
+                        try bridge.start(config: noTunCfg)
+                    }.value
                 }
                 activeTunnelTargetIp = targetVirtualIp
                 activeTunnelSunshinePort = sunshinePort
@@ -1491,7 +1613,9 @@ public final class MobileAppViewModel: ObservableObject {
 
         // Allow brief time for local port_forward listener + peer route handshake
         for _ in 0..<8 {
-            let infos = (try? easyTierBridge.collectNetworkInfos()) ?? []
+            let infos = await Task.detached(priority: .utility) {
+                (try? bridge.collectNetworkInfos()) ?? []
+            }.value
             let peers = infos.flatMap(\.peers)
             let hasPeer = peers.contains {
                 !$0.isSelf && $0.virtualIpv4.caseInsensitiveCompare(targetVirtualIp) == .orderedSame

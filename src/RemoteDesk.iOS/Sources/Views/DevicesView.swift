@@ -16,7 +16,6 @@ public struct DevicesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: metrics.cardSpacing) {
                 headerStatusCard
-                searchBar
 
                 if vm.filteredDevices.isEmpty {
                     emptyStateCard
@@ -26,16 +25,17 @@ public struct DevicesView: View {
             }
             .padding(.horizontal, metrics.horizontalPadding)
             .padding(.top, metrics.verticalPadding)
-            .padding(.bottom, metrics.isCompact ? 96 : metrics.verticalPadding)
+            .padding(.bottom, 24)
         }
-        .scrollContentBackground(.hidden)
-        .background(LiquidGlassBackdrop())
+        .background(palette.groupedBackground.ignoresSafeArea())
         .refreshable {
             await vm.refreshAllRuntimeState(includeCloudSync: true)
         }
+        .searchable(text: $vm.deviceSearchText, prompt: "搜索设备名称、IP 或系统…")
         .navigationTitle("我的设备")
+        .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 if vm.isLoggedIn {
                     Button {
                         Task { await vm.syncNow() }
@@ -47,6 +47,7 @@ public struct DevicesView: View {
                         }
                     }
                     .disabled(vm.isSyncingDevices)
+                    .accessibilityLabel("同步设备")
                 }
 
                 Button {
@@ -54,6 +55,7 @@ public struct DevicesView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
+                .accessibilityLabel("添加主机")
             }
         }
         .sheet(isPresented: $vm.isPresentingDeviceSheet) {
@@ -100,57 +102,39 @@ public struct DevicesView: View {
         }
     }
 
-    // MARK: - Header Status Card
+    // MARK: - Local Controller Summary Card (Content Layer)
 
     private var headerStatusCard: some View {
         HStack(spacing: 12) {
+            RDIconWell(
+                systemName: metrics.isCompact ? "iphone" : "ipad",
+                tint: palette.accent,
+                size: 42
+            )
+
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(vm.localDisplayName)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(palette.ink)
+                        .lineLimit(1)
                     RDStatusBadge("主控端", tone: .accent)
                     if vm.easyTierRunning {
                         RDStatusBadge("no-tun", tone: .ready)
                     }
                 }
+                let streamSpec = "\(String(vm.activeStreamOptions.width))×\(String(vm.activeStreamOptions.height)) @ \(vm.activeStreamOptions.fps)fps"
                 Text(vm.isLoggedIn
-                     ? "在线 \(vm.onlineRemoteDeviceCount) 台 · 共 \(vm.unifiedDevices.count) 台设备 · \(vm.activeStreamOptions.width)×\(vm.activeStreamOptions.height) @ \(vm.activeStreamOptions.fps)fps"
-                     : "支持局域网直连或登录账号跨网组网 · \(vm.activeStreamOptions.width)×\(vm.activeStreamOptions.height) @ \(vm.activeStreamOptions.fps)fps")
-                    .font(.system(size: 12))
+                     ? "在线 \(vm.onlineRemoteDeviceCount) 台 · 共 \(vm.unifiedDevices.count) 台设备 · \(streamSpec)"
+                     : "局域网直连或云同步跨网组网 · \(streamSpec)")
+                    .font(.caption)
                     .foregroundStyle(palette.muted)
                     .lineLimit(2)
             }
-            Spacer()
-        }
-        .rdCard(padding: metrics.cardPadding)
-    }
 
-    // MARK: - Search Bar
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14))
-                .foregroundStyle(palette.muted)
-            TextField("搜索设备名称、IP 或系统…", text: $vm.deviceSearchText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .foregroundStyle(palette.ink)
-                .autocorrectionDisabled()
-            if !vm.deviceSearchText.isEmpty {
-                Button {
-                    vm.deviceSearchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(palette.muted)
-                }
-                .buttonStyle(.plain)
-            }
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .liquidGlassCapsule()
+        .rdContentCard(padding: metrics.cardPadding)
     }
 
     // MARK: - Device Grid
@@ -167,19 +151,38 @@ public struct DevicesView: View {
         }
     }
 
+    private func symbolForDevice(_ item: UnifiedDeviceItem) -> String {
+        guard let os = item.osBadge?.lowercased() else { return "desktopcomputer" }
+        if os.contains("mac") { return "laptopcomputer" }
+        if os.contains("win") { return "pc" }
+        if os.contains("linux") { return "terminal" }
+        return "desktopcomputer"
+    }
+
     @ViewBuilder
     private func deviceCard(_ item: UnifiedDeviceItem) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                Circle()
-                    .fill(item.isOnline ? palette.ready : palette.muted.opacity(0.45))
-                    .frame(width: 10, height: 10)
-                    .padding(.top, 5)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack(alignment: .bottomTrailing) {
+                    RDIconWell(
+                        systemName: symbolForDevice(item),
+                        tint: item.isOnline ? palette.accent : palette.muted,
+                        size: 42
+                    )
+                    Circle()
+                        .fill(item.isOnline ? palette.ready : palette.muted.opacity(0.45))
+                        .frame(width: 11, height: 11)
+                        .overlay(
+                            Circle()
+                                .stroke(palette.cardBackground, lineWidth: 2)
+                        )
+                        .offset(x: 2, y: 2)
+                }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(item.displayName)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.headline)
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
 
@@ -189,19 +192,19 @@ public struct DevicesView: View {
 
                         if item.securityPinRequired {
                             Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 12))
+                                .font(.caption)
                                 .foregroundStyle(palette.warning)
                         }
                     }
 
                     Text(item.targetSubtitle)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.caption.monospaced())
                         .foregroundStyle(palette.muted)
                         .lineLimit(2)
 
                     if let busy = item.busyDetail {
                         Text(busy)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(palette.warning)
                     }
                 }
@@ -211,134 +214,118 @@ public struct DevicesView: View {
                 RDStatusBadge(item.linkBadgeText, tone: item.linkBadgeTone)
             }
 
-            Divider().overlay(palette.line)
+            Divider()
 
-            HStack(spacing: 8) {
-                Button {
-                    Task { await vm.connectDevice(item) }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 11))
-                        Text("连接")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(RDPrimaryButtonStyle(horizontalPadding: 14, verticalPadding: 9))
-                .disabled(vm.isConnectingOrPairing || item.isBusy)
-
-                Button {
-                    Task { await vm.pairDevice(item) }
-                } label: {
-                    Label("配对", systemImage: "link.badge.plus")
-                }
-                .buttonStyle(RDQuietButtonStyle(horizontalPadding: 12, verticalPadding: 9))
-                .disabled(vm.isConnectingOrPairing)
-
-                Menu {
+            RDGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
                     Button {
-                        vm.beginRenameDevice(item)
+                        Task { await vm.connectDevice(item) }
                     } label: {
-                        Label("重命名", systemImage: "pencil")
+                        Label("连接", systemImage: "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
                     }
+                    .rdGlassProminentButton(tint: palette.accent)
+                    .controlSize(.regular)
+                    .disabled(vm.isConnectingOrPairing || item.isBusy)
 
-                    if !item.isCloudSynced {
+                    Button {
+                        Task { await vm.pairDevice(item) }
+                    } label: {
+                        Label("配对", systemImage: "link.badge.plus")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .rdGlassButton()
+                    .controlSize(.regular)
+                    .disabled(vm.isConnectingOrPairing)
+
+                    Menu {
                         Button {
-                            vm.presentEditDeviceSheet(item)
+                            vm.beginRenameDevice(item)
                         } label: {
-                            Label("编辑主机地址", systemImage: "slider.horizontal.3")
+                            Label("重命名", systemImage: "pencil")
                         }
-                    }
 
-                    Divider()
-
-                    Button(role: .destructive) {
-                        vm.pendingDeleteDevice = item
-                    } label: {
-                        Label("移除设备", systemImage: "trash")
-                    }
-                } label: {
-                    let shape = Capsule(style: .continuous)
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                        .frame(width: 34, height: 34)
-                        .background {
-                            ZStack {
-                                shape.fill(.ultraThinMaterial)
-                                shape.fill(Color.white.opacity(palette.isDark ? 0.07 : 0.38))
-                                shape.fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(palette.isDark ? 0.10 : 0.42), Color.clear],
-                                        startPoint: .top,
-                                        endPoint: .center
-                                    )
-                                )
+                        if !item.isCloudSynced {
+                            Button {
+                                vm.presentEditDeviceSheet(item)
+                            } label: {
+                                Label("编辑主机地址", systemImage: "slider.horizontal.3")
                             }
                         }
-                        .overlay(
-                            shape.strokeBorder(
-                                LinearGradient(
-                                    colors: [palette.glassRimTop, palette.glassRimBottom],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.9
-                            )
-                        )
-                        .shadow(
-                            color: Color.black.opacity(palette.isDark ? 0.16 : 0.04),
-                            radius: 5,
-                            x: 0,
-                            y: 2
-                        )
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            vm.pendingDeleteDevice = item
+                        } label: {
+                            Label("移除设备", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 36, height: 36)
+                            .rdLiquidGlass(in: Circle(), interactive: true)
+                    }
+                    .accessibilityLabel("更多操作")
                 }
             }
         }
-        .rdCard(padding: metrics.cardPadding)
+        .rdContentCard(padding: metrics.cardPadding)
     }
 
     // MARK: - Empty State
 
     private var emptyStateCard: some View {
         VStack(spacing: 14) {
-            Image(systemName: "macwindow.on.rectangle")
+            Image(systemName: vm.unifiedDevices.isEmpty ? "macwindow.on.rectangle" : "magnifyingglass")
                 .font(.system(size: 40, weight: .light))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(palette.accent)
 
             Text(vm.unifiedDevices.isEmpty ? "暂无远程设备" : "未找到匹配的设备")
-                .font(.system(size: 18, weight: .bold))
+                .font(.title3.weight(.semibold))
                 .foregroundStyle(palette.ink)
 
             Text(vm.unifiedDevices.isEmpty
                  ? "您可以手动添加局域网主机，或前往「网络与账号」登录云同步账号以自动发现所有在线设备并支持零 PIN 静默配对。"
                  : "未找到包含「\(vm.deviceSearchText)」的设备。")
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(palette.muted)
                 .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
 
             if vm.unifiedDevices.isEmpty {
-                HStack(spacing: 10) {
-                    Button {
-                        vm.presentAddDeviceSheet()
-                    } label: {
-                        Label("添加局域网主机", systemImage: "plus")
-                    }
-                    .buttonStyle(RDPrimaryButtonStyle())
-
-                    if !vm.isLoggedIn {
-                        Button("登录云同步") {
-                            onSwitchToNetworkTab?()
+                RDGlassContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button {
+                            vm.presentAddDeviceSheet()
+                        } label: {
+                            Label("添加局域网主机", systemImage: "plus")
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(RDQuietButtonStyle())
+                        .rdGlassProminentButton(tint: palette.accent)
+                        .controlSize(.regular)
+
+                        if !vm.isLoggedIn {
+                            Button("登录云同步") {
+                                onSwitchToNetworkTab?()
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .rdGlassButton()
+                            .controlSize(.regular)
+                        }
                     }
                 }
                 .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .rdCard(padding: metrics.cardPadding)
+        .padding(.vertical, 32)
+        .rdContentCard(padding: metrics.cardPadding)
     }
 }
 
@@ -358,36 +345,28 @@ private struct ManualHostEditorSheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    fieldBlock("电脑名称") {
-                        TextField("例如：家里的台式机", text: $name)
-                            .textFieldStyle(RDTextFieldStyle())
-                    }
+            Form {
+                Section("主机信息") {
+                    TextField("电脑名称（例如：家里的台式机）", text: $name)
+                    TextField("主机 IP 或域名（例如：192.168.1.100）", text: $hostAddress)
+                        .keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
 
-                    fieldBlock("主机 IP 或域名") {
-                        TextField("例如：192.168.1.100 或 10.126.126.2", text: $hostAddress)
-                            .textFieldStyle(RDTextFieldStyle())
-                            .keyboardType(.asciiCapable)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
+                Section("串流配置") {
+                    TextField("串流应用名称（默认 Desktop）", text: $streamAppName)
+                        .autocorrectionDisabled()
+                }
 
-                    fieldBlock("串流应用名称（默认 Desktop）") {
-                        TextField("Desktop", text: $streamAppName)
-                            .textFieldStyle(RDTextFieldStyle())
-                            .autocorrectionDisabled()
-                    }
-
-                    if let errorMessage {
+                if let errorMessage {
+                    Section {
                         Text(errorMessage)
-                            .font(.system(size: 13))
+                            .font(.footnote)
                             .foregroundStyle(palette.danger)
                     }
                 }
-                .padding(20)
             }
-            .background(LiquidGlassBackdrop())
             .navigationTitle(editingDevice == nil ? "添加主机" : "编辑主机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -415,16 +394,6 @@ private struct ManualHostEditorSheet: View {
         }
         .presentationDetents([.medium])
     }
-
-    @ViewBuilder
-    private func fieldBlock<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(palette.muted)
-            content()
-        }
-    }
 }
 
 // MARK: - Security PIN Sheet
@@ -438,34 +407,32 @@ private struct SecurityPinPromptSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("目标设备「\(device.displayName)」已启用独立安全密码")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(palette.ink)
-
-                Text(vm.securityPinPromptHint)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.muted)
-
-                SecureField("请输入独立安全密码", text: $vm.connectSecurityPinInput)
-                    .textFieldStyle(RDTextFieldStyle())
-                    .onSubmit {
-                        submit()
-                    }
-
-                Button {
-                    submit()
-                } label: {
-                    Text("验证并连接")
-                        .frame(maxWidth: .infinity)
+            Form {
+                Section {
+                    SecureField("请输入独立安全密码", text: $vm.connectSecurityPinInput)
+                        .onSubmit {
+                            submit()
+                        }
+                } header: {
+                    Text("目标设备「\(device.displayName)」已启用独立安全密码")
+                } footer: {
+                    Text(vm.securityPinPromptHint)
                 }
-                .buttonStyle(RDPrimaryButtonStyle(verticalPadding: 12))
-                .disabled(vm.connectSecurityPinInput.isEmpty || vm.isConnectingOrPairing)
 
-                Spacer()
+                Section {
+                    Button {
+                        submit()
+                    } label: {
+                        Text("验证并连接")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .rdGlassProminentButton(tint: palette.accent)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .disabled(vm.connectSecurityPinInput.isEmpty || vm.isConnectingOrPairing)
+                }
             }
-            .padding(20)
-            .background(LiquidGlassBackdrop())
             .navigationTitle("安全密码验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -478,7 +445,7 @@ private struct SecurityPinPromptSheet: View {
                 }
             }
         }
-        .presentationDetents([.height(290)])
+        .presentationDetents([.height(310)])
     }
 
     private func submit() {
@@ -504,60 +471,32 @@ private struct ManualPinPairingSheet: View {
                     .tint(palette.accent)
 
                 Text("请在目标主机输入配对 PIN 码")
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.headline)
                     .foregroundStyle(palette.ink)
 
                 if let pin = vm.manualPairPin {
-                    let pinShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
                     Text(pin)
                         .font(.system(size: 40, weight: .bold, design: .monospaced))
-                        .foregroundStyle(palette.isDark ? Color(hex: 0x5AC8FA) : palette.accent)
-                        .padding(.horizontal, 26)
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 28)
                         .padding(.vertical, 14)
-                        .background {
-                            ZStack {
-                                pinShape.fill(.ultraThinMaterial)
-                                pinShape.fill(palette.accent.opacity(palette.isDark ? 0.18 : 0.10))
-                                pinShape.fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(palette.isDark ? 0.14 : 0.48), Color.clear],
-                                        startPoint: .top,
-                                        endPoint: .center
-                                    )
-                                )
-                            }
-                        }
-                        .overlay(
-                            pinShape.strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        palette.isDark ? Color.white.opacity(0.38) : Color.white.opacity(0.85),
-                                        palette.accent.opacity(palette.isDark ? 0.25 : 0.18)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.9
-                            )
-                        )
-                        .shadow(
-                            color: Color.black.opacity(palette.isDark ? 0.22 : 0.05),
-                            radius: 6,
-                            x: 0,
-                            y: 2
+                        .rdLiquidGlass(
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                            tint: palette.accent.opacity(0.18)
                         )
                 }
 
                 Text("请在「\(vm.manualPairDeviceName ?? "远程电脑")」的 RemoteDesk「本机被控」或 Sunshine WebUI 中输入上述 4 位数字。")
-                    .font(.system(size: 13))
+                    .font(.footnote)
                     .foregroundStyle(palette.muted)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 16)
 
                 Spacer()
             }
             .padding(24)
-            .background(LiquidGlassBackdrop())
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(palette.groupedBackground.ignoresSafeArea())
             .navigationTitle("手动 PIN 配对")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -585,24 +524,20 @@ private struct RenameDeviceSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("为「\(item.displayName)」设置新的显示名称（1~40 字符）")
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.muted)
-
-                TextField("输入新的设备名称", text: $vm.renameDeviceInput)
-                    .textFieldStyle(RDTextFieldStyle())
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(palette.danger)
+            Form {
+                Section {
+                    TextField("输入新的设备名称", text: $vm.renameDeviceInput)
+                } header: {
+                    Text("设备名称")
+                } footer: {
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .foregroundStyle(palette.danger)
+                    } else {
+                        Text("为「\(item.displayName)」设置新的显示名称（1~40 字符）")
+                    }
                 }
-
-                Spacer()
             }
-            .padding(20)
-            .background(LiquidGlassBackdrop())
             .navigationTitle("重命名设备")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -626,6 +561,6 @@ private struct RenameDeviceSheet: View {
                 }
             }
         }
-        .presentationDetents([.height(240)])
+        .presentationDetents([.height(250)])
     }
 }
