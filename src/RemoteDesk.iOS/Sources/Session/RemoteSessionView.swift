@@ -953,6 +953,7 @@ public struct RemoteSessionView: View {
     private let preferLandscapeOnStart: Bool
 
     // Dynamic Capsule floating pill state
+    @Namespace private var sessionGlassNamespace
     @State private var isCapsuleExpanded: Bool = false
     @State private var isCapsuleDimmed: Bool = false
     @State private var capsuleNormalizedPos: CGPoint = CGPoint(x: 0.5, y: 0.08)
@@ -1050,16 +1051,11 @@ public struct RemoteSessionView: View {
                     VStack {
                         Spacer()
                         Text(toast)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color(hex: 0xF5F5F7))
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white)
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(.ultraThinMaterial)
-                                    .overlay(Capsule(style: .continuous).fill(Color(hex: 0x0D1119).opacity(0.48)))
-                            )
-                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
+                            .padding(.vertical, 9)
+                            .rdLiquidGlass(in: Capsule(style: .continuous))
                             .padding(.bottom, (controller.isHotkeyStripVisible ? 68 : 20) + geo.safeAreaInsets.bottom)
                     }
                     .allowsHitTesting(false)
@@ -1128,60 +1124,64 @@ public struct RemoteSessionView: View {
         let baseX = min(max(capsuleNormalizedPos.x * size.width, safeMarginX), max(safeMarginX, size.width - safeMarginX))
         let baseY = min(max(capsuleNormalizedPos.y * size.height, safeTop), safeBottom)
 
-        if isCapsuleExpanded {
-            let sideMargin = max(max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing), 12)
-            let dockMaxWidth = min(560.0, max(280.0, size.width - sideMargin * 2))
+        RDGlassContainer(spacing: 12) {
+            if isCapsuleExpanded {
+                let sideMargin = max(max(geo.safeAreaInsets.leading, geo.safeAreaInsets.trailing), 12)
+                let dockMaxWidth = min(560.0, max(280.0, size.width - sideMargin * 2))
 
-            ZStack(alignment: .top) {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            isCapsuleExpanded = false
-                        }
-                        armDimTimer()
-                    }
-
-                VStack(spacing: 0) {
-                    expandedCapsulePanel(maxWidth: dockMaxWidth)
-                        .padding(.top, max(geo.safeAreaInsets.top, 6) + 8)
-                        .padding(.horizontal, sideMargin)
-                    Spacer(minLength: 0)
-                }
-            }
-            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-        } else {
-            collapsedCapsulePill
-                .opacity(isCapsuleDimmed ? 0.45 : 0.96)
-                .position(x: baseX + capsuleDragOffset.width, y: baseY + capsuleDragOffset.height)
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            wakeCapsule()
-                            capsuleDragOffset = value.translation
-                        }
-                        .onEnded { value in
-                            let finalX = baseX + value.translation.width
-                            let finalY = baseY + value.translation.height
-                            let snapped = snapToNearestEdge(
-                                point: CGPoint(x: finalX, y: finalY),
-                                size: size,
-                                safeTop: safeTop,
-                                safeBottom: safeBottom,
-                                marginX: safeMarginX
-                            )
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                capsuleNormalizedPos = CGPoint(
-                                    x: snapped.x / max(size.width, 1),
-                                    y: snapped.y / max(size.height, 1)
-                                )
-                                capsuleDragOffset = .zero
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                isCapsuleExpanded = false
                             }
                             armDimTimer()
                         }
-                )
-                .animation(.easeInOut(duration: 0.25), value: isCapsuleDimmed)
+
+                    VStack(spacing: 0) {
+                        expandedCapsulePanel(maxWidth: dockMaxWidth)
+                            .rdGlassEffectID("sessionDock", in: sessionGlassNamespace)
+                            .padding(.top, max(geo.safeAreaInsets.top, 6) + 8)
+                            .padding(.horizontal, sideMargin)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+            } else {
+                collapsedCapsulePill
+                    .rdGlassEffectID("sessionDock", in: sessionGlassNamespace)
+                    .opacity(isCapsuleDimmed ? 0.52 : 0.98)
+                    .position(x: baseX + capsuleDragOffset.width, y: baseY + capsuleDragOffset.height)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { value in
+                                wakeCapsule()
+                                capsuleDragOffset = value.translation
+                            }
+                            .onEnded { value in
+                                let finalX = baseX + value.translation.width
+                                let finalY = baseY + value.translation.height
+                                let snapped = snapToNearestEdge(
+                                    point: CGPoint(x: finalX, y: finalY),
+                                    size: size,
+                                    safeTop: safeTop,
+                                    safeBottom: safeBottom,
+                                    marginX: safeMarginX
+                                )
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                                    capsuleNormalizedPos = CGPoint(
+                                        x: snapped.x / max(size.width, 1),
+                                        y: snapped.y / max(size.height, 1)
+                                    )
+                                    capsuleDragOffset = .zero
+                                }
+                                armDimTimer()
+                            }
+                    )
+                    .animation(.easeInOut(duration: 0.25), value: isCapsuleDimmed)
+            }
         }
     }
 
@@ -1198,48 +1198,23 @@ public struct RemoteSessionView: View {
                     .frame(width: 8, height: 8)
 
                 Text(controller.device.name)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color(hex: 0xF5F5F7))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
 
                 if controller.latestMetrics.rttMs > 0 {
                     Text("\(controller.latestMetrics.rttMs)ms")
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color(hex: 0xD1D1D6))
+                        .font(.caption2.weight(.medium).monospaced())
+                        .foregroundStyle(.white.opacity(0.82))
                 }
 
                 Image(systemName: "chevron.down.circle.fill")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.82))
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background {
-                let pill = Capsule(style: .continuous)
-                ZStack {
-                    pill.fill(.ultraThinMaterial)
-                    pill.fill(Color(hex: 0x0D1119).opacity(0.42))
-                    pill.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.14), Color.clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-                .shadow(color: Color.black.opacity(0.45), radius: 12, x: 0, y: 5)
-            }
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.45), Color.white.opacity(0.14)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1
-                    )
-            )
+            .padding(.vertical, 9)
+            .rdLiquidGlass(in: Capsule(style: .continuous), interactive: true)
         }
         .buttonStyle(.plain)
     }
@@ -1253,16 +1228,16 @@ public struct RemoteSessionView: View {
                     .frame(width: 8, height: 8)
 
                 Text(controller.device.name)
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Color(hex: 0xF5F5F7))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
 
                 Text(controller.linkHint)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xE5E5EA))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.88))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.14)))
+                    .background(Color.white.opacity(0.14), in: Capsule(style: .continuous))
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -1272,7 +1247,7 @@ public struct RemoteSessionView: View {
                 } label: {
                     Label("断开", systemImage: "xmark.circle.fill")
                 }
-                .buttonStyle(RDCapsuleGlassButtonStyle(tone: .danger, horizontalPadding: 10, verticalPadding: 5))
+                .buttonStyle(RDSessionControlButtonStyle(tone: .danger, horizontalPadding: 10, verticalPadding: 5))
 
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
@@ -1281,8 +1256,8 @@ public struct RemoteSessionView: View {
                     armDimTimer()
                 } label: {
                     Image(systemName: "chevron.up.circle.fill")
-                        .font(.system(size: 19))
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(.title3)
+                        .foregroundStyle(.white.opacity(0.85))
                 }
                 .buttonStyle(.plain)
             }
@@ -1295,21 +1270,21 @@ public struct RemoteSessionView: View {
                     } label: {
                         Label(controller.touchMode.displayName, systemImage: controller.touchMode.iconName)
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: .active))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: .active))
 
                     Button {
                         orientation.toggleSessionPortraitMode()
                     } label: {
                         Label(orientation.isPortraitSessionMode ? "切横屏" : "切竖屏", systemImage: "rotate.right")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle())
+                    .buttonStyle(RDSessionControlButtonStyle())
 
                     Button {
                         controller.toggleImeKeyboard()
                     } label: {
                         Label("键盘", systemImage: "keyboard")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.isImeKeyboardActive ? .active : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.isImeKeyboardActive ? .active : .normal))
 
                     Button {
                         withAnimation(.easeOut(duration: 0.18)) {
@@ -1318,7 +1293,7 @@ public struct RemoteSessionView: View {
                     } label: {
                         Label("快捷键", systemImage: "command")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.isHotkeyStripVisible ? .active : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.isHotkeyStripVisible ? .active : .normal))
 
                     Button {
                         controller.draftOptions = controller.currentOptions
@@ -1326,7 +1301,7 @@ public struct RemoteSessionView: View {
                     } label: {
                         Label(controller.qualitySummaryLabel, systemImage: "slider.horizontal.3")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle())
+                    .buttonStyle(RDSessionControlButtonStyle())
 
                     if controller.currentZoomScale > 1.03 {
                         Button {
@@ -1334,12 +1309,12 @@ public struct RemoteSessionView: View {
                         } label: {
                             Text(String(format: "重置 %.1fx", controller.currentZoomScale))
                         }
-                        .buttonStyle(RDCapsuleGlassButtonStyle(tone: .warning))
+                        .buttonStyle(RDSessionControlButtonStyle(tone: .warning))
                     }
                 }
             }
 
-            // Row 2: Sound, HUD, Clipboard, Privacy, Power, Disconnect
+            // Row 2: Sound, HUD, Clipboard, Privacy, Power, Help
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     Button {
@@ -1347,21 +1322,21 @@ public struct RemoteSessionView: View {
                     } label: {
                         Label(controller.isMuted ? "静音" : "声音", systemImage: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.isMuted ? .warning : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.isMuted ? .warning : .normal))
 
                     Button {
                         controller.toggleHud()
                     } label: {
                         Label("HUD", systemImage: "speedometer")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.isHudVisible ? .active : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.isHudVisible ? .active : .normal))
 
                     Button {
                         controller.activeSheet = .clipboard
                     } label: {
                         Label("剪贴板", systemImage: "doc.on.clipboard")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.clipboardSyncEnabled && controller.hasPeerChannel ? .active : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.clipboardSyncEnabled && controller.hasPeerChannel ? .active : .normal))
                     .disabled(!controller.hasPeerChannel)
 
                     Button {
@@ -1369,7 +1344,7 @@ public struct RemoteSessionView: View {
                     } label: {
                         Label("防窥", systemImage: controller.privacyEnabled ? "eye.slash.fill" : "eye")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: controller.privacyEnabled ? .warning : .normal))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: controller.privacyEnabled ? .warning : .normal))
                     .disabled(!controller.hasPeerChannel)
 
                     Menu {
@@ -1390,16 +1365,11 @@ public struct RemoteSessionView: View {
                         }
                     } label: {
                         Label("电源", systemImage: "power")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color(hex: 0xF5F5F7))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 7)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(.ultraThinMaterial)
-                                    .overlay(Capsule(style: .continuous).fill(Color.white.opacity(0.10)))
-                            )
-                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.26), lineWidth: 0.9))
+                            .background(Color.white.opacity(0.14), in: Capsule(style: .continuous))
                     }
                     .disabled(!controller.hasPeerChannel)
 
@@ -1408,14 +1378,14 @@ public struct RemoteSessionView: View {
                     } label: {
                         Image(systemName: "questionmark.circle")
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle())
+                    .buttonStyle(RDSessionControlButtonStyle())
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: maxWidth)
-        .liquidGlassDarkPanel(cornerRadius: 22)
+        .rdLiquidGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     private func snapToNearestEdge(point: CGPoint, size: CGSize, safeTop: CGFloat, safeBottom: CGFloat, marginX: CGFloat) -> CGPoint {
@@ -1482,19 +1452,19 @@ public struct RemoteSessionView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
         }
-        .liquidGlassDarkPanel(cornerRadius: 20)
+        .rdLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     @ViewBuilder
     private func hotkeyKeyBtn(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(RDCapsuleGlassButtonStyle(horizontalPadding: 9, verticalPadding: 6))
+            .buttonStyle(RDSessionControlButtonStyle(horizontalPadding: 9, verticalPadding: 6))
     }
 
     @ViewBuilder
     private func hotkeyStickyBtn(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(RDCapsuleGlassButtonStyle(tone: active ? .active : .normal, horizontalPadding: 9, verticalPadding: 6))
+            .buttonStyle(RDSessionControlButtonStyle(tone: active ? .active : .normal, horizontalPadding: 9, verticalPadding: 6))
     }
 
     // MARK: - Telemetry HUD
@@ -1513,19 +1483,19 @@ public struct RemoteSessionView: View {
                     .frame(width: 5.5, height: 5.5)
                 Text("\(controller.linkHint) · \(resText) · \(m.codecDisplayName)")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.92))
             }
             Text(String(format: "FPS %.1f (收 %.1f) · 丢帧 %u", m.renderedFps, m.receivedFps, m.droppedFrames))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Color(hex: 0x52E57B))
             Text(String(format: "解码 %.1fms · RTT %@ · %.1f Mbps", m.decodeTimeMs, m.rttMs > 0 ? "\(m.rttMs)ms" : "--", mbps))
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(0.82))
+                .foregroundStyle(.white.opacity(0.84))
         }
-        .shadow(color: Color.black.opacity(0.80), radius: 1.5, x: 0, y: 0.5)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5.5)
-        .liquidGlassHudPanel(cornerRadius: 14)
+        .shadow(color: Color.black.opacity(0.75), radius: 1.5, x: 0, y: 0.5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .rdLiquidGlassClear(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     // MARK: - Center Connecting / Error Card
@@ -1535,16 +1505,16 @@ public struct RemoteSessionView: View {
             if !controller.statusCardShowRetry {
                 ProgressView()
                     .controlSize(.large)
-                    .tint(Color(hex: 0x0A84FF))
+                    .tint(Color(uiColor: .systemBlue))
             }
             Text(controller.statusCardTitle)
-                .font(.system(size: 17, weight: .bold))
-                .foregroundStyle(Color(hex: 0xF5F5F7))
+                .font(.headline)
+                .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
             if !controller.statusCardDetail.isEmpty {
                 Text(controller.statusCardDetail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color(hex: 0x98989D))
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.75))
                     .multilineTextAlignment(.center)
             }
             HStack(spacing: 10) {
@@ -1552,19 +1522,19 @@ public struct RemoteSessionView: View {
                     Button("重试连接") {
                         controller.startOrReconnect(cancelExisting: false)
                     }
-                    .buttonStyle(RDCapsuleGlassButtonStyle(tone: .active, horizontalPadding: 14, verticalPadding: 8))
+                    .buttonStyle(RDSessionControlButtonStyle(tone: .active, horizontalPadding: 14, verticalPadding: 8))
                 }
                 Button(controller.statusCardShowRetry ? "退出" : "取消连接") {
                     controller.cancelAndDisconnect()
                 }
-                .buttonStyle(RDCapsuleGlassButtonStyle(horizontalPadding: 14, verticalPadding: 8))
+                .buttonStyle(RDSessionControlButtonStyle(horizontalPadding: 14, verticalPadding: 8))
             }
             .padding(.top, 4)
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 20)
+        .padding(.vertical, 22)
         .frame(maxWidth: 380)
-        .liquidGlassDarkPanel(cornerRadius: 24)
+        .rdLiquidGlass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .padding(24)
     }
 }
@@ -1589,17 +1559,19 @@ private struct IOSQualitySheet: View {
             Form {
                 Section("预设画质") {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            presetBtn("1080p60") {
-                                var o = StreamOptions.fromPreset(.custom)
-                                o.width = 1920; o.height = 1080; o.fps = 60; o.bitrateMbps = 22
-                                controller.draftOptions = o
+                        RDGlassContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                presetBtn("1080p60") {
+                                    var o = StreamOptions.fromPreset(.custom)
+                                    o.width = 1920; o.height = 1080; o.fps = 60; o.bitrateMbps = 22
+                                    controller.draftOptions = o
+                                }
+                                presetBtn("1080p120") { controller.draftOptions = StreamOptions.fromPreset(.ultra120) }
+                                presetBtn("2K60") { controller.draftOptions = StreamOptions.fromPreset(.high2K) }
+                                presetBtn("省流") { controller.draftOptions = StreamOptions.fromPreset(.saver) }
                             }
-                            presetBtn("1080p120") { controller.draftOptions = StreamOptions.fromPreset(.ultra120) }
-                            presetBtn("2K60") { controller.draftOptions = StreamOptions.fromPreset(.high2K) }
-                            presetBtn("省流") { controller.draftOptions = StreamOptions.fromPreset(.saver) }
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 4)
                     }
                     Text(controller.codecCapabilityHint)
                         .font(.footnote)
@@ -1710,7 +1682,9 @@ private struct IOSQualitySheet: View {
     @ViewBuilder
     private func presetBtn(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(.bordered)
+            .font(.subheadline.weight(.medium))
+            .rdGlassButton()
+            .controlSize(.small)
     }
 }
 
