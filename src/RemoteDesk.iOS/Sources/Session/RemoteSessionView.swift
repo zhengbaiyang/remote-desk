@@ -1019,9 +1019,9 @@ public struct RemoteSessionView: View {
                         }
                         Spacer()
                     }
-                    .padding(.top, max(geo.safeAreaInsets.top, 8) + 8)
-                    .padding(.trailing, max(geo.safeAreaInsets.trailing, 12) + 4)
-                    .opacity(isCapsuleExpanded ? 0.12 : 1.0)
+                    .padding(.top, max(geo.safeAreaInsets.top, 6) + 6)
+                    .padding(.trailing, max(geo.safeAreaInsets.trailing, 10) + 4)
+                    .opacity(isCapsuleExpanded ? 0.10 : 0.92)
                     .animation(.easeOut(duration: 0.16), value: isCapsuleExpanded)
                     .allowsHitTesting(false)
                 }
@@ -1057,7 +1057,7 @@ public struct RemoteSessionView: View {
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(.ultraThinMaterial)
-                                    .overlay(Capsule(style: .continuous).fill(Color(hex: 0x0D1119).opacity(0.65)))
+                                    .overlay(Capsule(style: .continuous).fill(Color(hex: 0x0D1119).opacity(0.48)))
                             )
                             .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9))
                             .padding(.bottom, (controller.isHotkeyStripVisible ? 68 : 20) + geo.safeAreaInsets.bottom)
@@ -1218,7 +1218,7 @@ public struct RemoteSessionView: View {
                 let pill = Capsule(style: .continuous)
                 ZStack {
                     pill.fill(.ultraThinMaterial)
-                    pill.fill(Color(hex: 0x0D1119).opacity(0.58))
+                    pill.fill(Color(hex: 0x0D1119).opacity(0.42))
                     pill.fill(
                         LinearGradient(
                             colors: [Color.white.opacity(0.14), Color.clear],
@@ -1506,23 +1506,26 @@ public struct RemoteSessionView: View {
             ? "\(m.videoWidth)×\(m.videoHeight)"
             : "\(controller.currentOptions.width)×\(controller.currentOptions.height)"
 
-        return VStack(alignment: .leading, spacing: 3) {
-            Text("\(controller.linkHint) · \(resText)")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color(hex: 0xF5F5F7))
-            Text(String(format: "FPS: %.1f (收 %.1f) · 丢帧 %u", m.renderedFps, m.receivedFps, m.droppedFrames))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color(hex: 0x30D158))
-            Text(String(format: "Decode: %.1f ms · RTT: %@", m.decodeTimeMs, m.rttMs > 0 ? "\(m.rttMs)ms" : "--"))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(Color(hex: 0xD1D1D6))
-            Text(String(format: "%@ · %.1f Mbps", m.codecDisplayName, mbps))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(Color(hex: 0x98989D))
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(controller.statusDotColor)
+                    .frame(width: 5.5, height: 5.5)
+                Text("\(controller.linkHint) · \(resText) · \(m.codecDisplayName)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.92))
+            }
+            Text(String(format: "FPS %.1f (收 %.1f) · 丢帧 %u", m.renderedFps, m.receivedFps, m.droppedFrames))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color(hex: 0x52E57B))
+            Text(String(format: "解码 %.1fms · RTT %@ · %.1f Mbps", m.decodeTimeMs, m.rttMs > 0 ? "\(m.rttMs)ms" : "--", mbps))
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.82))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .liquidGlassDarkPanel(cornerRadius: 16)
+        .shadow(color: Color.black.opacity(0.80), radius: 1.5, x: 0, y: 0.5)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .liquidGlassHudPanel(cornerRadius: 14)
     }
 
     // MARK: - Center Connecting / Error Card
@@ -1767,13 +1770,17 @@ private struct IOSHelpSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("触控手势") {
-                    Label("单指轻触：鼠标左键点击", systemImage: "hand.tap")
-                    Label("双指轻触 / 单指长按：鼠标右键", systemImage: "hand.point.up.left")
-                    Label("双击后按住拖动：左键拖拽 / 框选", systemImage: "hand.draw")
-                    Label("单指滑动：移动指针（触控板/直触屏）", systemImage: "cursorarrow.motionlines")
-                    Label("双指上下/左右滑动：滚轮滚动", systemImage: "scroll")
-                    Label("双指捏合：局部放大与平移画面", systemImage: "arrow.up.left.and.arrow.down.right")
+                Section("触控模式（默认）") {
+                    Label("单指轻触 / 双击：目标位置左键单击 / 双击", systemImage: "hand.tap")
+                    Label("单指直接按住拖动：立即左键拖拽 / 框选多选 / 拖移窗口", systemImage: "hand.draw")
+                    Label("单指原地长按 / 双指轻触：鼠标右键菜单", systemImage: "hand.point.up.left")
+                    Label("双指上下 / 左右滑动：在手指位置滚轮滚动", systemImage: "scroll")
+                    Label("双指捏合 / 三指拖动：局部缩放与平移画面", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                Section("鼠标模式") {
+                    Label("单指滑动：相对移动虚拟光标", systemImage: "cursorarrow.motionlines")
+                    Label("单指轻触：左键点击；双击后按住拖动：左键拖拽", systemImage: "hand.tap")
+                    Label("双指轻触 / 单指长按：鼠标右键；双指滑动：滚轮滚动", systemImage: "hand.point.up.left")
                 }
                 Section("键盘与悬浮胶囊") {
                     Label("拖动悬浮胶囊可吸附停靠到屏幕边缘", systemImage: "capsule")
