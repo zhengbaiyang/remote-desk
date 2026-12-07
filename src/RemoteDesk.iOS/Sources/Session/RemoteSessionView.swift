@@ -28,6 +28,9 @@ public final class MobileRemoteSessionController: ObservableObject {
     public let targetHost: String
     public let linkHint: String
     public let usingEasyTierTunnel: Bool
+    public let targetVirtualIp: String?
+    public let targetSunshinePort: Int
+    public let targetAgentPort: Int
     public let peerContext: AgentPeerSessionContext?
     public let lockContext: RemoteSessionLockContext?
     private let onStreamOptionsChanged: ((StreamOptions) -> Void)?
@@ -89,6 +92,8 @@ public final class MobileRemoteSessionController: ObservableObject {
     private var lastLocalPasteboardChangeCount: Int = UIPasteboard.general.changeCount
     private var connectWatchdogTask: Task<Void, Never>?
     private var firstFrameWatchdogTask: Task<Void, Never>?
+    private var currentConnectStage: String = "初始化原生串流引擎"
+    private var peerChannelReachable: Bool = true
 
     public var hasPeerChannel: Bool { peerContext != nil }
 
@@ -119,6 +124,9 @@ public final class MobileRemoteSessionController: ObservableObject {
         self.targetHost = launch.targetHost
         self.linkHint = launch.linkHint.isEmpty ? "直连" : launch.linkHint
         self.usingEasyTierTunnel = launch.usingEasyTierTunnel
+        self.targetVirtualIp = launch.targetVirtualIp
+        self.targetSunshinePort = launch.targetSunshinePort
+        self.targetAgentPort = launch.targetAgentPort
         self.peerContext = launch.peerContext
         self.lockContext = launch.lockContext
         self.touchMode = initialTouchMode
@@ -242,8 +250,9 @@ public final class MobileRemoteSessionController: ObservableObject {
     // MARK: - Connection Pipeline
 
     private func runConnectFlow(generation: Int, cancelExisting: Bool) async {
-        setConnecting("正在初始化原生串流引擎…", detail: "目标主机 \(targetHost) · \(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)fps")
-        armConnectWatchdog(generation: generation)
+        peerChannelReachable = true
+        setConnecting("正在初始化原生串流引擎…", detail: "目标主机 \(diagnosticRouteSummary) · \(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)fps")
+        armConnectWatchdog(generation: generation, timeoutSeconds: 25, phaseLabel: "控制通道握手")
 
         do {
             if identity == nil {
@@ -271,18 +280,22 @@ public final class MobileRemoteSessionController: ObservableObject {
                     setError("该设备当前不可被远控", detail: peerCheck.error ?? "目标设备正处于远控会话中。")
                     return
                 }
+                if peerCheck.unreachable {
+                    peerChannelReachable = false
+                }
                 startSessionHeartbeatTimer()
             }
 
             if isStale(generation) { return }
 
             if cancelExisting {
+                setConnecting("正在取消残留会话…", detail: "向 \(diagnosticRouteSummary) 发送 /cancel")
                 await gsClient.cancelSession(host: targetHost)
             }
 
             if isStale(generation) { return }
 
-            if let pCtx = peerContext, let pClient = peerClient, autoMatchResolution {
+            if let pCtx = peerContext, let pClient = peerClient, autoMatchResolution, peerChannelReachable {
                 displayApplyAttempted = true
                 setConnecting("正在匹配远程显示器分辨率…", detail: "\(currentOptions.width)×\(currentOptions.height) @ \(currentOptions.fps)Hz")
                 let disp = await pClient.applyDisplayMode(
@@ -292,7 +305,8 @@ public final class MobileRemoteSessionController: ObservableObject {
                     width: currentOptions.width,
                     height: currentOptions.height,
                     refreshRate: currentOptions.fps,
-                    sessionId: sessionId
+                    sessionId: sessionId,
+                    timeoutOverride: 4.0
                 )
                 if disp.ok && (disp.changed || disp.original != nil) {
                     displayOverrideApplied = true
@@ -408,9 +422,24 @@ public final class MobileRemoteSessionController: ObservableObject {
 
             if isStale(generation) { return }
 
-            // Rewrite rtsp_session_url host to 127.0.0.1 when connecting over EasyTier no-tun tunnel
+            // Rewrite rtsp_session_url host to 127.0.0.1 when connecting over EasyTier no-tun tunnel.
+            // If Sunshine returned a non-default RTSP port, hot-patch EasyTier port_forward in-place.
             let effectiveLaunch: GameStreamLaunchResult
             if usingEasyTierTunnel {
+                if let rtspPort = RtspUrlRewriter.extractPort(rawLaunch.sessionUrl),
+                   rtspPort != EasyTierNoTunConfigBuilder.defaultRtspPort,
+                   let virtualIp = targetVirtualIp, !virtualIp.isEmpty {
+                    let sPort = targetSunshinePort
+                    let aPort = targetAgentPort
+                    try? await Task.detached(priority: .utility) {
+                        try EasyTierFfiBridge.shared.reconfigure(
+                            forTargetVirtualIp: virtualIp,
+                            sunshinePort: sPort,
+                            agentPort: aPort,
+                            extraRtspPort: rtspPort
+                        )
+                    }.value
+                }
                 let rewrittenUrl = RtspUrlRewriter.rewriteHost(rawLaunch.sessionUrl, to: "127.0.0.1")
                 effectiveLaunch = GameStreamLaunchResult(
                     sessionUrl: rewrittenUrl,
@@ -437,7 +466,10 @@ public final class MobileRemoteSessionController: ObservableObject {
             let capturedInfo = serverInfo
             let capturedOptions = currentOptions
 
-            setConnecting("正在建立加密音视频通道…", detail: "握手 RTSP / ENet 媒体传输流")
+            // Give StreamCore (RTSP + ENet + UDP streams) its own fresh 25s media-handshake budget
+            // independent of earlier HTTP pre-flight / pairing / resolution calls.
+            armConnectWatchdog(generation: generation, timeoutSeconds: 25, phaseLabel: "加密媒体通道建立")
+            setConnecting("正在建立加密音视频通道…", detail: "握手 RTSP / ENet 媒体传输流 (\(diagnosticRouteSummary))")
             try await Task.detached {
                 try session.start(
                     viewportWidth: pixelSize.width,
@@ -469,15 +501,25 @@ public final class MobileRemoteSessionController: ObservableObject {
         }
     }
 
-    private func armConnectWatchdog(generation: Int) {
+    private var diagnosticRouteSummary: String {
+        if usingEasyTierTunnel, let vip = targetVirtualIp, !vip.isEmpty {
+            return "\(targetHost) → \(vip) (\(linkHint))"
+        }
+        return "\(targetHost) (\(linkHint))"
+    }
+
+    private func armConnectWatchdog(generation: Int, timeoutSeconds: Int = 25, phaseLabel: String = "加密媒体通道建立") {
         connectWatchdogTask?.cancel()
         connectWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds) * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            await self?.handleWatchdogTimeout(
+            guard let self else { return }
+            let stage = self.currentConnectStage
+            let route = self.diagnosticRouteSummary
+            await self.handleWatchdogTimeout(
                 generation: generation,
                 title: "远控连接超时",
-                detail: "20 秒内未能建立加密媒体通道，已自动释放远控锁并清理会话，请重试连接。"
+                detail: "\(timeoutSeconds) 秒内未能完成\(phaseLabel)（卡在：\(stage)，路径：\(route)），已自动释放远控锁并清理会话，请重试连接。"
             )
         }
     }
@@ -485,12 +527,14 @@ public final class MobileRemoteSessionController: ObservableObject {
     private func armFirstFrameWatchdog(generation: Int) {
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard !Task.isCancelled else { return }
-            await self?.handleWatchdogTimeout(
+            guard let self else { return }
+            let route = self.diagnosticRouteSummary
+            await self.handleWatchdogTimeout(
                 generation: generation,
                 title: "等待首帧画面超时",
-                detail: "已握手但 10 秒内未收到视频帧，已自动释放远控锁，请检查 UDP 47998-48010 端口后重试。"
+                detail: "已握手但 12 秒内未收到视频帧（路径：\(route)），已自动释放远控锁，请检查 UDP 47998-48010 端口后重试。"
             )
         }
     }
@@ -536,7 +580,12 @@ public final class MobileRemoteSessionController: ObservableObject {
             if displayOverrideApplied || displayApplyAttempted {
                 displayOverrideApplied = false
                 displayApplyAttempted = false
-                _ = await pClient.restoreDisplayMode(targetHost: targetHost, agentPort: pCtx.agentPort, agentAuthKey: pCtx.agentAuthKey)
+                _ = await pClient.restoreDisplayMode(
+                    targetHost: targetHost,
+                    agentPort: pCtx.agentPort,
+                    agentAuthKey: pCtx.agentAuthKey,
+                    timeoutOverride: 3.0
+                )
             }
         }
         await releasePeerLock()
@@ -856,24 +905,25 @@ public final class MobileRemoteSessionController: ObservableObject {
         )
     }
 
-    private func acquirePeerLock() async -> (ok: Bool, error: String?) {
-        guard let pClient = peerClient, let pCtx = peerContext else { return (true, nil) }
+    private func acquirePeerLock() async -> (ok: Bool, error: String?, unreachable: Bool) {
+        guard let pClient = peerClient, let pCtx = peerContext else { return (true, nil, false) }
         let res = await pClient.claimSession(
             targetHost: targetHost,
             agentPort: pCtx.agentPort,
             agentAuthKey: pCtx.agentAuthKey,
             sessionId: sessionId,
             controllerDeviceKey: lockContext?.localDeviceKey ?? "",
-            controllerName: lockContext?.localDeviceName ?? UIDevice.current.name
+            controllerName: lockContext?.localDeviceName ?? UIDevice.current.name,
+            timeoutOverride: 4.0
         )
         if res.ok {
             peerLockAcquired = !res.unsupported
-            return (true, nil)
+            return (true, nil, false)
         }
         if res.error == "NETWORK_ERROR" {
-            return (true, nil)
+            return (true, nil, true)
         }
-        return (false, res.message)
+        return (false, res.message, false)
     }
 
     private func releasePeerLock() async {
@@ -916,6 +966,7 @@ public final class MobileRemoteSessionController: ObservableObject {
     // MARK: - Status & Toast
 
     private func setConnecting(_ title: String, detail: String) {
+        currentConnectStage = detail.isEmpty ? title : "\(title) · \(detail)"
         statusDotColor = Color(hex: 0xFF9F0A)
         statusCardTitle = title
         statusCardDetail = detail

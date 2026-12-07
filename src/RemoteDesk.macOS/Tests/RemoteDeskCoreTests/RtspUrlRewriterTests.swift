@@ -52,4 +52,17 @@ final class RtspUrlRewriterTests: XCTestCase {
         XCTAssertEqual(RtspUrlRewriter.rewriteHost("not-a-valid-url", to: "127.0.0.1"), "not-a-valid-url")
         XCTAssertEqual(RtspUrlRewriter.rewriteHost("rtsp://10.0.0.1:48010", to: "  "), "rtsp://10.0.0.1:48010")
     }
+
+    func testExtractPortAndRtspEncScheme() {
+        XCTAssertEqual(RtspUrlRewriter.extractPort("rtsp://10.126.126.4:48010"), 48010)
+        XCTAssertEqual(RtspUrlRewriter.extractPort("rtspenc://10.126.126.4:48025/stream?a=1"), 48025)
+        XCTAssertEqual(RtspUrlRewriter.extractPort("rtsp://[fd00::4]:49010/session"), 49010)
+        XCTAssertNil(RtspUrlRewriter.extractPort("rtsp://10.126.126.4/stream"))
+        XCTAssertNil(RtspUrlRewriter.extractPort(""))
+
+        XCTAssertEqual(
+            RtspUrlRewriter.rewriteHost("rtspenc://10.126.126.4:48010", to: "127.0.0.1"),
+            "rtspenc://127.0.0.1:48010"
+        )
+    }
 }

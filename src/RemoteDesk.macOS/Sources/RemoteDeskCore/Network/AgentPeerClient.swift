@@ -106,7 +106,8 @@ public final class AgentPeerClient: @unchecked Sendable {
         agentAuthKey: String,
         sessionId: String,
         controllerDeviceKey: String,
-        controllerName: String
+        controllerName: String,
+        timeoutOverride: TimeInterval? = nil
     ) async -> AgentSessionClaimResponseDto {
         do {
             let baseUrl = try buildBaseUrl(targetHost: targetHost, agentPort: agentPort)
@@ -122,7 +123,7 @@ public final class AgentPeerClient: @unchecked Sendable {
                 path: path,
                 bodyData: bodyData,
                 authKey: agentAuthKey,
-                timeout: Self.defaultRequestTimeout
+                timeout: timeoutOverride ?? Self.defaultRequestTimeout
             )
             let (data, resp) = try await session.data(for: req)
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -302,7 +303,8 @@ public final class AgentPeerClient: @unchecked Sendable {
         width: Int,
         height: Int,
         refreshRate: Int,
-        sessionId: String? = nil
+        sessionId: String? = nil,
+        timeoutOverride: TimeInterval? = nil
     ) async -> AgentDisplayApplyResultDto {
         let (ok, data, err) = await sendSignedJson(
             method: "POST",
@@ -311,7 +313,7 @@ public final class AgentPeerClient: @unchecked Sendable {
             path: "/agent/v1/display/apply",
             payload: AgentDisplayApplyRequestDto(width: width, height: height, refreshRate: refreshRate, sessionId: sessionId),
             agentAuthKey: agentAuthKey,
-            timeout: Self.defaultRequestTimeout,
+            timeout: timeoutOverride ?? Self.defaultRequestTimeout,
             responseType: AgentDisplayApplyResultDto.self
         )
         return data ?? AgentDisplayApplyResultDto(ok: ok, changed: false, error: ok ? nil : "NETWORK_ERROR", message: err)
@@ -320,7 +322,8 @@ public final class AgentPeerClient: @unchecked Sendable {
     public func restoreDisplayMode(
         targetHost: String,
         agentPort: Int,
-        agentAuthKey: String
+        agentAuthKey: String,
+        timeoutOverride: TimeInterval? = nil
     ) async -> AgentDisplayApplyResultDto {
         let (ok, data, err) = await sendSignedJson(
             method: "POST",
@@ -329,7 +332,7 @@ public final class AgentPeerClient: @unchecked Sendable {
             path: "/agent/v1/display/restore",
             payload: EmptyBody(),
             agentAuthKey: agentAuthKey,
-            timeout: Self.defaultRequestTimeout,
+            timeout: timeoutOverride ?? Self.defaultRequestTimeout,
             responseType: AgentDisplayApplyResultDto.self
         )
         return data ?? AgentDisplayApplyResultDto(ok: ok, changed: false, error: ok ? nil : "NETWORK_ERROR", message: err)

@@ -151,6 +151,12 @@ class EasyTierFfiBridge {
             else -> throw EasyTierFfiException.InvalidConfig("尚未启动 EasyTier 实例且未提供账户组网配置。")
         }
 
+        synchronized(lock) {
+            if (_running && _activeConfig == nextConfig) {
+                return
+            }
+        }
+
         start(nextConfig)
     }
 

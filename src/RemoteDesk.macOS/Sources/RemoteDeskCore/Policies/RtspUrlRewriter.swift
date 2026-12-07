@@ -33,6 +33,33 @@ public enum RtspUrlRewriter {
         return comps.string ?? trimmedUrl
     }
 
+    /// Extracts the explicit numeric port from an RTSP/RTSPENC session URL, if present.
+    public static func extractPort(_ urlString: String) -> Int? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let port = URLComponents(string: trimmed)?.port, (1...65535).contains(port) {
+            return port
+        }
+        guard let schemeEnd = trimmed.range(of: "://") else { return nil }
+        let afterScheme = trimmed[schemeEnd.upperBound...]
+        let pathStart = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<pathStart]
+        let hostStart = authority.lastIndex(of: "@").map { authority.index(after: $0) } ?? authority.startIndex
+        let hostAndPort = authority[hostStart...]
+        let portSlice: Substring
+        if hostAndPort.hasPrefix("["), let closeBracket = hostAndPort.firstIndex(of: "]") {
+            let afterBracket = hostAndPort[hostAndPort.index(after: closeBracket)...]
+            guard afterBracket.hasPrefix(":") else { return nil }
+            portSlice = afterBracket.dropFirst()
+        } else if let colonIdx = hostAndPort.lastIndex(of: ":") {
+            portSlice = hostAndPort[hostAndPort.index(after: colonIdx)...]
+        } else {
+            return nil
+        }
+        guard let port = Int(portSlice), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
     /// Convenience helper returning a copy of `GameStreamLaunchResult` with `sessionUrl` rewritten to `targetHost`.
     public static func rewriteLaunchResult(
         _ launch: GameStreamLaunchResult,

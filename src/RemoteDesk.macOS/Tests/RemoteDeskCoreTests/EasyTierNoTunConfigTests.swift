@@ -108,6 +108,8 @@ final class EasyTierNoTunConfigTests: XCTestCase {
             "127.0.0.1:48989",
             "127.0.0.1:48999",
             "127.0.0.1:48010",
+            "127.0.0.1:48984",
+            "127.0.0.1:49010",
         ])
 
         let udpPorts = config.portForwards.filter { $0.proto == .udp }.map(\.bindAddr)
@@ -116,7 +118,120 @@ final class EasyTierNoTunConfigTests: XCTestCase {
             "127.0.0.1:47999",
             "127.0.0.1:48000",
             "127.0.0.1:48010",
+            "127.0.0.1:49010",
+            "127.0.0.1:48998",
+            "127.0.0.1:48999",
+            "127.0.0.1:49000",
         ])
+    }
+
+    func testExtraRtspPortAddedToTcpAndUdpForwards() throws {
+        let rules = try EasyTierNoTunConfigBuilder.defaultPortForwards(
+            targetVirtualIp: "10.126.126.4",
+            extraRtspPort: 48025
+        )
+        XCTAssertTrue(rules.contains(EasyTierPortForwardRule(
+            bindAddr: "127.0.0.1:48025",
+            dstAddr: "10.126.126.4:48025",
+            proto: .tcp
+        )))
+        XCTAssertTrue(rules.contains(EasyTierPortForwardRule(
+            bindAddr: "127.0.0.1:48025",
+            dstAddr: "10.126.126.4:48025",
+            proto: .udp
+        )))
+    }
+
+    func testPortForwardPatchJsonSchemaMatchesEasyTierProto() throws {
+        let rules = [
+            EasyTierPortForwardRule(bindAddr: "127.0.0.1:47984", dstAddr: "10.126.126.4:47984", proto: .tcp),
+            EasyTierPortForwardRule(bindAddr: "127.0.0.1:47998", dstAddr: "10.126.126.4:47998", proto: .udp),
+            EasyTierPortForwardRule(bindAddr: "[::1]:48010", dstAddr: "[fd00::4]:48010", proto: .tcp),
+        ]
+
+        let json = try EasyTierNoTunConfigBuilder.buildPortForwardPatchJson(
+            rules: rules,
+            instanceName: "remotedesk-ios"
+        )
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        // Verify InstanceIdentifier selector
+        let instance = try XCTUnwrap(root["instance"] as? [String: Any])
+        let selector = try XCTUnwrap(instance["instance_selector"] as? [String: Any])
+        XCTAssertEqual(selector["name"] as? String, "remotedesk-ios")
+
+        // Verify PatchConfigRequest.patch.port_forwards (CLEAR followed by ADD entries)
+        let patch = try XCTUnwrap(root["patch"] as? [String: Any])
+        let forwards = try XCTUnwrap(patch["port_forwards"] as? [[String: Any]])
+        XCTAssertEqual(forwards.count, 4)
+        XCTAssertEqual(forwards[0]["action"] as? String, "CLEAR")
+        XCTAssertNil(forwards[0]["cfg"])
+
+        // 127.0.0.1 == 0x7F000001 == 2130706433
+        // 10.126.126.4 == (10 << 24) | (126 << 16) | (126 << 8) | 4 == 176061956
+        let tcpAdd = forwards[1]
+        XCTAssertEqual(tcpAdd["action"] as? String, "ADD")
+        let tcpCfg = try XCTUnwrap(tcpAdd["cfg"] as? [String: Any])
+        XCTAssertEqual(tcpCfg["socket_type"] as? String, "TCP")
+        let tcpBind = try XCTUnwrap(tcpCfg["bind_addr"] as? [String: Any])
+        XCTAssertEqual(tcpBind["port"] as? Int, 47984)
+        XCTAssertEqual((tcpBind["ipv4"] as? [String: Any])?["addr"] as? UInt32, 2_130_706_433)
+        let tcpDst = try XCTUnwrap(tcpCfg["dst_addr"] as? [String: Any])
+        XCTAssertEqual(tcpDst["port"] as? Int, 47984)
+        XCTAssertEqual((tcpDst["ipv4"] as? [String: Any])?["addr"] as? UInt32, 176_061_956)
+
+        let udpAdd = forwards[2]
+        let udpCfg = try XCTUnwrap(udpAdd["cfg"] as? [String: Any])
+        XCTAssertEqual(udpCfg["socket_type"] as? String, "UDP")
+
+        let v6Add = forwards[3]
+        let v6Cfg = try XCTUnwrap(v6Add["cfg"] as? [String: Any])
+        let v6Bind = try XCTUnwrap((v6Cfg["bind_addr"] as? [String: Any])?["ipv6"] as? [String: Any])
+        XCTAssertEqual(v6Bind["part1"] as? UInt32, 0)
+        XCTAssertEqual(v6Bind["part2"] as? UInt32, 0)
+        XCTAssertEqual(v6Bind["part3"] as? UInt32, 0)
+        XCTAssertEqual(v6Bind["part4"] as? UInt32, 1)
+    }
+
+    func testCanHotPatchPortForwardsDecisionMatrix() throws {
+        let base = try EasyTierNoTunConfigBuilder.build(
+            networkName: "rd_net",
+            networkSecret: "sec123",
+            peerUrls: ["tcp://8.137.208.131:11010"],
+            assignedVirtualIp: nil,
+            targetVirtualIp: "10.126.126.4",
+            hostname: "iPhone"
+        )
+        let switchedTarget = try EasyTierNoTunConfigBuilder.build(
+            networkName: "rd_net",
+            networkSecret: "sec123",
+            peerUrls: ["tcp://8.137.208.131:11010"],
+            assignedVirtualIp: nil,
+            targetVirtualIp: "10.126.126.5",
+            hostname: "iPhone"
+        )
+        XCTAssertTrue(EasyTierFfiBridge.canHotPatchPortForwards(from: base, to: switchedTarget))
+
+        let changedPeer = try EasyTierNoTunConfigBuilder.build(
+            networkName: "rd_net",
+            networkSecret: "sec123",
+            peerUrls: ["tcp://1.2.3.4:11010"],
+            assignedVirtualIp: nil,
+            targetVirtualIp: "10.126.126.5",
+            hostname: "iPhone"
+        )
+        XCTAssertFalse(EasyTierFfiBridge.canHotPatchPortForwards(from: base, to: changedPeer))
+
+        let changedStaticIp = try EasyTierNoTunConfigBuilder.build(
+            networkName: "rd_net",
+            networkSecret: "sec123",
+            peerUrls: ["tcp://8.137.208.131:11010"],
+            assignedVirtualIp: "10.126.126.20",
+            targetVirtualIp: "10.126.126.5",
+            hostname: "iPhone"
+        )
+        XCTAssertFalse(EasyTierFfiBridge.canHotPatchPortForwards(from: base, to: changedStaticIp))
     }
 
     func testValidationRejectsInvalidInputsAndTopLevelKeyOrdering() throws {

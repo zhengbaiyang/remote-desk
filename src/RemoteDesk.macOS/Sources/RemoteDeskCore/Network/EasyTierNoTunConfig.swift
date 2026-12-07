@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum EasyTierPortForwardProto: String, Codable, CaseIterable, Equatable, Sendable {
     case tcp
@@ -226,7 +227,8 @@ public enum EasyTierNoTunConfigBuilder {
         targetVirtualIp: String,
         sunshinePort: Int = defaultSunshinePort,
         agentPort: Int = defaultAgentPort,
-        bindHost: String = defaultBindHost
+        bindHost: String = defaultBindHost,
+        extraRtspPort: Int? = nil
     ) throws -> [EasyTierPortForwardRule] {
         let stripped = EasyTierPeerHelpers.stripCidrSuffix(targetVirtualIp)
         let validatedHost = try DeviceProfile.validateHostAddress(stripped)
@@ -234,8 +236,33 @@ public enum EasyTierNoTunConfigBuilder {
             throw RemoteDeskError.outOfRange("端口号必须在 1 到 65535 之间。")
         }
 
-        let tcpPorts = deduplicated([defaultHttpsPort, sunshinePort, agentPort, defaultRtspPort])
-        let udpPorts = deduplicated([defaultVideoUdpPort, defaultControlUdpPort, defaultAudioUdpPort, defaultRtspPort])
+        var rawTcpPorts: [Int] = [defaultHttpsPort, sunshinePort, agentPort, defaultRtspPort]
+        var rawUdpPorts: [Int] = [defaultVideoUdpPort, defaultControlUdpPort, defaultAudioUdpPort, defaultRtspPort]
+
+        // When Sunshine is configured on a non-default base HTTP port, derive its relative offsets too.
+        if sunshinePort != defaultSunshinePort {
+            let derivedHttps = sunshinePort - 5
+            let derivedVideo = sunshinePort + 9
+            let derivedControl = sunshinePort + 10
+            let derivedAudio = sunshinePort + 11
+            let derivedRtsp = sunshinePort + 21
+            if (1...65535).contains(derivedHttps) { rawTcpPorts.append(derivedHttps) }
+            if (1...65535).contains(derivedRtsp) {
+                rawTcpPorts.append(derivedRtsp)
+                rawUdpPorts.append(derivedRtsp)
+            }
+            if (1...65535).contains(derivedVideo) { rawUdpPorts.append(derivedVideo) }
+            if (1...65535).contains(derivedControl) { rawUdpPorts.append(derivedControl) }
+            if (1...65535).contains(derivedAudio) { rawUdpPorts.append(derivedAudio) }
+        }
+
+        if let extraRtspPort, (1...65535).contains(extraRtspPort) {
+            rawTcpPorts.append(extraRtspPort)
+            rawUdpPorts.append(extraRtspPort)
+        }
+
+        let tcpPorts = deduplicated(rawTcpPorts)
+        let udpPorts = deduplicated(rawUdpPorts)
 
         var rules: [EasyTierPortForwardRule] = []
         rules.reserveCapacity(tcpPorts.count + udpPorts.count)
@@ -260,6 +287,118 @@ public enum EasyTierNoTunConfigBuilder {
         return rules
     }
 
+    /// Builds an EasyTier v2.7+ `api.config.ConfigRpcService` / `patch_config` JSON payload
+    /// that atomically replaces all `port_forwards` in-place (CLEAR + ADD) without restarting the instance.
+    public static func buildPortForwardPatchJson(
+        rules: [EasyTierPortForwardRule],
+        instanceName: String? = defaultInstanceName
+    ) throws -> String {
+        var patchItems: [[String: Any]] = [
+            ["action": "CLEAR"]
+        ]
+        patchItems.reserveCapacity(rules.count + 1)
+
+        for rule in rules {
+            let bindObj = try encodeProtoSocketAddr(rule.bindAddr)
+            let dstObj = try encodeProtoSocketAddr(rule.dstAddr)
+            let socketType = rule.proto == .tcp ? "TCP" : "UDP"
+            patchItems.append([
+                "action": "ADD",
+                "cfg": [
+                    "bind_addr": bindObj,
+                    "dst_addr": dstObj,
+                    "socket_type": socketType,
+                ],
+            ])
+        }
+
+        var root: [String: Any] = [
+            "patch": [
+                "port_forwards": patchItems,
+            ],
+        ]
+        if let rawName = instanceName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            root["instance"] = [
+                "instance_selector": [
+                    "name": EasyTierPeerHelpers.sanitizeHostname(rawName),
+                ],
+            ]
+        }
+
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw RemoteDeskError.invalidData("无法序列化 EasyTier port_forward 热更新 JSON。")
+        }
+        return json
+    }
+
+    /// Parses `"host:port"` or `"[ipv6]:port"` into EasyTier protobuf `common.SocketAddr` JSON object.
+    internal static func encodeProtoSocketAddr(_ address: String) throws -> [String: Any] {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw RemoteDeskError.validationError("SocketAddr 不能为空。")
+        }
+
+        let host: String
+        let portString: String
+        if trimmed.hasPrefix("[") {
+            guard let closeIdx = trimmed.firstIndex(of: "]") else {
+                throw RemoteDeskError.validationError("无效的 IPv6 SocketAddr：\(trimmed)")
+            }
+            host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+            let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+            guard afterBracket.hasPrefix(":") else {
+                throw RemoteDeskError.validationError("IPv6 SocketAddr 缺少端口：\(trimmed)")
+            }
+            portString = String(afterBracket.dropFirst())
+        } else {
+            guard let colonIdx = trimmed.lastIndex(of: ":") else {
+                throw RemoteDeskError.validationError("SocketAddr 缺少端口：\(trimmed)")
+            }
+            host = String(trimmed[..<colonIdx])
+            portString = String(trimmed[trimmed.index(after: colonIdx)...])
+        }
+
+        guard let port = Int(portString), (1...65535).contains(port) else {
+            throw RemoteDeskError.validationError("SocketAddr 端口无效：\(trimmed)")
+        }
+
+        var ipv4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &ipv4) }) == 1 {
+            // EasyTier common.Ipv4Addr.addr uses u32::from_be_bytes(octets), i.e. host-order uint32 of big-endian IP.
+            let addrHostOrder = UInt32(bigEndian: ipv4.s_addr)
+            return [
+                "ipv4": ["addr": addrHostOrder],
+                "port": port,
+            ]
+        }
+
+        var ipv6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET6, $0, &ipv6) }) == 1 {
+            let parts: [UInt32] = withUnsafeBytes(of: &ipv6) { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                return (0..<4).map { idx in
+                    let base = idx * 4
+                    return (UInt32(bytes[base]) << 24)
+                        | (UInt32(bytes[base + 1]) << 16)
+                        | (UInt32(bytes[base + 2]) << 8)
+                        | UInt32(bytes[base + 3])
+                }
+            }
+            return [
+                "ipv6": [
+                    "part1": parts[0],
+                    "part2": parts[1],
+                    "part3": parts[2],
+                    "part4": parts[3],
+                ],
+                "port": port,
+            ]
+        }
+
+        throw RemoteDeskError.validationError("SocketAddr 包含无法解析的 IP 地址：\(trimmed)")
+    }
+
     public static func build(
         networkName: String,
         networkSecret: String,
@@ -268,6 +407,7 @@ public enum EasyTierNoTunConfigBuilder {
         targetVirtualIp: String? = nil,
         sunshinePort: Int = defaultSunshinePort,
         agentPort: Int = defaultAgentPort,
+        extraRtspPort: Int? = nil,
         hostname: String? = nil,
         instanceName: String = defaultInstanceName,
         enableEncryption: Bool = true,
@@ -279,7 +419,8 @@ public enum EasyTierNoTunConfigBuilder {
             rules = try defaultPortForwards(
                 targetVirtualIp: rawTarget,
                 sunshinePort: sunshinePort,
-                agentPort: agentPort
+                agentPort: agentPort,
+                extraRtspPort: extraRtspPort
             )
         } else {
             rules = []
@@ -308,6 +449,7 @@ public enum EasyTierNoTunConfigBuilder {
         targetVirtualIp: String? = nil,
         sunshinePort: Int = defaultSunshinePort,
         agentPort: Int = defaultAgentPort,
+        extraRtspPort: Int? = nil,
         hostname: String? = nil,
         instanceName: String = defaultInstanceName,
         enableEncryption: Bool = true
@@ -320,6 +462,7 @@ public enum EasyTierNoTunConfigBuilder {
             targetVirtualIp: targetVirtualIp,
             sunshinePort: sunshinePort,
             agentPort: agentPort,
+            extraRtspPort: extraRtspPort,
             hostname: hostname,
             instanceName: instanceName,
             enableEncryption: enableEncryption
@@ -331,6 +474,7 @@ public enum EasyTierNoTunConfigBuilder {
         targetVirtualIp: String? = nil,
         sunshinePort: Int = defaultSunshinePort,
         agentPort: Int = defaultAgentPort,
+        extraRtspPort: Int? = nil,
         hostname: String? = nil,
         instanceName: String = defaultInstanceName,
         enableEncryption: Bool = true
@@ -344,6 +488,7 @@ public enum EasyTierNoTunConfigBuilder {
             targetVirtualIp: targetVirtualIp,
             sunshinePort: sunshinePort,
             agentPort: agentPort,
+            extraRtspPort: extraRtspPort,
             hostname: hostname,
             instanceName: instanceName,
             enableEncryption: enableEncryption

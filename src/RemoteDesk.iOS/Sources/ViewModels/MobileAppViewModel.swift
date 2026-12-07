@@ -241,6 +241,7 @@ public final class MobileAppViewModel: ObservableObject {
     private var activeTunnelTargetIp: String?
     private var activeTunnelSunshinePort: Int = 47989
     private var activeTunnelAgentPort: Int = AgentIpcConstants.defaultAgentPort
+    private var lastRouteFailureReason: String?
     private var heartbeatTimer: Timer?
     private var isBootstrappingInitialState: Bool = false
     private var hasCompletedInitialSceneBoot: Bool = false
@@ -907,15 +908,16 @@ public final class MobileAppViewModel: ObservableObject {
             }
 
             // 2. Fall back to EasyTier no-tun local 127.0.0.1 port_forward tunnel
-            let virtualIp = synced.virtualIpv4.trimmingCharacters(in: .whitespacesAndNewlines)
+            let virtualIp = EasyTierPeerHelpers.stripCidrSuffix(synced.virtualIpv4)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !virtualIp.isEmpty {
                 connectingStatusMessage = "正在建立 EasyTier no-tun 隧道 (\(virtualIp))…"
-                let tunnelReady = await configureAndAwaitNoTunTunnel(
+                let tunnelResult = await configureAndAwaitNoTunTunnel(
                     targetVirtualIp: virtualIp,
                     sunshinePort: sunshinePort,
                     agentPort: agentPort
                 )
-                if tunnelReady {
+                if tunnelResult.ready {
                     let (ok, info, _) = await peerClient.getInfo(
                         targetHost: "127.0.0.1",
                         agentPort: agentPort,
@@ -932,9 +934,11 @@ public final class MobileAppViewModel: ObservableObject {
                         peerInfo: ok ? info : nil
                     )
                 }
+                lastRouteFailureReason = tunnelResult.failureReason
+                return nil
             }
 
-            // 3. Final direct fallback if neither LAN probe nor EasyTier succeeded
+            // 3. Final direct fallback only when no virtual IP is registered
             return ResolvedRoute(
                 targetHost: dev.primaryHost,
                 linkHint: dev.linkBadgeText,
@@ -949,11 +953,16 @@ public final class MobileAppViewModel: ObservableObject {
         // Manual device: check if hostAddress matches an EasyTier virtual IP
         let host = dev.primaryHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let isMeshPeerIp = easyTierPeerRows.contains {
-            !$0.isSelf && $0.peer.virtualIpv4.caseInsensitiveCompare(host) == .orderedSame
+            !$0.isSelf && EasyTierPeerHelpers.stripCidrSuffix($0.peer.virtualIpv4).caseInsensitiveCompare(host) == .orderedSame
         }
         if isMeshPeerIp || (easyTierRunning && isPrivateMeshIp(host)) {
             connectingStatusMessage = "正在通过 EasyTier no-tun 转发至 \(host)…"
-            if await configureAndAwaitNoTunTunnel(targetVirtualIp: host, sunshinePort: 47989, agentPort: AgentIpcConstants.defaultAgentPort) {
+            let tunnelResult = await configureAndAwaitNoTunTunnel(
+                targetVirtualIp: host,
+                sunshinePort: 47989,
+                agentPort: AgentIpcConstants.defaultAgentPort
+            )
+            if tunnelResult.ready {
                 return ResolvedRoute(
                     targetHost: "127.0.0.1",
                     linkHint: "EasyTier 隧道",
@@ -963,6 +972,10 @@ public final class MobileAppViewModel: ObservableObject {
                     agentPort: AgentIpcConstants.defaultAgentPort,
                     peerInfo: nil
                 )
+            }
+            if isMeshPeerIp {
+                lastRouteFailureReason = tunnelResult.failureReason
+                return nil
             }
         }
 
@@ -992,6 +1005,7 @@ public final class MobileAppViewModel: ObservableObject {
         }
 
         isConnectingOrPairing = true
+        lastRouteFailureReason = nil
         connectingStatusMessage = "正在解析连接路径…"
         defer {
             isConnectingOrPairing = false
@@ -999,7 +1013,7 @@ public final class MobileAppViewModel: ObservableObject {
         }
 
         guard let route = await resolveRouteForDevice(dev) else {
-            showBanner("无法解析「\(dev.displayName)」的有效网络路径。", tone: .danger)
+            showBanner(lastRouteFailureReason ?? "无法解析「\(dev.displayName)」的有效网络路径。", tone: .danger)
             return
         }
 
@@ -1042,8 +1056,21 @@ public final class MobileAppViewModel: ObservableObject {
             if let peerCtx = peerContext {
                 connectingStatusMessage = "正在核验设备配对状态…"
                 let gsClient = makeGameStreamClient()
-                let info = try? await gsClient.getServerInfo(host: route.targetHost)
-                if info?.pairStatus != 1 {
+                let serverInfo: GameStreamServerInfo
+                do {
+                    serverInfo = try await gsClient.getServerInfo(host: route.targetHost)
+                } catch {
+                    let routeLabel = route.usingEasyTierTunnel
+                        ? "\(route.targetHost) → \(route.targetVirtualIp ?? dev.primaryHost)"
+                        : route.targetHost
+                    let agentHint = route.peerInfo != nil ? "（守护端口 \(route.agentPort) 可达，Sunshine 未响应）" : "（守护端口与 Sunshine 均未响应）"
+                    showBanner(
+                        "无法连接「\(dev.displayName)」的 Sunshine 服务（\(routeLabel):47984/47989）\(agentHint)：\(error.localizedDescription)",
+                        tone: .danger
+                    )
+                    return
+                }
+                if serverInfo.pairStatus != 1 {
                     connectingStatusMessage = "正在进行零 PIN 安全配对…"
                     let pairResult = await autoPairOrchestrator.nativeAutoPair(
                         gsClient: gsClient,
@@ -1060,7 +1087,8 @@ public final class MobileAppViewModel: ObservableObject {
                         showBanner(pairResult.message, tone: .warning)
                         return
                     case .failed:
-                        showBanner("自动配对提示：\(pairResult.message)", tone: .warning)
+                        showBanner("自动配对失败：\(pairResult.message)", tone: .danger)
+                        return
                     case .succeeded:
                         securityPinPromptDevice = nil
                         connectSecurityPinInput = ""
@@ -1461,7 +1489,10 @@ public final class MobileAppViewModel: ObservableObject {
         defer { isStartingEasyTier = false }
 
         do {
-            let targetIp = activeTunnelTargetIp ?? remoteSyncedDevices.first(where: { $0.isOnline && !$0.virtualIpv4.isEmpty })?.virtualIpv4
+            let rawTargetIp = activeTunnelTargetIp ?? remoteSyncedDevices.first(where: { $0.isOnline && !$0.virtualIpv4.isEmpty })?.virtualIpv4
+            let targetIp = rawTargetIp.map {
+                EasyTierPeerHelpers.stripCidrSuffix($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }.flatMap { $0.isEmpty ? nil : $0 }
             let noTunCfg = try buildNoTunConfig(
                 from: config,
                 targetVirtualIp: targetIp,
@@ -1470,9 +1501,11 @@ public final class MobileAppViewModel: ObservableObject {
             )
             // Offload Rust FFI startup (Tokio runtime + UDP sockets) off @MainActor so the UI
             // remains responsive and iOS can present Local Network permission prompts cleanly.
+            // Use startOrHotPatch so a silent refresh never cold-restarts an already-running instance.
             try await Task.detached(priority: .utility) {
-                try bridge.start(config: noTunCfg)
+                try bridge.startOrHotPatch(config: noTunCfg)
             }.value
+            activeTunnelTargetIp = targetIp
             easyTierRunning = true
             easyTierDetailMessage = "EasyTier no-tun 隧道运行中（无需 VPN 权限）"
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -1561,18 +1594,26 @@ public final class MobileAppViewModel: ObservableObject {
         targetVirtualIp: String,
         sunshinePort: Int,
         agentPort: Int
-    ) async -> Bool {
+    ) async -> (ready: Bool, failureReason: String?) {
+        let cleanTargetIp = EasyTierPeerHelpers.stripCidrSuffix(targetVirtualIp)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTargetIp.isEmpty else {
+            return (false, "目标设备缺少有效的 EasyTier 虚拟 IP。")
+        }
+
         let bridge = easyTierBridge
         let available = await Task.detached(priority: .utility) { bridge.isAvailable }.value
-        guard available,
-              let config = settings.easyTier,
+        guard available else {
+            return (false, "当前构建未包含 EasyTier FFI 原生库，无法建立 no-tun 隧道。")
+        }
+        guard let config = settings.easyTier,
               !config.networkName.isEmpty,
               !config.networkSecret.isEmpty else {
-            return false
+            return (false, "尚未配置 EasyTier 组网参数，请先登录同步账号或手动填写组网信息。")
         }
 
         let needsReconfigure = !easyTierRunning ||
-            activeTunnelTargetIp?.caseInsensitiveCompare(targetVirtualIp) != .orderedSame ||
+            activeTunnelTargetIp?.caseInsensitiveCompare(cleanTargetIp) != .orderedSame ||
             activeTunnelSunshinePort != sunshinePort ||
             activeTunnelAgentPort != agentPort
 
@@ -1583,7 +1624,7 @@ public final class MobileAppViewModel: ObservableObject {
                     let displayName = localDisplayName
                     try await Task.detached(priority: .utility) {
                         try bridge.reconfigure(
-                            forTargetVirtualIp: targetVirtualIp,
+                            forTargetVirtualIp: cleanTargetIp,
                             sunshinePort: sunshinePort,
                             agentPort: agentPort,
                             meshConfig: mesh,
@@ -1594,38 +1635,69 @@ public final class MobileAppViewModel: ObservableObject {
                 } else {
                     let noTunCfg = try buildNoTunConfig(
                         from: config,
-                        targetVirtualIp: targetVirtualIp,
+                        targetVirtualIp: cleanTargetIp,
                         sunshinePort: sunshinePort,
                         agentPort: agentPort
                     )
                     try await Task.detached(priority: .utility) {
-                        try bridge.start(config: noTunCfg)
+                        try bridge.startOrHotPatch(config: noTunCfg)
                     }.value
                 }
-                activeTunnelTargetIp = targetVirtualIp
+                activeTunnelTargetIp = cleanTargetIp
                 activeTunnelSunshinePort = sunshinePort
                 activeTunnelAgentPort = agentPort
                 easyTierRunning = true
             } catch {
-                return false
+                return (false, "EasyTier no-tun 端口转发配置失败：\(error.localizedDescription)")
             }
         }
 
-        // Allow brief time for local port_forward listener + peer route handshake
-        for _ in 0..<8 {
+        // Verify BOTH local virtual IPv4 (required for EasyTier smoltcp DataPlaneRuntime readiness)
+        // AND the target peer route are present. When hot-patched on an already-running instance,
+        // this succeeds on iteration 0 (~1ms). On a cold DHCP start, wait up to 12 seconds.
+        var lastLocalIp: String? = nil
+        var lastPeerCount = 0
+        for attempt in 0..<48 {
             let infos = await Task.detached(priority: .utility) {
                 (try? bridge.collectNetworkInfos()) ?? []
             }.value
-            let peers = infos.flatMap(\.peers)
-            let hasPeer = peers.contains {
-                !$0.isSelf && $0.virtualIpv4.caseInsensitiveCompare(targetVirtualIp) == .orderedSame
+            let localIpv4 = infos.compactMap(\.localVirtualIpv4)
+                .map { EasyTierPeerHelpers.stripCidrSuffix($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty })
+            if let localIpv4 {
+                lastLocalIp = localIpv4
+                easyTierVirtualIpv4 = localIpv4
             }
-            if hasPeer {
-                return true
+            let peers = infos.flatMap(\.peers)
+            lastPeerCount = peers.count
+            let hasPeer = peers.contains {
+                !$0.isSelf && EasyTierPeerHelpers.stripCidrSuffix($0.virtualIpv4).caseInsensitiveCompare(cleanTargetIp) == .orderedSame
+            }
+            if localIpv4 != nil && hasPeer {
+                easyTierDetailMessage = "no-tun 运行中 · 已发现 \(peers.count) 个节点"
+                rebuildEasyTierPeerRows(from: peers)
+                return (true, nil)
+            }
+            if attempt >= 2 {
+                if localIpv4 == nil {
+                    connectingStatusMessage = "正在等待 EasyTier 分配本机虚拟 IP…"
+                } else {
+                    connectingStatusMessage = "虚拟 IP \(localIpv4!) 已就绪，正在等待发现节点 \(cleanTargetIp)…"
+                }
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
-        return easyTierRunning
+
+        if let lastLocalIp {
+            return (
+                false,
+                "EasyTier 隧道尚未发现目标节点 \(cleanTargetIp) 的路由（本机虚拟 IP：\(lastLocalIp)，已发现 \(lastPeerCount) 个节点），请确认目标主机在线并重试。"
+            )
+        }
+        return (
+            false,
+            "EasyTier 尚未分配本机虚拟 IP（DHCP 初始化中，已发现 \(lastPeerCount) 个节点），请等待数秒后重试连接。"
+        )
     }
 
     private func buildNoTunConfig(

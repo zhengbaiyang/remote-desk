@@ -263,6 +263,8 @@ class RemoteSessionController(
     private var launchedRemoteStream = false
     private var firstFrameReceived = false
     private var syncLockAcquired = false
+    private var peerChannelReachable = true
+    private var currentConnectStage = "初始化原生串流引擎"
     private var peerLockAcquired = false
     private var lastClipboardSha256: String? = null
     private var lastLocalClipboardText: String? = null
@@ -381,12 +383,13 @@ class RemoteSessionController(
     }
 
     private suspend fun runConnectFlow(generation: Int, cancelExisting: Boolean) {
+        peerChannelReachable = true
         val opts = _uiState.value.currentOptions
         setConnecting(
             "正在初始化原生串流引擎…",
-            "目标主机 ${launch.targetHost} · ${opts.width}×${opts.height} @ ${opts.fps}fps",
+            "目标主机 ${diagnosticRouteSummary()} · ${opts.width}×${opts.height} @ ${opts.fps}fps",
         )
-        armConnectWatchdog(generation)
+        armConnectWatchdog(generation, timeoutSeconds = 25, phaseLabel = "控制通道握手")
 
         try {
             val id = identity ?: withContext(Dispatchers.IO) {
@@ -419,7 +422,7 @@ class RemoteSessionController(
 
             val pCtx = launch.peerContext
             val pClient = peerClient
-            if (pCtx != null && pClient != null && _uiState.value.autoMatchResolution) {
+            if (pCtx != null && pClient != null && _uiState.value.autoMatchResolution && peerChannelReachable) {
                 displayApplyAttempted = true
                 setConnecting("正在匹配远程显示器分辨率…", "${opts.width}×${opts.height} @ ${opts.fps}Hz")
                 val disp = withContext(Dispatchers.IO) {
@@ -548,7 +551,8 @@ class RemoteSessionController(
             val (viewW, viewH) = hostView?.currentSurfaceSize() ?: (1920 to 1080)
             val isRemoteNet = launch.usingEasyTierTunnel || !linkHint.contains("局域网")
 
-            setConnecting("正在建立加密音视频通道…", "握手 RTSP / ENet 媒体传输流")
+            armConnectWatchdog(generation, timeoutSeconds = 25, phaseLabel = "加密媒体通道建立")
+            setConnecting("正在建立加密音视频通道…", "握手 RTSP / ENet 媒体传输流 (${diagnosticRouteSummary()})")
             withContext(Dispatchers.IO) {
                 session.start(
                     surface = surface,
@@ -644,14 +648,23 @@ class RemoteSessionController(
         }
     }
 
-    private fun armConnectWatchdog(generation: Int) {
+    private fun diagnosticRouteSummary(): String {
+        val vip = launch.targetVirtualIp?.trim().orEmpty()
+        return if (launch.usingEasyTierTunnel && vip.isNotEmpty()) {
+            "${launch.targetHost} → $vip ($linkHint)"
+        } else {
+            "${launch.targetHost} ($linkHint)"
+        }
+    }
+
+    private fun armConnectWatchdog(generation: Int, timeoutSeconds: Int = 25, phaseLabel: String = "加密媒体通道建立") {
         connectWatchdogJob?.cancel()
         connectWatchdogJob = scope.launch {
-            delay(20_000L)
+            delay(timeoutSeconds * 1000L)
             handleWatchdogTimeout(
                 generation = generation,
                 title = "远控连接超时",
-                detail = "20 秒内未能建立加密媒体通道，已自动释放远控锁并清理会话，请重试连接。",
+                detail = "$timeoutSeconds 秒内未能完成$phaseLabel（卡在：$currentConnectStage，路径：${diagnosticRouteSummary()}），已自动释放远控锁并清理会话，请重试连接。",
             )
         }
     }
@@ -659,11 +672,11 @@ class RemoteSessionController(
     private fun armFirstFrameWatchdog(generation: Int) {
         firstFrameWatchdogJob?.cancel()
         firstFrameWatchdogJob = scope.launch {
-            delay(10_000L)
+            delay(12_000L)
             handleWatchdogTimeout(
                 generation = generation,
                 title = "等待首帧画面超时",
-                detail = "已握手但 10 秒内未收到视频帧，已自动释放远控锁，请检查 UDP 47998-48010 端口后重试。",
+                detail = "已握手但 12 秒内未收到视频帧（路径：${diagnosticRouteSummary()}），已自动释放远控锁，请检查 UDP 47998-48010 端口后重试。",
             )
         }
     }
@@ -1114,6 +1127,7 @@ class RemoteSessionController(
             return true to null
         }
         if (res.error == "NETWORK_ERROR") {
+            peerChannelReachable = false
             return true to null
         }
         return false to res.message
@@ -1177,6 +1191,7 @@ class RemoteSessionController(
     // MARK: - Status & Toast
 
     private fun setConnecting(title: String, detail: String) {
+        currentConnectStage = if (detail.isEmpty()) title else "$title · $detail"
         _uiState.update {
             it.copy(
                 statusDotColor = Color(0xFFFF9F0A),

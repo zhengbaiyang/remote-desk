@@ -302,6 +302,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
     private var activeTunnelTargetIp: String? = null
     private var activeTunnelSunshinePort: Int = 47989
     private var activeTunnelAgentPort: Int = AgentIpcConstants.DEFAULT_AGENT_PORT
+    private var lastRouteFailureReason: String? = null
     private var pollingJob: Job? = null
     private var syncMutationVersion: Long = 0L
 
@@ -986,10 +987,10 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
 
-            val virtualIp = synced.virtualIpv4.trim()
+            val virtualIp = EasyTierPeerHelpers.stripCidrSuffix(synced.virtualIpv4).trim()
             if (virtualIp.isNotEmpty()) {
                 _uiState.update { it.copy(connectingStatusMessage = "正在建立 EasyTier no-tun 隧道 ($virtualIp)…") }
-                val tunnelReady = configureAndAwaitNoTunTunnel(
+                val (tunnelReady, failureReason) = configureAndAwaitNoTunTunnel(
                     targetVirtualIp = virtualIp,
                     sunshinePort = sunshinePort,
                     agentPort = agentPort,
@@ -1013,6 +1014,8 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                         peerInfo = if (res.ok) res.info else null,
                     )
                 }
+                lastRouteFailureReason = failureReason
+                return null
             }
 
             return ResolvedRoute(
@@ -1028,11 +1031,12 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
 
         val host = dev.primaryHost.trim()
         val isMeshPeerIp = state.easyTierPeerRows.any {
-            !it.isSelf && it.peer.virtualIpv4.equals(host, ignoreCase = true)
+            !it.isSelf && EasyTierPeerHelpers.stripCidrSuffix(it.peer.virtualIpv4).equals(host, ignoreCase = true)
         }
         if (isMeshPeerIp || (state.easyTierRunning && isPrivateMeshIp(host))) {
             _uiState.update { it.copy(connectingStatusMessage = "正在通过 EasyTier no-tun 转发至 $host…") }
-            if (configureAndAwaitNoTunTunnel(host, 47989, AgentIpcConstants.DEFAULT_AGENT_PORT)) {
+            val (tunnelReady, failureReason) = configureAndAwaitNoTunTunnel(host, 47989, AgentIpcConstants.DEFAULT_AGENT_PORT)
+            if (tunnelReady) {
                 return ResolvedRoute(
                     targetHost = "127.0.0.1",
                     linkHint = "EasyTier 隧道",
@@ -1042,6 +1046,10 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     agentPort = AgentIpcConstants.DEFAULT_AGENT_PORT,
                     peerInfo = null,
                 )
+            }
+            if (isMeshPeerIp) {
+                lastRouteFailureReason = failureReason
+                return null
             }
         }
 
@@ -1079,9 +1087,10 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             try {
+                lastRouteFailureReason = null
                 val route = resolveRouteForDevice(dev)
                 if (route == null) {
-                    showBanner("无法解析「${dev.displayName}」的有效网络路径。", RDBadgeTone.DANGER)
+                    showBanner(lastRouteFailureReason ?: "无法解析「${dev.displayName}」的有效网络路径。", RDBadgeTone.DANGER)
                     return@launch
                 }
 
@@ -1127,14 +1136,33 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     if (peerContext != null) {
                         _uiState.update { it.copy(connectingStatusMessage = "正在核验设备配对状态…") }
                         val gsClient = makeGameStreamClient()
+                        var infoError: Exception? = null
                         val info = withContext(Dispatchers.IO) {
                             try {
                                 gsClient.getServerInfo(route.targetHost)
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                infoError = e
                                 null
                             }
                         }
-                        if (info?.pairStatus != 1) {
+                        if (info == null) {
+                            val routeLabel = if (route.usingEasyTierTunnel) {
+                                "${route.targetHost} → ${route.targetVirtualIp ?: dev.primaryHost}"
+                            } else {
+                                route.targetHost
+                            }
+                            val agentHint = if (route.peerInfo != null) {
+                                "（守护端口 ${route.agentPort} 可达，Sunshine 未响应）"
+                            } else {
+                                "（守护端口与 Sunshine 均未响应）"
+                            }
+                            showBanner(
+                                "无法连接「${dev.displayName}」的 Sunshine 服务（$routeLabel:47984/47989）$agentHint：${infoError?.message ?: "连接超时"}",
+                                RDBadgeTone.DANGER,
+                            )
+                            return@launch
+                        }
+                        if (info.pairStatus != 1) {
                             _uiState.update { it.copy(connectingStatusMessage = "正在进行零 PIN 安全配对…") }
                             val pairResult = withContext(Dispatchers.IO) {
                                 autoPairOrchestrator.nativeAutoPair(
@@ -1160,7 +1188,8 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                                     return@launch
                                 }
                                 AutoPairStatus.Failed -> {
-                                    showBanner("自动配对提示：${pairResult.message}", RDBadgeTone.WARNING)
+                                    showBanner("自动配对失败：${pairResult.message}", RDBadgeTone.DANGER)
+                                    return@launch
                                 }
                                 AutoPairStatus.Succeeded -> {
                                     _uiState.update {
@@ -1678,8 +1707,9 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             try {
-                val targetIp = activeTunnelTargetIp
+                val rawTargetIp = activeTunnelTargetIp
                     ?: state.remoteSyncedDevices.firstOrNull { it.isOnline && it.virtualIpv4.isNotEmpty() }?.virtualIpv4
+                val targetIp = rawTargetIp?.let { EasyTierPeerHelpers.stripCidrSuffix(it).trim() }?.ifEmpty { null }
                 val noTunCfg = buildNoTunConfig(
                     config = config,
                     targetVirtualIp = targetIp,
@@ -1687,8 +1717,11 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     agentPort = activeTunnelAgentPort,
                 )
                 withContext(Dispatchers.IO) {
-                    easyTierBridge.start(noTunCfg)
+                    if (!easyTierBridge.isRunning || easyTierBridge.currentConfig != noTunCfg) {
+                        easyTierBridge.start(noTunCfg)
+                    }
                 }
+                activeTunnelTargetIp = targetIp
                 _uiState.update {
                     it.copy(
                         easyTierRunning = true,
@@ -1802,15 +1835,22 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
         targetVirtualIp: String,
         sunshinePort: Int,
         agentPort: Int,
-    ): Boolean {
+    ): Pair<Boolean, String?> {
+        val cleanTargetIp = EasyTierPeerHelpers.stripCidrSuffix(targetVirtualIp).trim()
+        if (cleanTargetIp.isEmpty()) {
+            return false to "目标设备缺少有效的 EasyTier 虚拟 IP。"
+        }
         val state = _uiState.value
         val config = state.settings.easyTier
-        if (!easyTierBridge.isAvailable || config == null || config.networkName.isEmpty() || config.networkSecret.isEmpty()) {
-            return false
+        if (!easyTierBridge.isAvailable) {
+            return false to "当前构建未包含 EasyTier FFI 原生库，无法建立 no-tun 隧道。"
+        }
+        if (config == null || config.networkName.isEmpty() || config.networkSecret.isEmpty()) {
+            return false to "尚未配置 EasyTier 组网参数，请先登录同步账号或手动填写组网信息。"
         }
 
         val needsReconfigure = !state.easyTierRunning ||
-            !activeTunnelTargetIp.equals(targetVirtualIp, ignoreCase = true) ||
+            !activeTunnelTargetIp.equals(cleanTargetIp, ignoreCase = true) ||
             activeTunnelSunshinePort != sunshinePort ||
             activeTunnelAgentPort != agentPort
 
@@ -1820,7 +1860,7 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     val mesh = state.settings.account?.meshConfig
                     if (mesh != null) {
                         easyTierBridge.reconfigure(
-                            targetVirtualIp = targetVirtualIp,
+                            targetVirtualIp = cleanTargetIp,
                             sunshinePort = sunshinePort,
                             agentPort = agentPort,
                             meshConfig = mesh,
@@ -1830,23 +1870,25 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     } else {
                         val noTunCfg = buildNoTunConfig(
                             config = config,
-                            targetVirtualIp = targetVirtualIp,
+                            targetVirtualIp = cleanTargetIp,
                             sunshinePort = sunshinePort,
                             agentPort = agentPort,
                         )
                         easyTierBridge.start(noTunCfg)
                     }
                 }
-                activeTunnelTargetIp = targetVirtualIp
+                activeTunnelTargetIp = cleanTargetIp
                 activeTunnelSunshinePort = sunshinePort
                 activeTunnelAgentPort = agentPort
                 _uiState.update { it.copy(easyTierRunning = true) }
-            } catch (_: Exception) {
-                return false
+            } catch (e: Exception) {
+                return false to "EasyTier no-tun 端口转发配置失败：${e.message ?: "未知错误"}"
             }
         }
 
-        repeat(8) {
+        var lastLocalIp: String? = null
+        var lastPeerCount = 0
+        repeat(48) { attempt ->
             val infos = withContext(Dispatchers.IO) {
                 try {
                     easyTierBridge.collectNetworkInfos()
@@ -1854,14 +1896,37 @@ class MobileAppViewModel(application: Application) : AndroidViewModel(applicatio
                     emptyList()
                 }
             }
-            val peers = infos.flatMap { it.peers }
-            val hasPeer = peers.any {
-                !it.isSelf && it.virtualIpv4.equals(targetVirtualIp, ignoreCase = true)
+            val localIpv4 = infos.mapNotNull { it.localVirtualIpv4 }
+                .map { EasyTierPeerHelpers.stripCidrSuffix(it).trim() }
+                .firstOrNull { it.isNotEmpty() }
+            if (localIpv4 != null) {
+                lastLocalIp = localIpv4
+                _uiState.update { it.copy(easyTierVirtualIpv4 = localIpv4) }
             }
-            if (hasPeer) return true
+            val peers = infos.flatMap { it.peers }
+            lastPeerCount = peers.size
+            val hasPeer = peers.any {
+                !it.isSelf && EasyTierPeerHelpers.stripCidrSuffix(it.virtualIpv4).equals(cleanTargetIp, ignoreCase = true)
+            }
+            if (localIpv4 != null && hasPeer) {
+                return true to null
+            }
+            if (attempt >= 2) {
+                val msg = if (localIpv4 == null) {
+                    "正在等待 EasyTier 分配本机虚拟 IP…"
+                } else {
+                    "虚拟 IP $localIpv4 已就绪，正在等待发现节点 $cleanTargetIp…"
+                }
+                _uiState.update { it.copy(connectingStatusMessage = msg) }
+            }
             delay(250L)
         }
-        return _uiState.value.easyTierRunning
+        val reason = if (lastLocalIp != null) {
+            "EasyTier 隧道尚未发现目标节点 $cleanTargetIp 的路由（本机虚拟 IP：$lastLocalIp，已发现 $lastPeerCount 个节点），请确认目标主机在线并重试。"
+        } else {
+            "EasyTier 尚未分配本机虚拟 IP（DHCP 初始化中，已发现 $lastPeerCount 个节点），请等待数秒后重试连接。"
+        }
+        return false to reason
     }
 
     private fun buildNoTunConfig(

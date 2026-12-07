@@ -79,6 +79,13 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
     public typealias FnCollectNetworkInfos = @convention(c) (UnsafeMutableRawPointer?, UInt) -> Int32
     public typealias FnGetErrorMsg = @convention(c) (UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> Void
     public typealias FnFreeString = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    public typealias FnCallJsonRpc = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafeMutablePointer<UnsafePointer<CChar>?>?
+    ) -> Int32
 
     private let lock = NSLock()
     private var handle: UnsafeMutableRawPointer?
@@ -93,6 +100,7 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
     private var fnCollectNetworkInfos: FnCollectNetworkInfos?
     private var fnGetErrorMsg: FnGetErrorMsg?
     private var fnFreeString: FnFreeString?
+    private var fnCallJsonRpc: FnCallJsonRpc?
 
     public init() {}
 
@@ -134,6 +142,30 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _activeConfig
+    }
+
+    public var supportsJsonRpcHotPatch: Bool {
+        guard (try? ensureLoaded()) != nil else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return fnCallJsonRpc != nil
+    }
+
+    /// Returns true when `next` differs from `existing` solely in `portForwards`
+    /// so `api.config.ConfigRpcService/patch_config` can hot-reload targets without restarting EasyTier.
+    public static func canHotPatchPortForwards(
+        from existing: EasyTierNoTunConfig,
+        to next: EasyTierNoTunConfig
+    ) -> Bool {
+        existing.instanceName == next.instanceName
+            && existing.hostname == next.hostname
+            && existing.networkName == next.networkName
+            && existing.networkSecret == next.networkSecret
+            && existing.virtualIpv4 == next.virtualIpv4
+            && existing.peerUrls == next.peerUrls
+            && existing.enableEncryption == next.enableEncryption
+            && existing.latencyFirst == next.latencyFirst
+            && existing.listeners == next.listeners
     }
 
     public func ensureLoaded(explicitPath: String? = nil) throws {
@@ -259,11 +291,67 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
         }
     }
 
-    /// Reconfigures EasyTier no-tun `[[port_forward]]` rules for the selected target host and restarts the instance.
+    /// Hot-patches `[[port_forward]]` rules on the running EasyTier instance via `call_json_rpc`
+    /// (`api.config.ConfigRpcService` / `patch_config`) without restarting the instance or resetting DHCP/peers.
+    public func patchPortForwards(
+        _ rules: [EasyTierPortForwardRule],
+        instanceName: String? = nil
+    ) throws {
+        try ensureLoaded()
+        lock.lock()
+        defer { lock.unlock() }
+
+        let targetInstance = instanceName
+            ?? _activeConfig?.instanceName
+            ?? EasyTierNoTunConfigBuilder.defaultInstanceName
+        try patchPortForwardsLocked(rules, instanceName: targetInstance)
+        if var active = _activeConfig {
+            active.portForwards = rules
+            _activeConfig = active
+        }
+    }
+
+    /// Starts EasyTier or hot-patches `[[port_forward]]` in-place when already running with identical
+    /// network identity/peers/IP configuration. Avoids cold restarts (and DHCP re-bootstrap stalls).
+    public func startOrHotPatch(config: EasyTierNoTunConfig) throws {
+        let validated = try config.validated()
+        try ensureLoaded()
+
+        lock.lock()
+        let isCurrentlyRunning = _running
+        let existing = _activeConfig
+        let hasRpc = fnCallJsonRpc != nil
+        if isCurrentlyRunning,
+           let existing,
+           Self.canHotPatchPortForwards(from: existing, to: validated) {
+            if existing.portForwards == validated.portForwards {
+                lock.unlock()
+                return
+            }
+            if hasRpc {
+                do {
+                    try patchPortForwardsLocked(validated.portForwards, instanceName: validated.instanceName)
+                    _activeConfig = validated
+                    lock.unlock()
+                    return
+                } catch {
+                    // Fall through to clean cold restart if the underlying Rust instance is no longer ready.
+                }
+            }
+        }
+        lock.unlock()
+
+        try start(config: validated)
+    }
+
+    /// Reconfigures EasyTier no-tun `[[port_forward]]` rules for the selected target host.
+    /// Hot-patches listeners in-place via JSON-RPC when already running with the same mesh config,
+    /// falling back to a full restart only when required.
     public func reconfigure(
         forTargetVirtualIp targetVirtualIp: String?,
         sunshinePort: Int = EasyTierNoTunConfigBuilder.defaultSunshinePort,
         agentPort: Int = EasyTierNoTunConfigBuilder.defaultAgentPort,
+        extraRtspPort: Int? = nil,
         meshConfig: AccountMeshConfig? = nil,
         assignedVirtualIp: String? = nil,
         hostname: String? = nil
@@ -280,6 +368,7 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
                 targetVirtualIp: targetVirtualIp,
                 sunshinePort: sunshinePort,
                 agentPort: agentPort,
+                extraRtspPort: extraRtspPort,
                 hostname: hostname ?? existing?.hostname,
                 instanceName: existing?.instanceName ?? EasyTierNoTunConfigBuilder.defaultInstanceName
             )
@@ -295,7 +384,8 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
                 updated.portForwards = try EasyTierNoTunConfigBuilder.defaultPortForwards(
                     targetVirtualIp: rawTarget,
                     sunshinePort: sunshinePort,
-                    agentPort: agentPort
+                    agentPort: agentPort,
+                    extraRtspPort: extraRtspPort
                 )
             } else {
                 updated.portForwards = []
@@ -305,7 +395,7 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
             throw EasyTierFfiError.invalidConfig("尚未启动 EasyTier 实例且未提供账户组网配置。")
         }
 
-        try start(config: nextConfig)
+        try startOrHotPatch(config: nextConfig)
     }
 
     /// C ABI `struct KeyValuePair { const char* key; const char* value; };` layout.
@@ -394,6 +484,43 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
         fnCollectNetworkInfos = try resolveSymbol(h, "collect_network_infos", as: FnCollectNetworkInfos.self)
         fnGetErrorMsg = try resolveSymbol(h, "get_error_msg", as: FnGetErrorMsg.self)
         fnFreeString = try resolveSymbol(h, "free_string", as: FnFreeString.self)
+        fnCallJsonRpc = try? resolveSymbol(h, "call_json_rpc", as: FnCallJsonRpc.self)
+    }
+
+    private func patchPortForwardsLocked(
+        _ rules: [EasyTierPortForwardRule],
+        instanceName: String
+    ) throws {
+        guard let fnRpc = fnCallJsonRpc else {
+            throw EasyTierFfiError.missingSymbol("call_json_rpc")
+        }
+        guard let fnFree = fnFreeString else {
+            throw EasyTierFfiError.missingSymbol("free_string")
+        }
+
+        let payloadJson = try EasyTierNoTunConfigBuilder.buildPortForwardPatchJson(
+            rules: rules,
+            instanceName: instanceName
+        )
+
+        var outResponse: UnsafePointer<CChar>? = nil
+        let rc: Int32 = "api.config.ConfigRpcService".withCString { servicePtr in
+            "patch_config".withCString { methodPtr in
+                payloadJson.withCString { payloadPtr in
+                    fnRpc(servicePtr, methodPtr, nil, payloadPtr, &outResponse)
+                }
+            }
+        }
+        if let responsePtr = outResponse {
+            fnFree(UnsafeMutablePointer(mutating: responsePtr))
+        }
+        if rc != 0 {
+            throw EasyTierFfiError.ffiCallFailed(
+                operation: "call_json_rpc(patch_config)",
+                code: rc,
+                message: readLastErrorMessageLocked()
+            )
+        }
     }
 
     private func resolveSymbol<T>(_ h: UnsafeMutableRawPointer, _ name: String, as type: T.Type) throws -> T {
@@ -415,13 +542,13 @@ public final class EasyTierFfiBridge: @unchecked Sendable {
             }
         }
 
-        var cStrings: [UnsafeMutablePointer<CChar>?] = instanceNames.map { strdup($0) }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = instanceNames.map { strdup($0) }
         defer {
             for ptr in cStrings {
                 if let ptr { free(ptr) }
             }
         }
-        var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
         return constPtrs.withUnsafeBufferPointer { bufPtr in
             fnRetain(bufPtr.baseAddress, UInt(bufPtr.count))
         }
