@@ -31,9 +31,18 @@ public struct MainTabView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var selectedTab: MobileTab = .devices
+    @State private var selectedTab: MobileTab
 
-    public init() {}
+    public init() {
+        #if targetEnvironment(simulator)
+        if let raw = ProcessInfo.processInfo.environment["REMOTEDESK_INITIAL_TAB"],
+           let tab = MobileTab(rawValue: raw) {
+            _selectedTab = State(initialValue: tab)
+            return
+        }
+        #endif
+        _selectedTab = State(initialValue: .devices)
+    }
 
     private var activePalette: MobilePalette {
         switch vm.themeMode {

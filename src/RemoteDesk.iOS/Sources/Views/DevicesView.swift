@@ -221,10 +221,14 @@ public struct DevicesView: View {
                     Button {
                         Task { await vm.connectDevice(item) }
                     } label: {
-                        Label("连接", systemImage: "play.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 6) {
+                            Image(systemName: "play.fill")
+                                .imageScale(.small)
+                            Text("连接")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
                     .rdGlassProminentButton(tint: palette.accent)
                     .controlSize(.regular)
@@ -233,12 +237,17 @@ public struct DevicesView: View {
                     Button {
                         Task { await vm.pairDevice(item) }
                     } label: {
-                        Label("配对", systemImage: "link.badge.plus")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            Image(systemName: "link.badge.plus")
+                                .imageScale(.small)
+                            Text("配对")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.medium))
                     }
                     .rdGlassButton()
                     .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(vm.isConnectingOrPairing)
 
                     Menu {
@@ -304,19 +313,30 @@ public struct DevicesView: View {
                         Button {
                             vm.presentAddDeviceSheet()
                         } label: {
-                            Label("添加局域网主机", systemImage: "plus")
-                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus")
+                                    .imageScale(.small)
+                                Text("添加局域网主机")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.9)
+                            }
+                            .font(.subheadline.weight(.semibold))
                         }
                         .rdGlassProminentButton(tint: palette.accent)
                         .controlSize(.regular)
+                        .fixedSize(horizontal: true, vertical: false)
 
                         if !vm.isLoggedIn {
-                            Button("登录云同步") {
+                            Button {
                                 onSwitchToNetworkTab?()
+                            } label: {
+                                Text("登录云同步")
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
                             }
-                            .font(.subheadline.weight(.medium))
                             .rdGlassButton()
                             .controlSize(.regular)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }

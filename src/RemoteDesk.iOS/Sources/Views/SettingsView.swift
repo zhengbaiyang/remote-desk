@@ -253,12 +253,16 @@ public struct SettingsView: View {
         Section {
             HStack(spacing: 10) {
                 TextField("设备显示名称", text: $vm.localHostRenameInput)
-                Button("保存名称") {
+                Button {
                     vm.saveLocalDeviceName()
+                } label: {
+                    Text("保存名称")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
                 }
-                .font(.subheadline.weight(.medium))
                 .rdGlassButton(tint: palette.accent)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             LabeledContent("设备密钥") {
@@ -314,15 +318,23 @@ public struct SettingsView: View {
     @ViewBuilder
     private func presetChip(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         if isSelected {
-            Button(title, action: action)
-                .font(.subheadline.weight(.semibold))
-                .rdGlassProminentButton(tint: palette.accent)
-                .controlSize(.small)
+            Button(action: action) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .rdGlassProminentButton(tint: palette.accent)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
         } else {
-            Button(title, action: action)
-                .font(.subheadline.weight(.medium))
-                .rdGlassButton()
-                .controlSize(.small)
+            Button(action: action) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+            }
+            .rdGlassButton()
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 }

@@ -37,22 +37,26 @@ public struct NetworkAccountView: View {
     @ViewBuilder
     private var accountSyncSection: some View {
         Section {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 RDIconWell(
                     systemName: vm.isLoggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle",
                     tint: vm.isLoggedIn ? palette.ready : palette.accent,
                     size: 40
                 )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("账号云同步与 TOFU 认证")
-                        .font(.headline)
-                        .foregroundStyle(palette.ink)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text("账号云同步与 TOFU 认证")
+                            .font(.headline)
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
+                        RDStatusBadge(vm.isLoggedIn ? "已登录" : "未登录", tone: vm.isLoggedIn ? .ready : .neutral)
+                    }
                     Text("自动同步虚拟组网参数、在线主机列表与零 PIN 授权")
                         .font(.caption)
                         .foregroundStyle(palette.muted)
                 }
-                Spacer(minLength: 4)
-                RDStatusBadge(vm.isLoggedIn ? "已登录" : "未登录", tone: vm.isLoggedIn ? .ready : .neutral)
             }
             .padding(.vertical, 2)
 
@@ -119,18 +123,26 @@ public struct NetworkAccountView: View {
                         }
                         Text(vm.isRegisterMode ? "注册并自动组网" : "登录并自动组网")
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
                     .frame(maxWidth: .infinity)
                 }
                 .rdGlassProminentButton(tint: palette.accent)
+                .controlSize(.regular)
                 .disabled(vm.isAuthBusy)
 
                 if vm.showResetTlsTrustButton {
-                    Button("重置 TLS") {
+                    Button {
                         vm.resetTlsTrust()
+                    } label: {
+                        Text("重置 TLS")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
                     }
-                    .font(.subheadline.weight(.medium))
                     .rdGlassButton()
+                    .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -156,38 +168,62 @@ public struct NetworkAccountView: View {
                 .lineLimit(1)
         }
 
-        RDGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
+        RDGlassContainer(spacing: 10) {
+            VStack(spacing: 10) {
                 Button {
                     Task { await vm.syncNow() }
                 } label: {
-                    Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if vm.isSyncingDevices {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .imageScale(.small)
+                        }
+                        Text("立即同步")
+                            .lineLimit(1)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
                 }
                 .rdGlassProminentButton(tint: palette.accent)
-                .controlSize(.small)
+                .controlSize(.regular)
                 .disabled(vm.isSyncingDevices)
 
-                if acct.serverCertThumbprint != nil {
-                    Button("重置 TLS") {
-                        vm.resetTlsTrust()
+                HStack(spacing: 10) {
+                    if acct.serverCertThumbprint != nil {
+                        Button {
+                            vm.resetTlsTrust()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "lock.rotation")
+                                    .imageScale(.small)
+                                Text("重置 TLS")
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .rdGlassButton()
+                        .controlSize(.regular)
                     }
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .rdGlassButton()
-                    .controlSize(.small)
-                }
 
-                Spacer(minLength: 4)
-
-                Button("退出登录", role: .destructive) {
-                    Task { await vm.logoutAccount() }
+                    Button(role: .destructive) {
+                        Task { await vm.logoutAccount() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                                .imageScale(.small)
+                            Text("退出登录")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .rdGlassButton(tint: palette.danger)
+                    .controlSize(.regular)
                 }
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .rdGlassButton(tint: palette.danger)
-                .controlSize(.small)
             }
         }
         .padding(.vertical, 4)
@@ -197,26 +233,28 @@ public struct NetworkAccountView: View {
 
     private var easyTierNoTunSection: some View {
         Section {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 RDIconWell(
                     systemName: "network",
                     tint: vm.easyTierRunning ? palette.ready : palette.purple,
                     size: 40
                 )
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 6) {
                         Text("EasyTier (no-tun)")
                             .font(.headline)
                             .foregroundStyle(palette.ink)
-                        RDStatusBadge("免 VPN 权限", tone: .purple)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
+                        RDStatusBadge(vm.easyTierRunning ? "运行中" : "未启动", tone: vm.easyTierRunning ? .ready : .neutral)
                     }
+                    RDStatusBadge("免 VPN 权限", tone: .purple)
                     Text(vm.easyTierDetailMessage)
                         .font(.caption)
                         .foregroundStyle(palette.muted)
                         .lineLimit(2)
                 }
-                Spacer(minLength: 4)
-                RDStatusBadge(vm.easyTierRunning ? "运行中" : "未启动", tone: vm.easyTierRunning ? .ready : .neutral)
             }
             .padding(.vertical, 2)
 
@@ -243,35 +281,48 @@ public struct NetworkAccountView: View {
 
             RDGlassContainer(spacing: 8) {
                 HStack(spacing: 8) {
-                    Button("启动隧道") {
+                    Button {
                         Task { await vm.startEasyTier() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.fill")
+                                .imageScale(.small)
+                            Text("启动隧道")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
                     .rdGlassProminentButton(tint: palette.accent)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .disabled(!vm.easyTierAvailable)
 
-                    Button("停止") {
-                        Task { await vm.stopEasyTier() }
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    .rdGlassButton()
-                    .controlSize(.small)
-                    .disabled(!vm.easyTierRunning)
-
-                    Spacer(minLength: 0)
-
                     Button {
-                        Task { await vm.refreshEasyTierStatus() }
+                        Task { await vm.stopEasyTier() }
                     } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
+                        Text("停止")
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                     }
                     .rdGlassButton()
-                    .controlSize(.small)
+                    .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(!vm.easyTierRunning)
+
+                    Button {
+                        Task { await vm.refreshEasyTierStatus() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .imageScale(.small)
+                            Text("刷新")
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                    .rdGlassButton()
+                    .controlSize(.regular)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.vertical, 4)
@@ -295,11 +346,17 @@ public struct NetworkAccountView: View {
                         .keyboardType(.decimalPad)
                 }
 
-                Button("保存组网配置") {
+                Button {
                     Task { await vm.saveManualEasyTierConfig() }
+                } label: {
+                    Text("保存组网配置")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
                 }
-                .font(.subheadline.weight(.medium))
                 .rdGlassButton(tint: palette.accent)
+                .controlSize(.regular)
+                .padding(.vertical, 2)
             }
         } header: {
             Text("虚拟内网")
@@ -326,9 +383,11 @@ public struct NetworkAccountView: View {
                             Text(row.displayHostname)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(palette.ink)
+                                .lineLimit(1)
                             Text(row.displayVirtualIpv4)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(palette.muted)
+                                .lineLimit(1)
                         }
 
                         Spacer(minLength: 4)
@@ -339,19 +398,26 @@ public struct NetworkAccountView: View {
                             Text(row.latencyText)
                                 .font(.caption.weight(.semibold).monospaced())
                                 .foregroundStyle(palette.ink)
+                                .lineLimit(1)
                             Text(row.protocolText)
                                 .font(.caption2)
                                 .foregroundStyle(palette.muted)
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
 
                         if row.canAddAsDevice {
-                            Button("+ 添加") {
+                            Button {
                                 vm.addPeerAsDevice(row)
                                 onSwitchToDevicesTab?()
+                            } label: {
+                                Text("+ 添加")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
                             }
-                            .font(.caption.weight(.semibold))
                             .rdGlassButton(tint: palette.accent)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     .padding(.vertical, 2)
@@ -412,20 +478,30 @@ private struct TofuTlsMismatchSheet: View {
                 Section {
                     RDGlassContainer(spacing: 10) {
                         HStack(spacing: 10) {
-                            Button("取消", role: .cancel) {
+                            Button(role: .cancel) {
                                 vm.pendingTlsMismatchPrompt = nil
                                 dismiss()
+                            } label: {
+                                Text("取消")
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
                             }
-                            .frame(maxWidth: .infinity)
                             .rdGlassButton()
+                            .controlSize(.regular)
 
-                            Button("信任新指纹并重试") {
+                            Button {
                                 dismiss()
                                 Task { await vm.trustPendingTlsFingerprintAndRetry() }
+                            } label: {
+                                Text("信任新指纹并重试")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .frame(maxWidth: .infinity)
                             }
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
                             .rdGlassProminentButton(tint: palette.accent)
+                            .controlSize(.regular)
                         }
                     }
                     .listRowBackground(Color.clear)
