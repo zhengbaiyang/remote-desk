@@ -60,16 +60,24 @@ public final class OrientationManager: ObservableObject {
 }
 
 /// Configures low-latency `.playback` AVAudioSession (~5 ms buffer) for remote audio.
+/// Runs on a dedicated serial background queue so `mediaserverd` XPC never blocks the main thread.
 public enum IOSAudioSessionConfigurator {
+    private static let audioQueue = DispatchQueue(
+        label: "com.remotedesk.ios.audio-session",
+        qos: .userInitiated
+    )
+
     public static func configureLowLatencyPlayback() {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, options: [])
-            try session.setPreferredSampleRate(48_000)
-            try session.setPreferredIOBufferDuration(0.005)
-            try session.setActive(true)
-        } catch {
-            // Best-effort configuration; AudioQueue/AudioUnit falls back to system defaults.
+        audioQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, options: [])
+                try session.setPreferredSampleRate(48_000)
+                try session.setPreferredIOBufferDuration(0.005)
+                try session.setActive(true)
+            } catch {
+                // Best-effort configuration; AudioQueue/AudioUnit falls back to system defaults.
+            }
         }
     }
 }
@@ -85,7 +93,9 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        IOSAudioSessionConfigurator.configureLowLatencyPlayback()
+        // Keep cold launch completely non-blocking: do NOT activate AVAudioSession on launch
+        // (avoids synchronous mediaserverd XPC during launch and avoids interrupting user media
+        // before a remote desktop session starts). RemoteSessionView activates audio when needed.
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
@@ -97,7 +107,11 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
                   type == .ended else {
                 return
             }
-            IOSAudioSessionConfigurator.configureLowLatencyPlayback()
+            Task { @MainActor in
+                if OrientationManager.shared.isSessionActive {
+                    IOSAudioSessionConfigurator.configureLowLatencyPlayback()
+                }
+            }
         }
         return true
     }
