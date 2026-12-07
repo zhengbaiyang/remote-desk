@@ -158,7 +158,7 @@ public final class MobileAppViewModel: ObservableObject {
     @Published public var supportedCodecMask: UInt32 = StreamViewportMapper.codecMaskH264
     @Published public var codecCapabilityHint: String = "本机解码支持：检测中…"
 
-    @Published public var defaultTouchMode: IOSTouchMode = .trackpad {
+    @Published public var defaultTouchMode: IOSTouchMode = .directTouch {
         didSet {
             UserDefaults.standard.set(defaultTouchMode.rawValue, forKey: Self.touchModeDefaultsKey)
         }

@@ -279,7 +279,7 @@ public struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("触控板指针灵敏度")
+                    Text("鼠标模式指针灵敏度")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.ink)
                     Spacer()
@@ -360,7 +360,7 @@ public struct SettingsView: View {
                 RDStatusBadge(vm.easyTierAvailable ? "EasyTier no-tun 就绪" : "EasyTier 待链接", tone: vm.easyTierAvailable ? .ready : .warning)
             }
 
-            Text("手势指南：单指轻触左键点击；双指轻触或单指长按右键菜单；双击后按住拖动框选/拖拽；双指滑动滚轮；双指捏合缩放画面。")
+            Text("手势指南：触控模式支持单指轻触左键、单指直接按住拖拽/框选、原地长按或双指轻触右键、双指滑动滚轮、双指捏合缩放、三指拖动平移缩放画面；鼠标模式支持单指移动指针、轻触左键、双击按住拖拽。")
                 .font(.system(size: 12))
                 .foregroundStyle(palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
