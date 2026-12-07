@@ -407,6 +407,7 @@ public struct RDStatusBadge: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(bg, in: Capsule(style: .continuous))
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

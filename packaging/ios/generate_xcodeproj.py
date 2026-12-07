@@ -6,10 +6,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 import sys
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 REQUIRED_FRAMEWORKS = [
@@ -31,26 +34,8 @@ REQUIRED_FRAMEWORKS = [
 
 REQUIRED_SYSTEM_LIBS = ["-lc++", "-lresolv", "-lz"]
 
-APPICON_SPECS = [
-    ("iphone", "20x20", "2x", 40),
-    ("iphone", "20x20", "3x", 60),
-    ("iphone", "29x29", "2x", 58),
-    ("iphone", "29x29", "3x", 87),
-    ("iphone", "40x40", "2x", 80),
-    ("iphone", "40x40", "3x", 120),
-    ("iphone", "60x60", "2x", 120),
-    ("iphone", "60x60", "3x", 180),
-    ("ipad", "20x20", "1x", 20),
-    ("ipad", "20x20", "2x", 40),
-    ("ipad", "29x29", "1x", 29),
-    ("ipad", "29x29", "2x", 58),
-    ("ipad", "40x40", "1x", 40),
-    ("ipad", "40x40", "2x", 80),
-    ("ipad", "76x76", "1x", 76),
-    ("ipad", "76x76", "2x", 152),
-    ("ipad", "83.5x83.5", "2x", 167),
-    ("ios-marketing", "1024x1024", "1x", 1024),
-]
+APPICON_FILENAME = "AppIcon-1024.png"
+APPICON_SIZE = 1024
 
 
 def oid(key: str) -> str:
@@ -82,18 +67,20 @@ def build_asset_catalog_json() -> tuple[str, str, str]:
         indent=2,
     ) + "\n"
 
-    images = []
-    for idiom, size_pt, scale, px in APPICON_SPECS:
-        images.append(
-            {
-                "filename": f"icon_{px}x{px}.png",
-                "idiom": idiom,
-                "scale": scale,
-                "size": size_pt,
-            }
-        )
+    # Single-size universal iOS 1024x1024 AppIcon (Xcode 14+ / iOS 16+ standard).
+    # actool generates all device resolutions cleanly from the full-bleed opaque RGB master.
     appicon_contents = json.dumps(
-        {"images": images, "info": {"author": "xcode", "version": 1}},
+        {
+            "images": [
+                {
+                    "filename": APPICON_FILENAME,
+                    "idiom": "universal",
+                    "platform": "ios",
+                    "size": f"{APPICON_SIZE}x{APPICON_SIZE}",
+                }
+            ],
+            "info": {"author": "xcode", "version": 1},
+        },
         indent=2,
     ) + "\n"
 
@@ -802,6 +789,237 @@ def validate_pbxproj(text: str, known_ids: set[str]) -> None:
         raise ValueError(f"Unknown object IDs referenced in project.pbxproj: {sorted(unknown_ids)}")
 
 
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def render_ios_app_icon_png(size: int = APPICON_SIZE) -> bytes:
+    """Render a deterministic, full-bleed, 100% opaque 24-bit RGB iOS AppIcon PNG.
+
+    Preserves the RemoteDesk brand icon geometry from src/RemoteDesk/Assets/remotedesk.svg
+    (slate-navy #203445 background, #F2F8F9 rounded monitor frame, #87E4D1 cursor arrow)
+    without pre-rounded transparent corners or outer border strokes so iOS's native squircle
+    mask and iOS 26/27 Liquid Glass specular edge wrap cleanly with zero black borders.
+    """
+    # Map original 128x128 SVG geometry into centered safe-zone coordinates (0..128)
+    glyph_scale = 0.92
+    ox = 0.5
+    oy = -2.25
+    px_per_unit = size / 128.0
+    inv_px_per_unit = 1.0 / px_per_unit
+
+    def xform(x: float, y: float) -> tuple[float, float]:
+        return (
+            64.0 + (x + ox - 64.0) * glyph_scale,
+            64.0 + (y + oy - 64.0) * glyph_scale,
+        )
+
+    # Monitor centerline segments and quarter-circle arcs (stroke-width 10 -> radius 5)
+    mon_radius = 5.0 * glyph_scale
+    arc_radius = 9.0 * glyph_scale
+    segments = [
+        (*xform(58.0, 86.0), *xform(34.0, 86.0)),
+        (*xform(25.0, 77.0), *xform(25.0, 40.0)),
+        (*xform(34.0, 31.0), *xform(93.0, 31.0)),
+        (*xform(102.0, 40.0), *xform(102.0, 58.0)),
+    ]
+    seg_data = []
+    for x1, y1, x2, y2 in segments:
+        dx, dy = x2 - x1, y2 - y1
+        seg_data.append((x1, y1, dx, dy, dx * dx + dy * dy))
+
+    arcs = [
+        (*xform(34.0, 77.0), arc_radius, -1.0, 1.0),
+        (*xform(34.0, 40.0), arc_radius, -1.0, -1.0),
+        (*xform(93.0, 40.0), arc_radius, 1.0, -1.0),
+    ]
+
+    # Cursor arrow polygon (stroke-width 3 -> outward radius 1.5 with rounded joins)
+    cur_radius = 1.5 * glyph_scale
+    cursor_verts = [
+        xform(64.0, 59.0),
+        xform(105.0, 75.0),
+        xform(89.0, 81.0),
+        xform(104.0, 97.0),
+        xform(96.0, 105.0),
+        xform(80.0, 89.0),
+        xform(74.0, 105.0),
+    ]
+    cursor_edges = []
+    n_verts = len(cursor_verts)
+    for i in range(n_verts):
+        x1, y1 = cursor_verts[i]
+        x2, y2 = cursor_verts[(i + 1) % n_verts]
+        dx, dy = x2 - x1, y2 - y1
+        cursor_edges.append((x1, y1, y2, dx, dy, dx * dx + dy * dy))
+
+    sqrt = math.sqrt
+    hypot = math.hypot
+
+    def sdf_monitor(px: float, py: float) -> float:
+        best_sq = 1e9
+        for x1, y1, dx, dy, len2 in seg_data:
+            t = ((px - x1) * dx + (py - y1) * dy) / len2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            rx = px - (x1 + t * dx)
+            ry = py - (y1 + t * dy)
+            d2 = rx * rx + ry * ry
+            if d2 < best_sq:
+                best_sq = d2
+        best = sqrt(best_sq)
+        for cx, cy, r, xs, ys in arcs:
+            if (px - cx) * xs >= 0.0 and (py - cy) * ys >= 0.0:
+                d = abs(hypot(px - cx, py - cy) - r)
+                if d < best:
+                    best = d
+        return best - mon_radius
+
+    def sdf_cursor(px: float, py: float) -> float:
+        best_sq = 1e9
+        inside = False
+        for x1, y1, y2, dx, dy, len2 in cursor_edges:
+            t = ((px - x1) * dx + (py - y1) * dy) / len2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            rx = px - (x1 + t * dx)
+            ry = py - (y1 + t * dy)
+            d2 = rx * rx + ry * ry
+            if d2 < best_sq:
+                best_sq = d2
+            if (y1 > py) != (y2 > py):
+                if px < x1 + (py - y1) * dx / dy:
+                    inside = not inside
+        d = sqrt(best_sq)
+        return (-d if inside else d) - cur_radius
+
+    # Full-bleed vertical gradient anchored on RemoteDesk slate-navy #203445
+    bg_top = (40.0, 65.0, 86.0)      # #284156
+    bg_bot = (25.0, 42.0, 56.0)      # #192A38
+    mon_col = (242.0, 248.0, 249.0)  # #F2F8F9
+    cur_col = (135.0, 228.0, 209.0)  # #87E4D1
+    shd_col = (10.0, 18.0, 26.0)
+
+    mon_x0 = max(0, int((xform(20.0, 26.0)[0] - 4.0) * px_per_unit))
+    mon_x1 = min(size - 1, int((xform(107.0, 91.0)[0] + 4.0) * px_per_unit))
+    mon_y0 = max(0, int((xform(20.0, 26.0)[1] - 4.0) * px_per_unit))
+    mon_y1 = min(size - 1, int((xform(107.0, 91.0)[1] + 6.0) * px_per_unit))
+
+    cur_x0 = max(0, int((xform(62.0, 57.0)[0] - 4.0) * px_per_unit))
+    cur_x1 = min(size - 1, int((xform(107.0, 107.0)[0] + 4.0) * px_per_unit))
+    cur_y0 = max(0, int((xform(62.0, 57.0)[1] - 4.0) * px_per_unit))
+    cur_y1 = min(size - 1, int((xform(107.0, 107.0)[1] + 6.0) * px_per_unit))
+
+    glyph_x0 = min(mon_x0, cur_x0)
+    glyph_x1 = max(mon_x1, cur_x1)
+    glyph_y0 = min(mon_y0, cur_y0)
+    glyph_y1 = max(mon_y1, cur_y1)
+
+    raw = bytearray()
+    inv_size_m1 = 1.0 / max(1, size - 1)
+    aa_half = 0.6
+
+    for y in range(size):
+        t = y * inv_size_m1
+        br = bg_top[0] + (bg_bot[0] - bg_top[0]) * t
+        bg = bg_top[1] + (bg_bot[1] - bg_top[1]) * t
+        bb = bg_top[2] + (bg_bot[2] - bg_top[2]) * t
+        ri, gi, bi = int(br + 0.5), int(bg + 0.5), int(bb + 0.5)
+
+        raw.append(0)  # PNG filter type 0 (None)
+        if y < glyph_y0 or y > glyph_y1:
+            raw.extend(bytes((ri, gi, bi)) * size)
+            continue
+
+        row = bytearray(bytes((ri, gi, bi)) * size)
+        sy = (y + 0.5) * inv_px_per_unit
+        in_mon_y = mon_y0 <= y <= mon_y1
+        in_cur_y = cur_y0 <= y <= cur_y1
+
+        for x in range(glyph_x0, glyph_x1 + 1):
+            sx = (x + 0.5) * inv_px_per_unit
+            r, g, b = br, bg, bb
+            touched = False
+
+            if in_mon_y and mon_x0 <= x <= mon_x1:
+                dm_px = sdf_monitor(sx, sy) * px_per_unit
+                if dm_px <= -aa_half:
+                    r, g, b = mon_col
+                    touched = True
+                else:
+                    ms_sh = sdf_monitor(sx, sy - 1.3)
+                    if ms_sh < 2.1:
+                        sh_a = max(0.0, min(1.0, (2.1 - ms_sh) / 4.2)) * 0.22
+                        inv_a = 1.0 - sh_a
+                        r = r * inv_a + shd_col[0] * sh_a
+                        g = g * inv_a + shd_col[1] * sh_a
+                        b = b * inv_a + shd_col[2] * sh_a
+                        touched = True
+                    if dm_px < aa_half:
+                        a = 0.5 - dm_px / (2.0 * aa_half)
+                        inv_a = 1.0 - a
+                        r = r * inv_a + mon_col[0] * a
+                        g = g * inv_a + mon_col[1] * a
+                        b = b * inv_a + mon_col[2] * a
+                        touched = True
+
+            if in_cur_y and cur_x0 <= x <= cur_x1:
+                dc_px = sdf_cursor(sx, sy) * px_per_unit
+                if dc_px <= -aa_half:
+                    r, g, b = cur_col
+                    touched = True
+                else:
+                    cs_sh = sdf_cursor(sx, sy - 1.5)
+                    if cs_sh < 2.3:
+                        sh_a = max(0.0, min(1.0, (2.3 - cs_sh) / 4.6)) * 0.28
+                        inv_a = 1.0 - sh_a
+                        r = r * inv_a + shd_col[0] * sh_a
+                        g = g * inv_a + shd_col[1] * sh_a
+                        b = b * inv_a + shd_col[2] * sh_a
+                        touched = True
+                    if dc_px < aa_half:
+                        a = 0.5 - dc_px / (2.0 * aa_half)
+                        inv_a = 1.0 - a
+                        r = r * inv_a + cur_col[0] * a
+                        g = g * inv_a + cur_col[1] * a
+                        b = b * inv_a + cur_col[2] * a
+                        touched = True
+
+            if touched:
+                idx = x * 3
+                row[idx] = int(r + 0.5)
+                row[idx + 1] = int(g + 0.5)
+                row[idx + 2] = int(b + 0.5)
+
+        raw.extend(row)
+
+    # PNG color type 2 = Truecolor RGB, 8-bit per channel, NO alpha channel
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def write_ios_app_icon(appicon_dir: Path) -> Path:
+    appicon_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any stale legacy multi-size icon_*.png files (e.g. from sips) so actool
+    # uses the full-bleed opaque AppIcon-1024.png with zero unreferenced-asset warnings.
+    for stale in appicon_dir.glob("icon_*.png"):
+        stale.unlink(missing_ok=True)
+    icon_path = appicon_dir / APPICON_FILENAME
+    icon_path.write_bytes(render_ios_app_icon_png(APPICON_SIZE))
+    return icon_path
+
+
 def write_lf(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as f:
@@ -877,7 +1095,9 @@ def main(argv: list[str] | None = None) -> int:
 
     write_lf(output_dir / "Info.plist", rendered_plist)
     write_lf(assets_dir / "Contents.json", root_assets_json)
-    write_lf(assets_dir / "AppIcon.appiconset" / "Contents.json", appicon_json)
+    appicon_dir = assets_dir / "AppIcon.appiconset"
+    write_lf(appicon_dir / "Contents.json", appicon_json)
+    write_ios_app_icon(appicon_dir)
     write_lf(assets_dir / "LaunchBackground.colorset" / "Contents.json", launch_bg_json)
 
     xcodeproj_dir = output_dir / "RemoteDeskIOS.xcodeproj"
