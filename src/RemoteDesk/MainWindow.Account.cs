@@ -320,7 +320,7 @@ public partial class MainWindow
         }
         catch (Exception error) when (error is ArgumentException or HttpRequestException or IOException or InvalidDataException or TaskCanceledException)
         {
-            ShowSyncFeedback($"连接同步服务器失败：{error.Message}", warning: true);
+            ShowSyncFeedback($"连接同步服务器失败：{FormatSyncExceptionMessage(error)}", warning: true);
         }
         finally
         {
@@ -504,7 +504,7 @@ public partial class MainWindow
         catch (Exception ex) when (ex is SyncApiException or SyncCertificateMismatchException or HttpRequestException or TaskCanceledException or IOException or System.Text.Json.JsonException)
         {
             if (userInitiated)
-                ShowSyncFeedback($"同步失败：{ex.Message}", warning: true);
+                ShowSyncFeedback($"同步失败：{FormatSyncExceptionMessage(ex)}", warning: true);
         }
         catch (Exception ex)
         {
@@ -1194,6 +1194,21 @@ public partial class MainWindow
         }
 
         await ConnectSyncedOrAutoPairDeviceAsync(item, pin, forcePair: false);
+    }
+
+    private static string FormatSyncExceptionMessage(Exception ex)
+    {
+        var baseMessage = ex.Message;
+        var inner = ex.InnerException;
+        while (inner is not null && string.Equals(inner.Message, baseMessage, StringComparison.Ordinal))
+        {
+            inner = inner.InnerException;
+        }
+
+        if (inner is null || string.IsNullOrWhiteSpace(inner.Message))
+            return baseMessage;
+
+        return $"{baseMessage} ({inner.Message})";
     }
 
     private void ShowSyncFeedback(string message, bool warning)

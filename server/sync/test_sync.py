@@ -5,9 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -631,6 +636,203 @@ class SyncServiceTests(unittest.TestCase):
         self.assertEqual(["d-win"], [d["id"] for d in remaining])
         remaining, _ = migrated_db.delete_device("u1", "k-ios-2")
         self.assertEqual(["d-win"], [d["id"] for d in remaining])
+
+    def test_tls_handshake_runs_in_worker_thread_with_timeout_and_bounded_slots(self) -> None:
+        class _FakeTlsSocket:
+            def __init__(self, raw_sock: object, handshake_exc: BaseException | None) -> None:
+                self.raw_sock = raw_sock
+                self.handshake_exc = handshake_exc
+                self.handshake_called = False
+                self.timeout: float | None = None
+                self.closed = False
+
+            def settimeout(self, value: float | None) -> None:
+                self.timeout = value
+
+            def do_handshake(self) -> None:
+                self.handshake_called = True
+                if self.handshake_exc is not None:
+                    raise self.handshake_exc
+
+            def shutdown(self, _how: int) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeRawSocket:
+            def __init__(self) -> None:
+                self.timeouts: list[float | None] = []
+                self.closed = False
+                self.shutdown_called = False
+
+            def settimeout(self, value: float | None) -> None:
+                self.timeouts.append(value)
+
+            def shutdown(self, _how: int) -> None:
+                self.shutdown_called = True
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeSslContext:
+            def __init__(self, handshake_exc: BaseException | None = None) -> None:
+                self.handshake_exc = handshake_exc
+                self.wrap_calls: list[tuple[object, bool, bool]] = []
+                self.wrapped: list[_FakeTlsSocket] = []
+
+            def wrap_socket(
+                self,
+                sock: object,
+                *,
+                server_side: bool = False,
+                do_handshake_on_connect: bool = True,
+            ) -> _FakeTlsSocket:
+                self.wrap_calls.append((sock, server_side, do_handshake_on_connect))
+                wrapped = _FakeTlsSocket(sock, self.handshake_exc)
+                self.wrapped.append(wrapped)
+                return wrapped
+
+        # 1. Server construction keeps listening socket unwrapped and raises backlog.
+        fake_ctx = _FakeSslContext()
+        srv = SyncHttpServer(
+            ("127.0.0.1", 0),
+            SyncRequestHandler,
+            self.db,
+            self.cfg,
+            RateLimiter(),
+            ssl_context=fake_ctx,  # type: ignore[arg-type]
+            tls_handshake_timeout=2.5,
+            socket_timeout=7.5,
+            max_connections=1,
+        )
+        try:
+            self.assertEqual([], fake_ctx.wrap_calls)
+            self.assertGreaterEqual(srv.request_queue_size, 64)
+            self.assertNotIsInstance(srv.socket, ssl.SSLSocket)
+
+            # 2. Failed/stalled TLS handshakes run with timeout, do_handshake_on_connect=False, and close cleanly.
+            for exc in (TimeoutError("timed out"), ssl.SSLError("bad clienthello")):
+                ctx_err = _FakeSslContext(handshake_exc=exc)
+                srv.ssl_context = ctx_err  # type: ignore[assignment]
+                raw = _FakeRawSocket()
+                srv.process_request_thread(raw, ("127.0.0.1", 50001))  # type: ignore[arg-type]
+                self.assertEqual([2.5], raw.timeouts)
+                self.assertEqual([(raw, True, False)], ctx_err.wrap_calls)
+                self.assertTrue(ctx_err.wrapped[0].handshake_called)
+                self.assertTrue(ctx_err.wrapped[0].closed)
+
+            # 3. Bounded concurrency rejects excess connections immediately and releases slot when done.
+            entered = threading.Event()
+            release = threading.Event()
+            srv.ssl_context = None
+
+            def _blocking_finish(_req: object, _addr: object) -> None:
+                entered.set()
+                release.wait(timeout=3)
+
+            srv.finish_request = _blocking_finish  # type: ignore[method-assign]
+            first_sock = _FakeRawSocket()
+            second_sock = _FakeRawSocket()
+            srv.process_request(first_sock, ("127.0.0.1", 50002))  # type: ignore[arg-type]
+            self.assertTrue(entered.wait(timeout=2))
+
+            srv.process_request(second_sock, ("127.0.0.1", 50003))  # type: ignore[arg-type]
+            self.assertTrue(second_sock.closed)
+
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not first_sock.closed:
+                time.sleep(0.01)
+            self.assertTrue(first_sock.closed)
+
+            # Slot is released so a subsequent connection can proceed.
+            entered.clear()
+            third_sock = _FakeRawSocket()
+            srv.process_request(third_sock, ("127.0.0.1", 50004))  # type: ignore[arg-type]
+            self.assertTrue(entered.wait(timeout=2))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not third_sock.closed:
+                time.sleep(0.01)
+            self.assertTrue(third_sock.closed)
+        finally:
+            srv.server_close()
+
+    def test_stalled_tcp_client_does_not_block_https_health(self) -> None:
+        if self.in_proc is not None:
+            self.skipTest("Loopback TCP connections are not permitted in this sandbox.")
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            self.skipTest("openssl binary is required for end-to-end TLS test.")
+
+        with tempfile.TemporaryDirectory() as tls_dir:
+            cert_path = os.path.join(tls_dir, "tls.crt")
+            key_path = os.path.join(tls_dir, "tls.key")
+            subprocess.run(
+                [
+                    openssl,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    key_path,
+                    "-out",
+                    cert_path,
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            tls_cfg = SyncServerConfig(
+                host="127.0.0.1",
+                port=0,
+                data_dir=tls_dir,
+                public_host="127.0.0.1",
+                easytier_port=11010,
+                easytier_ws_port=11011,
+                easytier_network_prefix="rdtest",
+                invite_code="INVITE-2026",
+                tls_cert_path=cert_path,
+                tls_key_path=key_path,
+            )
+            tls_srv, tls_db = create_server(tls_cfg)
+            tls_srv.tls_handshake_timeout = 0.5
+            port = tls_srv.server_address[1]
+            thread = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+            thread.start()
+
+            stalled_sock = None
+            try:
+                try:
+                    stalled_sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                except PermissionError:
+                    self.skipTest("Loopback TCP connections are not permitted in this sandbox.")
+
+                # Keep stalled_sock open without sending ClientHello, then verify HTTPS health responds fast.
+                client_ctx = ssl._create_unverified_context()
+                req = urllib.request.Request(f"https://127.0.0.1:{port}/api/v1/health", method="GET")
+                started = time.monotonic()
+                with urllib.request.urlopen(req, timeout=2.0, context=client_ctx) as resp:
+                    status = resp.status
+                    payload = json.loads(resp.read().decode("utf-8"))
+                elapsed = time.monotonic() - started
+
+                self.assertEqual(200, status)
+                self.assertTrue(payload["ok"])
+                self.assertLess(elapsed, 2.0)
+            finally:
+                if stalled_sock is not None:
+                    stalled_sock.close()
+                tls_srv.shutdown()
+                tls_srv.server_close()
+                tls_db.close()
 
 
 if __name__ == "__main__":

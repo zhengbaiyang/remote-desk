@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import ssl
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -89,6 +91,7 @@ def _build_mesh_config(cfg: SyncServerConfig, user: UserRecord) -> dict[str, str
 class SyncHttpServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(
         self,
@@ -97,11 +100,67 @@ class SyncHttpServer(ThreadingHTTPServer):
         db: SyncDatabase,
         cfg: SyncServerConfig,
         rate_limiter: RateLimiter,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        tls_handshake_timeout: float = 10.0,
+        socket_timeout: float = 15.0,
+        max_connections: int = 64,
     ) -> None:
         self.db = db
         self.cfg = cfg
         self.rate_limiter = rate_limiter
+        self.ssl_context = ssl_context
+        self.tls_handshake_timeout = tls_handshake_timeout
+        self.socket_timeout = socket_timeout
+        self._conn_slots = threading.BoundedSemaphore(max(1, max_connections))
         super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:  # type: ignore[override]
+        if not self._conn_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+
+        thread = threading.Thread(
+            target=self._run_request_thread,
+            args=(request, client_address),
+            daemon=self.daemon_threads,
+        )
+        try:
+            thread.start()
+        except Exception:
+            self._conn_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def _run_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
+
+    def process_request_thread(self, request: socket.socket, client_address: tuple[str, int]) -> None:  # type: ignore[override]
+        conn: socket.socket | ssl.SSLSocket = request
+        try:
+            if self.ssl_context is not None:
+                try:
+                    conn.settimeout(self.tls_handshake_timeout)
+                    conn = self.ssl_context.wrap_socket(
+                        conn,
+                        server_side=True,
+                        do_handshake_on_connect=False,
+                    )
+                    conn.do_handshake()
+                except (ssl.SSLError, TimeoutError, OSError):
+                    return
+
+            conn.settimeout(self.socket_timeout)
+            self.finish_request(conn, client_address)
+        except (ssl.SSLError, BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
 
 
 class SyncRequestHandler(BaseHTTPRequestHandler):
@@ -464,21 +523,28 @@ def create_server(cfg: SyncServerConfig) -> tuple[SyncHttpServer, SyncDatabase]:
     if cfg.invite_code:
         db.seed_env_invite_code(cfg.invite_code)
     limiter = RateLimiter()
-    server = SyncHttpServer((cfg.host, cfg.port), SyncRequestHandler, db, cfg, limiter)
 
+    ssl_context: ssl.SSLContext | None = None
     if cfg.tls_cert_path and cfg.tls_key_path and os.path.isfile(cfg.tls_cert_path) and os.path.isfile(cfg.tls_key_path):
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(certfile=cfg.tls_cert_path, keyfile=cfg.tls_key_path)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        ssl_context.load_cert_chain(certfile=cfg.tls_cert_path, keyfile=cfg.tls_key_path)
 
+    server = SyncHttpServer(
+        (cfg.host, cfg.port),
+        SyncRequestHandler,
+        db,
+        cfg,
+        limiter,
+        ssl_context=ssl_context,
+    )
     return server, db
 
 
 def main() -> None:
     cfg = SyncServerConfig.from_env()
     server, db = create_server(cfg)
-    scheme = "https" if (cfg.tls_cert_path and cfg.tls_key_path and os.path.isfile(cfg.tls_cert_path)) else "http"
+    scheme = "https" if server.ssl_context is not None else "http"
     sys.stdout.write(
         f"RemoteDesk Sync listening on {scheme}://{cfg.host}:{cfg.port} "
         f"(public={cfg.public_host}, prefix={cfg.easytier_network_prefix})\n"
