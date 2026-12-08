@@ -401,8 +401,8 @@ RemoteDesk is open-source software licensed under the **GNU General Public Licen
 | [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c) | GameStream / Sunshine streaming protocol & control core | GPL-3.0 |
 | [`Sunshine`](https://github.com/LizardByte/Sunshine) | High-refresh host desktop capture & hardware encoding server | GPL-3.0 |
 | [`EasyTier`](https://github.com/EasyTier/EasyTier) | Decentralized P2P NAT traversal, private relay & `no_tun` mesh engine | Apache-2.0 |
-| [`Opus`](https://opus-codec.org/) | Ultra-low-latency audio codec | 3-Clause BSD |
-| [`Velopack`](https://velopack.io/) | Windows installer & delta update framework | MIT |
+| [`Opus`](https://github.com/xiph/opus) | Ultra-low-latency audio codec | 3-Clause BSD |
+| [`Velopack`](https://github.com/velopack/velopack) | Windows installer & delta update framework | MIT |
 
 ---
 

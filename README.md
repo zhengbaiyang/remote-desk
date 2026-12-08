@@ -428,11 +428,11 @@ bash packaging/android/build_android_apk.sh
 
 | 关键依赖组件 | 在本项目中的用途 | 开源协议 |
 | --- | --- | --- |
-| `moonlight-common-c` | 内置 GameStream / Sunshine 串流控制与加密协议核心 | GPL-3.0 |
-| `Sunshine` | 被控端高刷桌面捕获与硬件编码服务端 | GPL-3.0 |
-| `EasyTier` | 去中心化 P2P NAT 穿透、私有中继与移动端 `no_tun` 组网引擎 | Apache-2.0 |
-| `Opus` | 远控低延迟音频流编解码库 | 3-Clause BSD |
-| `Velopack` | Windows 客户端安装包与增量热更新框架 | MIT |
+| [`moonlight-common-c`](https://github.com/moonlight-stream/moonlight-common-c) | 内置 GameStream / Sunshine 串流控制与加密协议核心 | GPL-3.0 |
+| [`Sunshine`](https://github.com/LizardByte/Sunshine) | 被控端高刷桌面捕获与硬件编码服务端 | GPL-3.0 |
+| [`EasyTier`](https://github.com/EasyTier/EasyTier) | 去中心化 P2P NAT 穿透、私有中继与移动端 `no_tun` 组网引擎 | Apache-2.0 |
+| [`Opus`](https://github.com/xiph/opus) | 远控低延迟音频流编解码库 | 3-Clause BSD |
+| [`Velopack`](https://github.com/velopack/velopack) | Windows 客户端安装包与增量热更新框架 | MIT |
 
 <p align="center">
   <sub>RemoteDesk 2.2 (v2.2.1) · Built for high-refresh, zero-config cross-platform remote desktop across Windows, macOS, Ubuntu, iOS, and Android.</sub>
