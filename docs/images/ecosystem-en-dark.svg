@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="ecoBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D151E"/>
+      <stop offset="55%" stop-color="#111D29"/>
+      <stop offset="100%" stop-color="#152332"/>
+    </linearGradient>
+    <radialGradient id="ecoGlow" cx="50%" cy="0%" r="70%">
+      <stop offset="0%" stop-color="#87E4D1" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#87E4D1" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="ecoDots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#64748B" fill-opacity="0.20"/>
+    </pattern>
+    <clipPath id="ecoClip">
+      <rect x="2" y="2" width="1196" height="316" rx="22"/>
+    </clipPath>
+    <linearGradient id="topBar0" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <linearGradient id="topBar1" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#87E4D1"/>
+    </linearGradient>
+    <linearGradient id="topBar2" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="topBar3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="topBar4" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <clipPath id="cardClip0"><rect x="24" y="24" width="216" height="272" rx="16"/></clipPath>
+    <clipPath id="cardClip1"><rect x="258" y="24" width="216" height="272" rx="16"/></clipPath>
+    <clipPath id="cardClip2"><rect x="492" y="24" width="216" height="272" rx="16"/></clipPath>
+    <clipPath id="cardClip3"><rect x="726" y="24" width="216" height="272" rx="16"/></clipPath>
+    <clipPath id="cardClip4"><rect x="960" y="24" width="216" height="272" rx="16"/></clipPath>
+  </defs>
+  <g clip-path="url(#ecoClip)">
+    <rect x="2" y="2" width="1196" height="316" rx="22" fill="url(#ecoBg)"/>
+    <rect x="2" y="2" width="1196" height="316" fill="url(#ecoDots)"/>
+    <rect x="2" y="2" width="1196" height="316" fill="url(#ecoGlow)"/>
+  </g>
+  <rect x="2" y="2" width="1196" height="316" rx="22" fill="none" stroke="#2A3E50" stroke-width="1.5"/>
+  <g>
+    <g clip-path="url(#cardClip0)">
+      <rect x="24" y="24" width="216" height="272" rx="16" fill="#152332" fill-opacity="0.90"/>
+      <rect x="24" y="24" width="216" height="5" fill="url(#topBar0)"/>
+    </g>
+    <rect x="24" y="24" width="216" height="272" rx="16" fill="none" stroke="#2A3E50" stroke-width="1.3"/>
+    <rect x="42" y="48" width="40" height="40" rx="11" fill="#162C38" stroke="#274753" stroke-width="1"/>
+    <g transform="translate(50, 56) scale(1.0)"><rect x="2.5" y="2.5" width="8.5" height="8.5" rx="1.8" fill="#87E4D1"/><rect x="13" y="2.5" width="8.5" height="8.5" rx="1.8" fill="#87E4D1"/><rect x="2.5" y="13" width="8.5" height="8.5" rx="1.8" fill="#87E4D1"/><rect x="13" y="13" width="8.5" height="8.5" rx="1.8" fill="#87E4D1" opacity="0.82"/></g>
+    <text x="42" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#F2F8F9">Windows 10/11</text>
+    <rect x="42" y="136" width="112" height="26" rx="13" fill="#163539" stroke="#275A5D" stroke-width="1"/>
+    <text x="98.0" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#87E4D1">Host &amp; Client</text>
+    <line x1="42" y1="182" x2="222" y2="182" stroke="#233647" stroke-width="1"/>
+    <text x="42" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#A7BCCB">D3D11VA · WPF · Mica</text>
+    <rect x="42" y="234" width="180" height="38" rx="10" fill="#0E1A25" stroke="#233849" stroke-width="1"/>
+    <text x="132.0" y="257" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#87E4D1">120Hz / 150Mbps</text>
+  </g>
+  <g>
+    <g clip-path="url(#cardClip1)">
+      <rect x="258" y="24" width="216" height="272" rx="16" fill="#152332" fill-opacity="0.90"/>
+      <rect x="258" y="24" width="216" height="5" fill="url(#topBar1)"/>
+    </g>
+    <rect x="258" y="24" width="216" height="272" rx="16" fill="none" stroke="#2A3E50" stroke-width="1.3"/>
+    <rect x="276" y="48" width="40" height="40" rx="11" fill="#162C38" stroke="#274753" stroke-width="1"/>
+    <g transform="translate(284, 56) scale(1.0)"><rect x="8.5" y="8.5" width="7" height="7" fill="none" stroke="#87E4D1" stroke-width="1.9"/><path d="M8.5 8.5H6A2.5 2.5 0 1 1 8.5 6V8.5z" fill="none" stroke="#87E4D1" stroke-width="1.9"/><path d="M15.5 8.5H18A2.5 2.5 0 1 0 15.5 6V8.5z" fill="none" stroke="#87E4D1" stroke-width="1.9"/><path d="M8.5 15.5H6A2.5 2.5 0 1 0 8.5 18V15.5z" fill="none" stroke="#87E4D1" stroke-width="1.9"/><path d="M15.5 15.5H18A2.5 2.5 0 1 1 15.5 18V15.5z" fill="none" stroke="#87E4D1" stroke-width="1.9"/></g>
+    <text x="276" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#F2F8F9">macOS 13+</text>
+    <rect x="276" y="136" width="112" height="26" rx="13" fill="#163539" stroke="#275A5D" stroke-width="1"/>
+    <text x="332.0" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#87E4D1">Host &amp; Client</text>
+    <line x1="276" y1="182" x2="456" y2="182" stroke="#233647" stroke-width="1"/>
+    <text x="276" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#A7BCCB">VideoToolbox · Metal CAS</text>
+    <rect x="276" y="234" width="180" height="38" rx="10" fill="#0E1A25" stroke="#233849" stroke-width="1"/>
+    <text x="366.0" y="257" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#87E4D1">Universal2 Native</text>
+  </g>
+  <g>
+    <g clip-path="url(#cardClip2)">
+      <rect x="492" y="24" width="216" height="272" rx="16" fill="#152332" fill-opacity="0.90"/>
+      <rect x="492" y="24" width="216" height="5" fill="url(#topBar2)"/>
+    </g>
+    <rect x="492" y="24" width="216" height="272" rx="16" fill="none" stroke="#2A3E50" stroke-width="1.3"/>
+    <rect x="510" y="48" width="40" height="40" rx="11" fill="#162C38" stroke="#274753" stroke-width="1"/>
+    <g transform="translate(518, 56) scale(1.0)"><circle cx="12" cy="12" r="6.8" fill="none" stroke="#87E4D1" stroke-width="2"/><circle cx="12" cy="5.2" r="2.3" fill="#87E4D1" stroke="#162C38" stroke-width="1.2"/><circle cx="17.9" cy="15.4" r="2.3" fill="#87E4D1" stroke="#162C38" stroke-width="1.2"/><circle cx="6.1" cy="15.4" r="2.3" fill="#87E4D1" stroke="#162C38" stroke-width="1.2"/></g>
+    <text x="510" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#F2F8F9">Ubuntu LTS</text>
+    <rect x="510" y="136" width="112" height="26" rx="13" fill="#163539" stroke="#275A5D" stroke-width="1"/>
+    <text x="566.0" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#87E4D1">Host &amp; Client</text>
+    <line x1="510" y1="182" x2="690" y2="182" stroke="#233647" stroke-width="1"/>
+    <text x="510" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#A7BCCB">VA-API/FFmpeg · Avalonia</text>
+    <rect x="510" y="234" width="180" height="38" rx="10" fill="#0E1A25" stroke="#233849" stroke-width="1"/>
+    <text x="600.0" y="257" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#87E4D1">Self-contained .deb</text>
+  </g>
+  <g>
+    <g clip-path="url(#cardClip3)">
+      <rect x="726" y="24" width="216" height="272" rx="16" fill="#152332" fill-opacity="0.90"/>
+      <rect x="726" y="24" width="216" height="5" fill="url(#topBar3)"/>
+    </g>
+    <rect x="726" y="24" width="216" height="272" rx="16" fill="none" stroke="#2A3E50" stroke-width="1.3"/>
+    <rect x="744" y="48" width="40" height="40" rx="11" fill="#162C38" stroke="#274753" stroke-width="1"/>
+    <g transform="translate(752, 56) scale(1.0)"><rect x="6" y="2" width="12" height="20" rx="3" fill="none" stroke="#87E4D1" stroke-width="1.9"/><rect x="9.5" y="4.5" width="5" height="1.5" rx="0.75" fill="#87E4D1"/><line x1="9.8" y1="19.2" x2="14.2" y2="19.2" stroke="#87E4D1" stroke-width="1.6" stroke-linecap="round"/></g>
+    <text x="744" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#F2F8F9">iOS / iPadOS 16+</text>
+    <rect x="744" y="136" width="96" height="26" rx="13" fill="#163539" stroke="#275A5D" stroke-width="1"/>
+    <text x="792.0" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#87E4D1">Controller</text>
+    <line x1="744" y1="182" x2="924" y2="182" stroke="#233647" stroke-width="1"/>
+    <text x="744" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#A7BCCB">Liquid Glass · Metal NV12</text>
+    <rect x="744" y="234" width="180" height="38" rx="10" fill="#0E1A25" stroke="#233849" stroke-width="1"/>
+    <text x="834.0" y="257" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#87E4D1">no_tun · Unsigned IPA</text>
+  </g>
+  <g>
+    <g clip-path="url(#cardClip4)">
+      <rect x="960" y="24" width="216" height="272" rx="16" fill="#152332" fill-opacity="0.90"/>
+      <rect x="960" y="24" width="216" height="5" fill="url(#topBar4)"/>
+    </g>
+    <rect x="960" y="24" width="216" height="272" rx="16" fill="none" stroke="#2A3E50" stroke-width="1.3"/>
+    <rect x="978" y="48" width="40" height="40" rx="11" fill="#162C38" stroke="#274753" stroke-width="1"/>
+    <g transform="translate(986, 56) scale(1.0)"><path d="M5 13.8a7 7 0 0 1 14 0v4.2a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 18v-4.2z" fill="none" stroke="#7C93A6" stroke-width="1.9"/><line x1="7.8" y1="5.2" x2="9.7" y2="8.1" stroke="#7C93A6" stroke-width="1.8" stroke-linecap="round"/><line x1="16.2" y1="5.2" x2="14.3" y2="8.1" stroke="#7C93A6" stroke-width="1.8" stroke-linecap="round"/><circle cx="9.6" cy="12.6" r="1.15" fill="#7C93A6"/><circle cx="14.4" cy="12.6" r="1.15" fill="#7C93A6"/></g>
+    <text x="978" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#F2F8F9">Android 10+</text>
+    <rect x="978" y="136" width="84" height="26" rx="13" fill="#1B2A39" stroke="#2F4356" stroke-width="1"/>
+    <text x="1020.0" y="153" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#9CB0C0">Preview</text>
+    <line x1="978" y1="182" x2="1158" y2="182" stroke="#233647" stroke-width="1"/>
+    <text x="978" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#A7BCCB">Compose M3 · AMediaCodec</text>
+    <rect x="978" y="234" width="180" height="38" rx="10" fill="#0E1A25" stroke="#233849" stroke-width="1"/>
+    <text x="1068.0" y="257" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#7C93A6">no_tun · Direct APK</text>
+  </g>
+</svg>
