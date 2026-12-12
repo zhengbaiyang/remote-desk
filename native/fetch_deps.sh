@@ -18,10 +18,21 @@ format_git_url() {
 }
 
 ML_DIR="${THIRD_PARTY_DIR}/moonlight-common-c"
-if [[ ! -f "${ML_DIR}/CMakeLists.txt" ]]; then
-    rm -rf "${ML_DIR}"
-    git clone --recursive --depth 1 "$(format_git_url "https://github.com/moonlight-stream/moonlight-common-c.git")" "${ML_DIR}"
+# All custom crypto backends must match the same PlatformCrypto.h.
+ML_REV="$(tr -d '[:space:]' < "${SCRIPT_DIR}/moonlight-common-c.rev")"
+if [[ ! -d "${ML_DIR}/.git" ]]; then
+    git init "${ML_DIR}"
+    git -C "${ML_DIR}" remote add origin "$(format_git_url "https://github.com/moonlight-stream/moonlight-common-c.git")"
 fi
+if ! git -C "${ML_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "${ML_DIR}" fetch --depth 1 origin "${ML_REV}"
+    git -C "${ML_DIR}" checkout --detach "${ML_REV}"
+fi
+if [[ "$(git -C "${ML_DIR}" rev-parse HEAD)" != "${ML_REV}" ]]; then
+    echo "Expected moonlight-common-c at ${ML_REV}. Check local changes in ${ML_DIR} before switching revisions." >&2
+    exit 1
+fi
+git -C "${ML_DIR}" submodule update --init --recursive
 
 OPUS_DIR="${THIRD_PARTY_DIR}/opus"
 if [[ ! -f "${OPUS_DIR}/CMakeLists.txt" ]]; then

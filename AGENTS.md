@@ -33,7 +33,7 @@
 
 ## 构建与验证
 
-从仓库根目录执行与变更有关的检查。首次使用先还原依赖。常用检查如下。
+从仓库根目录执行与变更有关的检查。首次使用先还原依赖。Moonlight 版本由 `native/moonlight-common-c.rev` 固定。升级时核对上游 `PlatformCrypto.h` 与 Windows、Apple、Android 三份实现，并更新子模块和 Windows DLL。常用检查如下。
 
 ```sh
 dotnet run --project tests/RemoteDesk.Checks -c Release
