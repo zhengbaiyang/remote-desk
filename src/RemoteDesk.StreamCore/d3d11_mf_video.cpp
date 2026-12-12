@@ -260,7 +260,7 @@ struct VideoState {
     ComPtr<IMFTransform> decoder;
     ComPtr<IMFMediaEventGenerator> eventGen;
 
-    std::vector<uint8_t> stagingNal;
+    unsigned skippedPresentations = 0;
 
     // Telemetry (protected by g_videoMutex)
     double lastRxFps = 0.0;
@@ -1197,9 +1197,16 @@ bool DrainDecoderOutput(VideoState& s) {
         }
 
         if (outBuf.pSample) {
-            if (RenderOutputSample(s, outBuf.pSample)) {
-                g_txFramesInWindow.fetch_add(1, std::memory_order_relaxed);
-                renderedAny = true;
+            // Decode all reference frames. During bursts skip only stale presentations,
+            // and still show at least one in three frames under sustained overload.
+            if (s.skippedPresentations < 2 && LiGetPendingVideoFrames() >= 2) {
+                ++s.skippedPresentations;
+            } else {
+                s.skippedPresentations = 0;
+                if (RenderOutputSample(s, outBuf.pSample)) {
+                    g_txFramesInWindow.fetch_add(1, std::memory_order_relaxed);
+                    renderedAny = true;
+                }
             }
             if (!callerSample) {
                 outBuf.pSample->Release();
@@ -1259,7 +1266,6 @@ void RdVideoCleanupLocked(VideoState& s) {
     s.swapChain.Reset();
     s.d3dContext.Reset();
     s.d3dDevice.Reset();
-    s.stagingNal.clear();
     s.cpuUploadBuffer.clear();
 
     if (s.mfStarted) {
@@ -1441,21 +1447,14 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     }
     g_video.activeColorSpace = static_cast<int>(decodeUnit->colorspace);
 
+    if (decodeUnit->fullLength <= 0) return DR_NEED_IDR;
+    const auto length = static_cast<DWORD>(decodeUnit->fullLength);
     g_rxFramesInWindow.fetch_add(1, std::memory_order_relaxed);
-    g_bytesInWindow.fetch_add(static_cast<uint64_t>(decodeUnit->fullLength), std::memory_order_relaxed);
-
-    g_video.stagingNal.resize(static_cast<size_t>(decodeUnit->fullLength));
-    size_t offset = 0;
-    for (PLENTRY entry = decodeUnit->bufferList; entry != nullptr; entry = entry->next) {
-        if (entry->data && entry->length > 0) {
-            std::memcpy(g_video.stagingNal.data() + offset, entry->data, static_cast<size_t>(entry->length));
-            offset += static_cast<size_t>(entry->length);
-        }
-    }
+    g_bytesInWindow.fetch_add(length, std::memory_order_relaxed);
 
     ComPtr<IMFMediaBuffer> inBuf;
     ComPtr<IMFSample> inSample;
-    if (FAILED(MFCreateMemoryBuffer(static_cast<DWORD>(offset), &inBuf)) ||
+    if (FAILED(MFCreateMemoryBuffer(length, &inBuf)) ||
         FAILED(MFCreateSample(&inSample))) {
         return DR_NEED_IDR;
     }
@@ -1464,9 +1463,18 @@ int RdVideoSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     if (FAILED(inBuf->Lock(&dst, nullptr, nullptr))) {
         return DR_NEED_IDR;
     }
-    std::memcpy(dst, g_video.stagingNal.data(), offset);
+    // Copy fragments straight to the MFT buffer, including on large keyframes.
+    DWORD offset = 0;
+    for (auto entry = decodeUnit->bufferList; entry; entry = entry->next) {
+        if (!entry->data || entry->length <= 0 || static_cast<DWORD>(entry->length) > length - offset) {
+            inBuf->Unlock();
+            return DR_NEED_IDR;
+        }
+        std::memcpy(dst + offset, entry->data, entry->length);
+        offset += entry->length;
+    }
     inBuf->Unlock();
-    inBuf->SetCurrentLength(static_cast<DWORD>(offset));
+    if (offset != length || FAILED(inBuf->SetCurrentLength(length))) return DR_NEED_IDR;
 
     inSample->AddBuffer(inBuf.Get());
     inSample->SetSampleTime(static_cast<LONGLONG>(decodeUnit->presentationTimeUs * 10));

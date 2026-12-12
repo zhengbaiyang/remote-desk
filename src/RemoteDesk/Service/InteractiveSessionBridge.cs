@@ -360,12 +360,14 @@ internal sealed class PrivacyCurtainController : IDisposable
     private const int WsExToolWindow = 0x00000080;
     private const int WsExNoActivate = 0x08000000;
     private const int WsExTopMost = 0x00000008;
-    private const uint LwaAlpha = 0x00000002;
     private const uint WdaExcludeFromCapture = 0x00000011;
 
     private const int WhKeyboardLl = 13;
     private const uint WmKeyDown = 0x0100;
     private const uint WmSysKeyDown = 0x0104;
+    private const int WmNcHitTest = 0x0084;
+    private const int WmMouseActivate = 0x0021;
+    private const int WmDisplayChange = 0x007E;
     private const int WmHotkey = 0x0312;
     private const int EscapeHotkeyId = 0x5244;
     private const uint ModAlt = 0x0001;
@@ -405,26 +407,20 @@ internal sealed class PrivacyCurtainController : IDisposable
         if (_disposed)
             return new AgentPrivacyResultDto(false, false, "DISPOSED", "会话桥接已释放。");
 
-        if (!enabled && !IsEnabled)
-            return new AgentPrivacyResultDto(true, false, null, "防窥黑屏未开启。");
-
-        return _dispatcher.Invoke(() => enabled ? EnableOnUiThread() : DisableOnUiThread());
+        // Serialize even a disable racing an in-progress enable on the UI thread.
+        return _dispatcher.Invoke(() => _disposed
+            ? new AgentPrivacyResultDto(false, false, "DISPOSED", "会话桥接已释放。")
+            : enabled ? EnableOnUiThread() : DisableOnUiThread());
     }
 
     public void SyncBounds()
     {
-        if (_disposed || !IsEnabled)
-            return;
-
-        _dispatcher.BeginInvoke(() =>
-        {
-            if (_curtainWindow is null)
-                return;
-            _curtainWindow.Left = SystemParameters.VirtualScreenLeft;
-            _curtainWindow.Top = SystemParameters.VirtualScreenTop;
-            _curtainWindow.Width = SystemParameters.VirtualScreenWidth;
-            _curtainWindow.Height = SystemParameters.VirtualScreenHeight;
-        });
+        if (!_disposed && IsEnabled)
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (_curtainWindow is { } win)
+                    SyncVirtualBounds(win);
+            });
     }
 
     public void Dispose()
@@ -446,62 +442,74 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     private AgentPrivacyResultDto EnableOnUiThread()
     {
-        if (_curtainWindow is not null && IsEnabled)
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+            return new AgentPrivacyResultDto(false, false, "WDA_UNSUPPORTED", "防窥需要 Windows 10 2004 或更高版本。");
+
+        try
         {
-            SyncVirtualBounds(_curtainWindow);
-            return new AgentPrivacyResultDto(true, true, Message: "防窥黑屏已保持开启（本机物理显示器已熄黑，仅远控画面可见）。");
+            if (_curtainWindow is null)
+            {
+                _curtainWindow = CreateCurtainWindow();
+                _curtainWindow.Closed += OnCurtainWindowClosed;
+            }
+
+            var win = _curtainWindow;
+            SyncVirtualBounds(win);
+            var hwnd = new WindowInteropHelper(win).EnsureHandle();
+            // Keep the hit-test hook even when another application owns Ctrl+Alt+End.
+            if (_curtainHwndSource is null)
+            {
+                RegisterEscapeHotkey(win);
+                InstallEscapeHook();
+                if (_curtainHwndSource is null || (!_hotkeyRegistered && _hookHandle == IntPtr.Zero))
+                    throw new InvalidOperationException("无法注册本地紧急解除快捷键。");
+            }
+            ConfigureCurtain(hwnd);
+            if (!win.IsVisible)
+            {
+                win.Show();
+                // WPF may rewrite extended styles when the HWND first becomes visible.
+                ConfigureCurtain(hwnd);
+            }
+            IsEnabled = true;
         }
-
-        var win = new Window
+        catch (Exception ex)
         {
-            WindowStyle = WindowStyle.None,
-            ResizeMode = ResizeMode.NoResize,
-            ShowInTaskbar = false,
-            ShowActivated = false,
-            Focusable = false,
-            Topmost = true,
-            Background = Brushes.Black,
-            WindowStartupLocation = WindowStartupLocation.Manual,
-            Left = SystemParameters.VirtualScreenLeft,
-            Top = SystemParameters.VirtualScreenTop,
-            Width = SystemParameters.VirtualScreenWidth,
-            Height = SystemParameters.VirtualScreenHeight,
-        };
-
-        var affinityApplied = false;
-        win.SourceInitialized += (_, _) =>
-        {
-            var hwnd = new WindowInteropHelper(win).Handle;
-            var exStyle = GetWindowLong(hwnd, GwlExStyle);
-            exStyle |= WsExTransparent | WsExLayered | WsExToolWindow | WsExNoActivate | WsExTopMost;
-            SetWindowLong(hwnd, GwlExStyle, exStyle);
-            SetLayeredWindowAttributes(hwnd, 0, 255, LwaAlpha);
-            affinityApplied = SetWindowDisplayAffinity(hwnd, WdaExcludeFromCapture);
-        };
-
-        win.Show();
-
-        if (!affinityApplied)
-        {
-            try { win.Close(); } catch { }
-            IsEnabled = false;
-            return new AgentPrivacyResultDto(
-                false,
-                false,
-                "WDA_UNSUPPORTED",
-                "当前 Windows 版本不支持采集排除（需要 Windows 10 2004 或 Windows 11），已取消黑屏以避免阻断远控画面。");
+            DisableOnUiThread();
+            return new AgentPrivacyResultDto(false, false, "CURTAIN_FAILED", $"已取消防窥黑屏：{ex.Message}");
         }
-
-        _curtainWindow = win;
-        win.Closed += OnCurtainWindowClosed;
-        IsEnabled = true;
-        Interlocked.Exchange(ref _escapePending, 0);
-        InstallEscapeHook();
-        RegisterEscapeHotkey(win);
         return new AgentPrivacyResultDto(
             true,
             true,
             Message: "已开启被控端防窥黑屏（按 Ctrl+Alt+End 可在被控端本地紧急解除）。");
+    }
+
+    // Let WPF own WS_EX_LAYERED and per-pixel alpha. SetLayeredWindowAttributes
+    // conflicts with WPF's UpdateLayeredWindow and can leave an input-blocking HWND.
+    private static Window CreateCurtainWindow() => new()
+    {
+        AllowsTransparency = true,
+        WindowStyle = WindowStyle.None,
+        ResizeMode = ResizeMode.NoResize,
+        ShowInTaskbar = false,
+        ShowActivated = false,
+        Focusable = false,
+        IsHitTestVisible = false,
+        Topmost = true,
+        Background = Brushes.Black,
+        WindowStartupLocation = WindowStartupLocation.Manual,
+    };
+
+    private static void ConfigureCurtain(IntPtr hwnd)
+    {
+        // Layered + transparent is needed for click-through across process boundaries.
+        const int required = WsExTransparent | WsExLayered | WsExToolWindow | WsExNoActivate;
+        SetWindowLong(hwnd, GwlExStyle, GetWindowLong(hwnd, GwlExStyle) | required | WsExTopMost);
+        if ((GetWindowLong(hwnd, GwlExStyle) & required) != required)
+            throw new InvalidOperationException("无法启用鼠标穿透。");
+        if (!SetWindowDisplayAffinity(hwnd, WdaExcludeFromCapture) ||
+            !GetWindowDisplayAffinity(hwnd, out var affinity) || affinity != WdaExcludeFromCapture)
+            throw new InvalidOperationException("系统不支持从远控画面排除遮罩。");
     }
 
     private AgentPrivacyResultDto DisableOnUiThread()
@@ -582,11 +590,6 @@ internal sealed class PrivacyCurtainController : IDisposable
             _hotkeyHwnd = hwnd;
             _hotkeyRegistered = true;
         }
-        else
-        {
-            source.RemoveHook(CurtainWndProc);
-            _curtainHwndSource = null;
-        }
     }
 
     private void UnregisterEscapeHotkey()
@@ -607,6 +610,13 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     private IntPtr CurtainWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (msg == WmNcHitTest || msg == WmMouseActivate)
+        {
+            handled = true;
+            return msg == WmNcHitTest ? (IntPtr)(-1) : (IntPtr)3; // HTTRANSPARENT / MA_NOACTIVATE
+        }
+        if (msg == WmDisplayChange)
+            SyncBounds();
         if (msg == WmHotkey && wParam == (IntPtr)EscapeHotkeyId && IsEnabled)
         {
             RequestEscapeDisable();
@@ -621,7 +631,11 @@ internal sealed class PrivacyCurtainController : IDisposable
         if (!IsEnabled || Interlocked.Exchange(ref _escapePending, 1) != 0)
             return;
 
-        _dispatcher.BeginInvoke(() => DisableOnUiThread());
+        var curtain = _curtainWindow;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (ReferenceEquals(curtain, _curtainWindow)) DisableOnUiThread();
+        });
     }
 
     private IntPtr EscapeHookProc(int nCode, IntPtr wParam, IntPtr lParam)
@@ -655,7 +669,7 @@ internal sealed class PrivacyCurtainController : IDisposable
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+    private static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint dwAffinity);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1015,7 +1029,7 @@ internal sealed class SessionBridgeServer : IDisposable
             }
             case "display_get":
             {
-                var state = _display.GetState();
+                var state = _display.GetState() with { PrivacyEnabled = _privacy.IsEnabled };
                 return new SessionBridgeResponse(true, JsonSerializer.Serialize(state, JsonOptions));
             }
             case "display_apply":

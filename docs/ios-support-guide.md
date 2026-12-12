@@ -50,7 +50,7 @@ flowchart LR
 
 可选在 macOS / Linux 验证文件完整性：
 ```bash
-shasum -a 256 -c RemoteDesk-2.2.1-ios-arm64-unsigned.ipa.sha256
+shasum -a 256 -c RemoteDesk-2.2.2-ios-arm64-unsigned.ipa.sha256
 ```
 
 ### 方式 1：AltStore（推荐，支持免费 Apple ID + Wi-Fi 自动续签）

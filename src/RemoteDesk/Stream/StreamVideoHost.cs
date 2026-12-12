@@ -22,11 +22,15 @@ internal sealed class StreamVideoHost : HwndHost
     private IntPtr _keyboardHook;
     private HookProcDelegate? _hookProc;
     private bool _rawMouseRegistered;
-    private bool _rawKeyboardRegistered;
+    // Raw keyboard registration is process-wide, not per window.
+    private static IntPtr _keyboardTarget;
+    private static readonly int[] RemoteModifierKeys = [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN];
+    private readonly Dictionary<short, bool> _pressedKeys = new();
+    private int _pressedButtons;
+    private NativeStreamSession? _session;
     private bool _hookCtrlDown;
     private bool _hookAltDown;
     private bool _isPointerLocked;
-    private bool _suppressNextLButtonUp;
     private SessionModifierState _modifierState;
 
     private int _hostPixelW = 1280;
@@ -37,13 +41,22 @@ internal sealed class StreamVideoHost : HwndHost
 
     public IntPtr ChildHwnd => _hwnd;
     public bool HasVideoFocus => _hwnd != IntPtr.Zero && GetFocus() == _hwnd;
-    public NativeStreamSession? Session { get; set; }
+    public NativeStreamSession? Session
+    {
+        get => _session;
+        set
+        {
+            if (_session == value) return;
+            ReleaseRemoteInput();
+            _session = value;
+        }
+    }
     public ControlInputMode InputMode => _inputMode;
     public bool IsPointerLocked => _isPointerLocked;
-    public bool IsKeyboardCaptureSuspended { get; set; }
+    public bool IsKeyboardCaptureSuspended { get; private set; }
 
     public bool IsRawKeyboardCaptureActive =>
-        _rawKeyboardRegistered &&
+        _keyboardTarget == _hwnd &&
         Session is not null &&
         !IsKeyboardCaptureSuspended &&
         _hwnd != IntPtr.Zero &&
@@ -55,8 +68,21 @@ internal sealed class StreamVideoHost : HwndHost
 
     public void FocusVideoSurface()
     {
-        if (_hwnd != IntPtr.Zero)
+        if (_hwnd == IntPtr.Zero || IsKeyboardCaptureSuspended ||
+            GetForegroundWindow() != _topLevelHwnd)
+            return;
+        if (HasVideoFocus)
+            RegisterKeyboard();
+        else
             SetFocus(_hwnd);
+    }
+
+    public void ResetInput()
+    {
+        ReleaseRemoteInput();
+        FocusVideoSurface();
+        if (HasVideoFocus)
+            SyncModifiersFromAsyncState();
     }
 
     public void SuspendKeyboardCapture(bool suspended)
@@ -65,7 +91,7 @@ internal sealed class StreamVideoHost : HwndHost
             return;
         IsKeyboardCaptureSuspended = suspended;
         if (suspended)
-            SendReleaseAllModifiers();
+            ReleaseRemoteInput();
         else
             SyncModifiersFromAsyncState();
     }
@@ -163,7 +189,7 @@ internal sealed class StreamVideoHost : HwndHost
             return;
         }
 
-        SendReleaseAllModifiers();
+        ReleaseRemoteInput();
     }
 
     public (int PixelWidth, int PixelHeight) GetCurrentPixelSize()
@@ -207,37 +233,33 @@ internal sealed class StreamVideoHost : HwndHost
         DragAcceptFiles(_hwnd, true);
         _topLevelHwnd = GetAncestor(_hwnd, GA_ROOT);
 
-        var keyboardRid = new RAWINPUTDEVICE[]
-        {
-            new()
-            {
-                usUsagePage = 0x01,
-                usUsage = 0x06,
-                dwFlags = 0,
-                hwndTarget = _hwnd,
-            },
-        };
-        _rawKeyboardRegistered = RegisterRawInputDevices(keyboardRid, (uint)keyboardRid.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
         return new HandleRef(this, _hwnd);
+    }
+
+    private void RegisterKeyboard()
+    {
+        var devices = new RAWINPUTDEVICE[]
+        {
+            new() { usUsagePage = 1, usUsage = 6, hwndTarget = _hwnd },
+        };
+        if (RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
+            _keyboardTarget = _hwnd;
+        else if (_keyboardTarget == _hwnd)
+            _keyboardTarget = IntPtr.Zero; // Fall back to WM_KEY*.
     }
 
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
+        ReleaseRemoteInput();
         ExitGameLock();
-        if (_rawKeyboardRegistered)
+        if (_keyboardTarget == hwnd.Handle)
         {
-            var keyboardRid = new RAWINPUTDEVICE[]
+            var devices = new RAWINPUTDEVICE[]
             {
-                new()
-                {
-                    usUsagePage = 0x01,
-                    usUsage = 0x06,
-                    dwFlags = RIDEV_REMOVE,
-                    hwndTarget = IntPtr.Zero,
-                },
+                new() { usUsagePage = 1, usUsage = 6, dwFlags = RIDEV_REMOVE },
             };
-            RegisterRawInputDevices(keyboardRid, (uint)keyboardRid.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-            _rawKeyboardRegistered = false;
+            RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+            _keyboardTarget = IntPtr.Zero;
         }
         if (hwnd.Handle != IntPtr.Zero)
             DestroyWindow(hwnd.Handle);
@@ -298,6 +320,7 @@ internal sealed class StreamVideoHost : HwndHost
                 break;
 
             case WM_SETFOCUS:
+                RegisterKeyboard();
                 SyncModifiersFromAsyncState();
                 break;
 
@@ -305,7 +328,7 @@ internal sealed class StreamVideoHost : HwndHost
                 if (_isPointerLocked)
                     Dispatcher.BeginInvoke(() => ReleaseCaptureForDeactivation());
                 else
-                    SendReleaseAllModifiers();
+                    ReleaseRemoteInput();
                 break;
 
             case WM_INPUTLANGCHANGE:
@@ -322,76 +345,29 @@ internal sealed class StreamVideoHost : HwndHost
                 return IntPtr.Zero;
 
             case WM_MOUSEMOVE:
-                if ((_inputMode == ControlInputMode.OfficeFreePointer || !_isPointerLocked) && Session is not null)
-                {
-                    var x = (short)(lParam.ToInt64() & 0xFFFF);
-                    var y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
-                    var (sx, sy) = StreamViewportMapper.MapClientToStream(x, y, _hostPixelW, _hostPixelH, _streamW, _streamH);
-                    Session.SendMousePosition(sx, sy, (short)Math.Max(1, _streamW), (short)Math.Max(1, _streamH));
-                }
+                SendPointerPosition(lParam);
                 handled = true;
                 return IntPtr.Zero;
+
+            case WM_CAPTURECHANGED:
+                ReleaseMouseButtons();
+                break;
 
             case WM_INPUT:
                 ProcessRawInput(lParam);
                 break;
 
             case WM_LBUTTONDOWN:
-                SetFocus(hwnd);
-                if (_inputMode == ControlInputMode.GameRelativeLock && !_isPointerLocked)
-                {
-                    EnterGameLock();
-                    _suppressNextLButtonUp = true;
-                    InputModeChanged?.Invoke(_inputMode, true, "已锁定鼠标 · 按 Ctrl+Alt 释放 · Ctrl+Alt+Shift+Q 断开");
-                    handled = true;
-                    return IntPtr.Zero;
-                }
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionPress, NativeStreamBridge.BtnLeft);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_LBUTTONUP:
-                if (_suppressNextLButtonUp)
-                {
-                    _suppressNextLButtonUp = false;
-                    handled = true;
-                    return IntPtr.Zero;
-                }
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionRelease, NativeStreamBridge.BtnLeft);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_RBUTTONDOWN:
-                SetFocus(hwnd);
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionPress, NativeStreamBridge.BtnRight);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_RBUTTONUP:
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionRelease, NativeStreamBridge.BtnRight);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_MBUTTONDOWN:
-                SetFocus(hwnd);
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionPress, NativeStreamBridge.BtnMiddle);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_MBUTTONUP:
-                Session?.SendMouseButton(NativeStreamBridge.BtnActionRelease, NativeStreamBridge.BtnMiddle);
-                handled = true;
-                return IntPtr.Zero;
-
             case WM_XBUTTONDOWN:
             case WM_XBUTTONUP:
-                if ((uint)msg == WM_XBUTTONDOWN)
-                    SetFocus(hwnd);
-                var xBtn = ((wParam.ToInt64() >> 16) & 0xFFFF) == 1 ? NativeStreamBridge.BtnX1 : NativeStreamBridge.BtnX2;
-                var xAction = (uint)msg == WM_XBUTTONDOWN ? NativeStreamBridge.BtnActionPress : NativeStreamBridge.BtnActionRelease;
-                Session?.SendMouseButton(xAction, xBtn);
+                HandleButton((uint)msg, wParam, lParam);
                 handled = true;
-                return (IntPtr)1;
+                return (uint)msg is WM_XBUTTONDOWN or WM_XBUTTONUP ? (IntPtr)1 : IntPtr.Zero;
 
             case WM_MOUSEWHEEL:
                 var wheelDelta = (short)((wParam.ToInt64() >> 16) & 0xFFFF);
@@ -443,6 +419,54 @@ internal sealed class StreamVideoHost : HwndHost
         }
 
         return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
+    }
+
+    private void SendPointerPosition(IntPtr lParam)
+    {
+        if (_isPointerLocked || Session is null) return;
+        var x = (short)lParam.ToInt64();
+        var y = (short)(lParam.ToInt64() >> 16);
+        var (sx, sy) = StreamViewportMapper.MapClientToStream(x, y, _hostPixelW, _hostPixelH, _streamW, _streamH);
+        Session.SendMousePosition(sx, sy, (short)_streamW, (short)_streamH);
+    }
+
+    private void HandleButton(uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (Session is null) return;
+        var down = msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN;
+        if (down) SetFocus(_hwnd);
+        if (msg == WM_LBUTTONDOWN && _inputMode == ControlInputMode.GameRelativeLock && !_isPointerLocked)
+        {
+            EnterGameLock();
+            InputModeChanged?.Invoke(_inputMode, true, "已锁定鼠标 · 按 Ctrl+Alt 释放 · Ctrl+Alt+Shift+Q 断开");
+            return;
+        }
+
+        var button = msg switch
+        {
+            WM_LBUTTONDOWN or WM_LBUTTONUP => NativeStreamBridge.BtnLeft,
+            WM_RBUTTONDOWN or WM_RBUTTONUP => NativeStreamBridge.BtnRight,
+            WM_MBUTTONDOWN or WM_MBUTTONUP => NativeStreamBridge.BtnMiddle,
+            _ => ((wParam.ToInt64() >> 16) & 0xFFFF) == 1 ? NativeStreamBridge.BtnX1 : NativeStreamBridge.BtnX2,
+        };
+        var bit = 1 << button;
+        if (!down && (_pressedButtons & bit) == 0) return;
+
+        // Keep receiving moves and the final up even when a fast drag crosses the HWND.
+        if (down && _pressedButtons == 0) SetCapture(_hwnd);
+        _pressedButtons = down ? _pressedButtons | bit : _pressedButtons & ~bit;
+        SendPointerPosition(lParam);
+        Session.SendMouseButton(down ? NativeStreamBridge.BtnActionPress : NativeStreamBridge.BtnActionRelease, button);
+        if (_pressedButtons == 0 && GetCapture() == _hwnd) ReleaseCapture();
+    }
+
+    private void ReleaseMouseButtons()
+    {
+        var buttons = _pressedButtons;
+        _pressedButtons = 0;
+        for (var button = NativeStreamBridge.BtnLeft; button <= NativeStreamBridge.BtnX2; button++)
+            if ((buttons & (1 << button)) != 0)
+                Session?.SendMouseButton(NativeStreamBridge.BtnActionRelease, button);
     }
 
     private void ProcessDroppedFiles(IntPtr hDrop)
@@ -526,6 +550,8 @@ internal sealed class StreamVideoHost : HwndHost
 
     private bool HandleKeyMessage(uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (IsKeyboardCaptureSuspended || GetForegroundWindow() != _topLevelHwnd)
+            return false;
         var rawVk = (int)(wParam.ToInt64() & 0xFFFF);
         var lParam64 = lParam.ToInt64();
         var scanCode = (uint)((lParam64 >> 16) & 0xFF);
@@ -651,20 +677,25 @@ internal sealed class StreamVideoHost : HwndHost
         _modifierState.Update(VK_RWIN, (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
     }
 
-    private void SendReleaseAllModifiers()
+    private void ReleaseRemoteInput()
     {
+        ReleaseMouseButtons();
+        if (_hwnd != IntPtr.Zero && GetCapture() == _hwnd) ReleaseCapture();
+        foreach (var (key, extended) in _pressedKeys)
+            Session?.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(key), NativeStreamBridge.KeyUp,
+                extended ? NativeStreamBridge.ModExtended : (sbyte)0);
+        _pressedKeys.Clear();
         _modifierState.Reset();
         if (Session is null)
             return;
 
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_LCONTROL), NativeStreamBridge.KeyUp, 0);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_RCONTROL), NativeStreamBridge.KeyUp, NativeStreamBridge.ModExtended);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_LMENU), NativeStreamBridge.KeyUp, 0);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_RMENU), NativeStreamBridge.KeyUp, NativeStreamBridge.ModExtended);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_LSHIFT), NativeStreamBridge.KeyUp, 0);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_RSHIFT), NativeStreamBridge.KeyUp, 0);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_LWIN), NativeStreamBridge.KeyUp, NativeStreamBridge.ModExtended);
-        Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(VK_RWIN), NativeStreamBridge.KeyUp, NativeStreamBridge.ModExtended);
+        // A modifier may have been held before focus entered the video surface.
+        foreach (var key in RemoteModifierKeys)
+        {
+            var extended = key is VK_RCONTROL or VK_RMENU or VK_LWIN or VK_RWIN;
+            Session.SendKeyEvent(SessionInputPolicy.ToMoonlightKeyCode(key), NativeStreamBridge.KeyUp,
+                extended ? NativeStreamBridge.ModExtended : (sbyte)0);
+        }
     }
 
     private void SendKeyToRemote(short vk, bool isDown, bool isExtended, sbyte? explicitModifiers = null)
@@ -688,50 +719,36 @@ internal sealed class StreamVideoHost : HwndHost
             if (isExtended) mods |= NativeStreamBridge.ModExtended;
         }
 
+        if (!RemoteModifierKeys.Contains(vk))
+        {
+            if (isDown) _pressedKeys[vk] = isExtended;
+            else _pressedKeys.Remove(vk);
+        }
         var wireVk = SessionInputPolicy.ToMoonlightKeyCode(vk);
         Session.SendKeyEvent(wireVk, isDown ? NativeStreamBridge.KeyDown : NativeStreamBridge.KeyUp, mods);
     }
 
     private void ProcessRawInput(IntPtr hRawInput)
     {
-        uint size = 0;
+        // Mouse and keyboard packets have a fixed-size union. Avoid a size query,
+        // heap allocation and cursor warp for every high-polling-rate mouse event.
+        var size = (uint)Marshal.SizeOf<RAWINPUT>();
         var headerSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
-        if (GetRawInputData(hRawInput, RID_INPUT, IntPtr.Zero, ref size, headerSize) != 0 || size < headerSize)
-            return;
+        var bytes = GetRawInputData(hRawInput, RID_INPUT, out var input, ref size, headerSize);
+        if (bytes == uint.MaxValue || bytes < headerSize) return;
 
-        var buf = Marshal.AllocHGlobal((int)size);
-        try
+        if (input.Header.dwType == RIM_TYPEMOUSE && _isPointerLocked && Session is not null &&
+            bytes >= headerSize + Marshal.SizeOf<RAWMOUSE>())
         {
-            if (GetRawInputData(hRawInput, RID_INPUT, buf, ref size, headerSize) == uint.MaxValue)
-                return;
-
-            var header = Marshal.PtrToStructure<RAWINPUTHEADER>(buf);
-            if (header.dwType == RIM_TYPEMOUSE)
-            {
-                if (!_isPointerLocked || Session is null || size < headerSize + (uint)Marshal.SizeOf<RAWMOUSE>())
-                    return;
-
-                var mouse = Marshal.PtrToStructure<RAWMOUSE>(IntPtr.Add(buf, (int)headerSize));
-                if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0))
-                {
-                    var dx = (short)Math.Clamp(mouse.lLastX, short.MinValue, short.MaxValue);
-                    var dy = (short)Math.Clamp(mouse.lLastY, short.MinValue, short.MaxValue);
-                    Session.SendMouseMove(dx, dy);
-                    RecenterCursorInHost();
-                }
-            }
-            else if (header.dwType == RIM_TYPEKEYBOARD)
-            {
-                if (!IsRawKeyboardCaptureActive || size < headerSize + (uint)Marshal.SizeOf<RAWKEYBOARD>())
-                    return;
-
-                var keyboard = Marshal.PtrToStructure<RAWKEYBOARD>(IntPtr.Add(buf, (int)headerSize));
-                ProcessRawKeyboardInput(keyboard);
-            }
+            var mouse = input.Data.Mouse;
+            if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0))
+                Session.SendMouseMove((short)Math.Clamp(mouse.lLastX, short.MinValue, short.MaxValue),
+                    (short)Math.Clamp(mouse.lLastY, short.MinValue, short.MaxValue));
         }
-        finally
+        else if (input.Header.dwType == RIM_TYPEKEYBOARD && IsRawKeyboardCaptureActive &&
+                 bytes >= headerSize + Marshal.SizeOf<RAWKEYBOARD>())
         {
-            Marshal.FreeHGlobal(buf);
+            ProcessRawKeyboardInput(input.Data.Keyboard);
         }
     }
 
@@ -844,7 +861,6 @@ internal sealed class StreamVideoHost : HwndHost
     {
         var wasLocked = _isPointerLocked;
         _isPointerLocked = false;
-        _suppressNextLButtonUp = false;
         ClipCursor(IntPtr.Zero);
         if (_hwnd != IntPtr.Zero)
             SetCursor(LoadCursor(IntPtr.Zero, IDC_ARROW));
@@ -875,7 +891,7 @@ internal sealed class StreamVideoHost : HwndHost
         _hookAltDown = false;
 
         if (wasLocked)
-            SendReleaseAllModifiers();
+            ReleaseRemoteInput();
     }
 
     private void ApplyCursorClip()
@@ -999,6 +1015,7 @@ internal sealed class StreamVideoHost : HwndHost
     private const uint WM_SYSDEADCHAR = 0x0107;
     private const uint WM_IME_STARTCOMPOSITION = 0x010D;
     private const uint WM_IME_COMPOSITION = 0x010F;
+    private const uint WM_CAPTURECHANGED = 0x0215;
     private const uint WM_MOUSEMOVE = 0x0200;
     private const uint WM_LBUTTONDOWN = 0x0201;
     private const uint WM_LBUTTONUP = 0x0202;
@@ -1080,6 +1097,20 @@ internal sealed class StreamVideoHost : HwndHost
         public ushort usUsage;
         public uint dwFlags;
         public IntPtr hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUT
+    {
+        public RAWINPUTHEADER Header;
+        public RawInputData Data;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct RawInputData
+    {
+        [FieldOffset(0)] public RAWMOUSE Mouse;
+        [FieldOffset(0)] public RAWKEYBOARD Keyboard;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1166,6 +1197,15 @@ internal sealed class StreamVideoHost : HwndHost
     private static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr SetCapture(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetCapture();
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
     private static extern IntPtr SetFocus(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -1213,7 +1253,7 @@ internal sealed class StreamVideoHost : HwndHost
     private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
 
     [DllImport("user32.dll")]
-    private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+    private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, out RAWINPUT pData, ref uint pcbSize, uint cbSizeHeader);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetWindowsHookEx(int idHook, HookProcDelegate lpfn, IntPtr hMod, uint dwThreadId);

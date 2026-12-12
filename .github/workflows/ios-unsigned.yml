@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Override release version (optional, e.g. 2.2.1)'
+        description: 'Override release version (optional, e.g. 2.2.2)'
         required: false
         default: ''
 
@@ -27,6 +27,28 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # The Liquid Glass views use APIs from the iOS 26.1 SDK even though
+      # runtime availability checks keep older devices on the legacy UI.
+      - name: Select an installed Xcode 26.1 or newer
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          candidates = {}
+          for app in Path("/Applications").glob("Xcode_*.app"):
+              match = re.fullmatch(r"Xcode_([0-9]+(?:[.][0-9]+)*)[.]app", app.name)
+              if match:
+                  version = tuple(map(int, match[1].split(".")))
+                  if version >= (26, 1):
+                      candidates[version] = app
+          if not candidates:
+              raise SystemExit("An iOS 26.1+ SDK is required to compile MainTabView")
+          developer = candidates[max(candidates)] / "Contents/Developer"
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"DEVELOPER_DIR={developer}", file=env)
+          PY
 
       - name: Show macOS and Xcode toolchain
         run: |
@@ -49,7 +71,7 @@ jobs:
           fi
           ver="${ver#v}"
           if [[ -z "$ver" ]]; then
-            ver="2.2.1"
+            ver="2.2.2"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Resolved iOS build version: $ver"

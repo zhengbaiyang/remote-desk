@@ -18,6 +18,17 @@ class SettingsStoreAndSecretProtectorTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun hostDisplayChangesRequireExplicitOptIn() {
+        val file = tempFolder.newFile("legacy.json")
+        file.writeText("""{"autoMatchResolution":true}""")
+        val store = SettingsStore(file)
+        assertEquals(false, AppSettings().autoMatchResolution)
+        assertEquals(false, store.load().autoMatchResolution)
+        store.save(store.load().copy(autoMatchResolution = true))
+        assertEquals(true, store.load().autoMatchResolution)
+    }
+
+    @Test
     fun saveAndLoadSettingsRoundTrips() {
         val dir = tempFolder.newFolder("cfg")
         val store = SettingsStore(File(dir, "settings.json"))

@@ -122,7 +122,7 @@ internal static class Milestone3Checks
                         currentMode,
                         [new DisplayModeInfo(1920, 1080, 60), new DisplayModeInfo(2560, 1440, 120)],
                         overrideActive,
-                        originalMode)),
+                        originalMode, privacyOn)),
                     ApplyDisplayModeAsync: (req, _) =>
                     {
                         originalMode ??= currentMode;
@@ -218,9 +218,15 @@ internal static class Milestone3Checks
                 Equal(true, restoreRes.Ok);
                 Equal(1920, restoreRes.Applied?.Width);
 
+                Equal(false, dispState!.PrivacyEnabled);
+                Equal(null, JsonSerializer.Deserialize<AgentDisplayStateDto>(
+                    """{"Current":{"Width":1920,"Height":1080,"RefreshRate":60},"Supported":[],"OverrideActive":false}""")!.PrivacyEnabled);
+
                 // 4. Privacy curtain & Power actions
                 Equal(true, client.SetPrivacyScreenAsync("10.126.126.5", 47999, authKey, true).GetAwaiter().GetResult().Enabled);
                 Equal(true, privacyOn);
+                Equal(true, client.GetDisplayStateAsync("10.126.126.5", 47999, authKey)
+                    .GetAwaiter().GetResult().Display!.PrivacyEnabled);
                 Equal(false, client.SetPrivacyScreenAsync("10.126.126.5", 47999, authKey, false).GetAwaiter().GetResult().Enabled);
 
                 Equal(true, client.ExecutePowerActionAsync("10.126.126.5", 47999, authKey, "lock").GetAwaiter().GetResult().Ok);
@@ -253,7 +259,7 @@ internal static class Milestone3Checks
             Equal(1, loaded.Devices.Count);
             Equal("DormPC", loaded.Devices[0].Name);
             Equal("10.126.126.2", loaded.Devices[0].HostAddress);
-            Equal(true, loaded.AutoMatchResolution);
+            Equal(false, loaded.AutoMatchResolution);
             Equal(true, loaded.AutoSyncClipboard);
         }),
 

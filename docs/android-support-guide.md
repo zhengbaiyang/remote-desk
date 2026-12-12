@@ -45,24 +45,24 @@ flowchart LR
 ## 二、获取与安装 APK
 
 从 [GitHub Releases](https://github.com/zhengbaiyang/remote-desk/releases/latest)（或 GitHub Actions 构建产物 `remotedesk-android-arm64`）下载：
-- `RemoteDesk-<version>-android-arm64.apk`
-- `RemoteDesk-<version>-android-arm64.apk.sha256`
+- `RemoteDesk-<version>-android-arm64-preview.apk`
+- `RemoteDesk-<version>-android-arm64-preview.apk.sha256`
 
 ### 1. 校验文件完整性（可选）
 ```bash
-sha256sum -c RemoteDesk-2.2.1-android-arm64.apk.sha256
+sha256sum -c RemoteDesk-2.2.2-android-arm64-preview.apk.sha256
 # macOS 可使用:
-shasum -a 256 -c RemoteDesk-2.2.1-android-arm64.apk.sha256
+shasum -a 256 -c RemoteDesk-2.2.2-android-arm64-preview.apk.sha256
 ```
 
 ### 2. 手机/平板直接安装
-1. 将 `RemoteDesk-<version>-android-arm64.apk` 传至 Android 设备并点击打开。
+1. 将 `RemoteDesk-<version>-android-arm64-preview.apk` 传至 Android 设备并点击打开。
 2. 若系统提示「不允许安装未知应用」，前往系统弹窗或 **设置 -> 应用 -> 特殊应用权限 -> 安装未知应用**，为当前文件管理器/浏览器开启权限。
 3. 点击 **安装** 即可完成（CI 构建的 APK 已签名，可直接安装运行，不会出现 `INSTALL_PARSE_FAILED_NO_CERTIFICATES`）。
 
 ### 3. 通过 ADB 安装（开发或批量部署）
 ```bash
-adb install -r RemoteDesk-2.2.1-android-arm64.apk
+adb install -r RemoteDesk-2.2.2-android-arm64-preview.apk
 ```
 
 ---
@@ -159,7 +159,7 @@ bash packaging/android/build_android_apk.sh
 1. 运行 `testDebugUnitTest` 验证核心协议与按键/路由单元测试；
 2. 校验 APK 内包含 `lib/arm64-v8a/libRemoteDesk.StreamCore.so` 与 `lib/arm64-v8a/libeasytier_ffi.so`；
 3. 若环境存在 `apksigner`，自动执行 `apksigner verify --print-certs` 校验签名有效性；
-4. 输出 `dist/android/RemoteDesk-<version>-android-arm64.apk`、`*.apk.sha256` 与 `SHA256SUMS.txt`。
+4. 输出 `dist/android/RemoteDesk-<version>-android-arm64-preview.apk`、`*.apk.sha256` 与 `SHA256SUMS.txt`。
 
 ---
 

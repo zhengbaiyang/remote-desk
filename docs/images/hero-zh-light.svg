@@ -35,7 +35,7 @@
   </g>
   <text x="168" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8" fill="#162533">RemoteDesk</text>
   <rect x="462" y="64" width="154" height="32" rx="16" fill="#E6F6F3" stroke="#B8E3DB" stroke-width="1.2"/>
-  <text x="539" y="85" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#0F766E">v2.2.1 · GPL-3.0</text>
+  <text x="539" y="85" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#0F766E">v2.2.2 · GPL-3.0</text>
   <text x="168" y="135" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="19.5" font-weight="600" fill="#475B6D">五端原生高刷远程桌面平台 · 零配置跨网直连</text>
   <text x="168" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="500" fill="#0F766E">120Hz 硬件编解码  ·  EasyTier 零配置组网  ·  端到端加密传输</text>
   <g opacity="0.92">

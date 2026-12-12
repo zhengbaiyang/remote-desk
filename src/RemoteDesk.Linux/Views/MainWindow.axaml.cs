@@ -270,7 +270,7 @@ public partial class MainWindow : Window
         if (isSyncingPrefsToggles)
             return;
 
-        var autoRes = AutoMatchResToggle.IsChecked ?? true;
+        var autoRes = AutoMatchResToggle.IsChecked == true;
         var autoClip = AutoSyncClipboardToggle.IsChecked ?? true;
         try
         {

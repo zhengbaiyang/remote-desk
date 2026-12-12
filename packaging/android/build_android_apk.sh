@@ -71,7 +71,7 @@ if [[ -z "$VERSION" ]]; then
     VERSION="$(head -n 1 <<< "$VER_MATCHES" | tr -d '[:space:]\r')"
   fi
   if [[ -z "$VERSION" ]]; then
-    VERSION="2.2.1"
+    VERSION="2.2.2"
   fi
 fi
 
@@ -197,7 +197,7 @@ fi
 
 # 6. Copy to dist/android and write SHA-256 checksums
 mkdir -p "$OUTPUT_DIR"
-APK_FILENAME="RemoteDesk-${VERSION}-android-arm64.apk"
+APK_FILENAME="RemoteDesk-${VERSION}-android-arm64-preview.apk"
 APK_PATH="$OUTPUT_DIR/$APK_FILENAME"
 cp -f "$BUILT_APK" "$APK_PATH"
 

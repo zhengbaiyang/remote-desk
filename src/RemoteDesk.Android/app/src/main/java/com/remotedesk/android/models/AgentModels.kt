@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 object AgentIpcConstants {
     const val DEFAULT_AGENT_PORT: Int = 47999
     const val ERROR_SUNSHINE_REPROVISIONED_RETRY: String = "SUNSHINE_REPROVISIONED_RETRY"
-    const val AGENT_VERSION: String = "2.2.1"
+    const val AGENT_VERSION: String = "2.2.2"
 }
 
 @Serializable

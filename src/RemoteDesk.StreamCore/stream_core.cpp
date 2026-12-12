@@ -423,7 +423,13 @@ int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallback
         dr.stop = VideoStopCallback;
         dr.cleanup = VideoCleanupCallback;
         dr.submitDecodeUnit = VideoSubmitDecodeUnitCallback;
+#ifdef _WIN32
+        // Keep MF decode and potentially blocking DXGI Present off the UDP receive thread.
+        // Moonlight owns the bounded frame queue and joins VideoDec on stop.
+        dr.capabilities = 0;
+#else
         dr.capabilities = CAPABILITY_DIRECT_SUBMIT;
+#endif
 
         AUDIO_RENDERER_CALLBACKS ar;
         LiInitializeAudioCallbacks(&ar);
@@ -509,6 +515,13 @@ void RD_CALL rd_stream_stop(void) {
     std::unique_lock<std::mutex> lock(g_sessionMutex);
     LifecycleGuard gate(lock);
     StopStreamLocked(lock);
+}
+
+int RD_CALL rd_stream_request_keyframe(void) {
+    std::lock_guard<std::mutex> lock(g_sessionMutex);
+    if (!g_connected.load(std::memory_order_acquire) || !g_connectionActive.load()) return 0;
+    LiRequestIdrFrame();
+    return 1;
 }
 
 void RD_CALL rd_stream_resize(int width, int height) {

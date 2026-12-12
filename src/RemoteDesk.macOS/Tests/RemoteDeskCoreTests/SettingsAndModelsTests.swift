@@ -96,16 +96,17 @@ final class SettingsAndModelsTests: XCTestCase {
         let initial = try store.load()
         XCTAssertEqual(initial.devices.count, 0)
         XCTAssertFalse(initial.useDarkTheme)
-        XCTAssertTrue(initial.autoMatchResolution)
+        XCTAssertFalse(initial.autoMatchResolution)
         XCTAssertTrue(initial.autoSyncClipboard)
 
         // Legacy RustDesk-only JSON loads cleanly with RustDesk entry dropped
         try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let legacyJson = #"{"device":{"name":"旧电脑","id":"123456789"},"useDarkTheme":true}"#
+        let legacyJson = #"{"device":{"name":"旧电脑","id":"123456789"},"autoMatchResolution":true,"useDarkTheme":true}"#
         try Data(legacyJson.utf8).write(to: settingsURL)
         let migrated = try store.load()
         XCTAssertEqual(migrated.devices.count, 0)
         XCTAssertTrue(migrated.useDarkTheme)
+        XCTAssertFalse(migrated.autoMatchResolution)
 
         // Save extended v2 settings and reload
         let d1 = try DeviceProfile.create(name: "Mac Studio", hostAddress: "192.168.1.50", stream: .fromPreset(.ultra120))
@@ -130,6 +131,7 @@ final class SettingsAndModelsTests: XCTestCase {
         XCTAssertTrue(loaded.hostModeEnabled)
         XCTAssertEqual(loaded.defaultStream, customStream)
         XCTAssertFalse(loaded.autoSyncClipboard)
+        XCTAssertTrue(loaded.autoMatchResolution)
 
         // Legacy 7-field DefaultStream JSON gets safe defaults
         let legacyStreamJson = #"{"defaultStream":{"preset":"Custom","width":2560,"height":1440,"fps":60,"bitrateMbps":40,"codec":"H265","hardwareDecoding":true}}"#

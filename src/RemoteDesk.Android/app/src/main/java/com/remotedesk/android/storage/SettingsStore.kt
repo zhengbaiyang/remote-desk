@@ -6,6 +6,7 @@ import com.remotedesk.android.models.DeviceProfile
 import com.remotedesk.android.models.EasyTierConfig
 import com.remotedesk.android.models.RemoteDeskException
 import com.remotedesk.android.models.StreamOptions
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -32,7 +33,7 @@ data class AppSettings(
     val securityPinRequired: Boolean = false,
     val securityPinSalt: String? = null,
     val securityPinHash: String? = null,
-    val autoMatchResolution: Boolean = true,
+    @SerialName("autoMatchResolutionOptIn") val autoMatchResolution: Boolean = false,
     val autoSyncClipboard: Boolean = true,
 )
 
@@ -74,7 +75,7 @@ class SettingsStore(
         val securityPinRequired: Boolean? = null,
         val securityPinSalt: String? = null,
         val securityPinHash: String? = null,
-        val autoMatchResolution: Boolean? = null,
+        val autoMatchResolutionOptIn: Boolean? = null,
         val autoSyncClipboard: Boolean? = null,
         val device: StoredDeviceEntry? = null,
     )
@@ -163,7 +164,7 @@ class SettingsStore(
             securityPinRequired = stored.securityPinRequired ?: false,
             securityPinSalt = stored.securityPinSalt,
             securityPinHash = stored.securityPinHash,
-            autoMatchResolution = stored.autoMatchResolution ?: true,
+            autoMatchResolution = stored.autoMatchResolutionOptIn ?: false,
             autoSyncClipboard = stored.autoSyncClipboard ?: true,
         )
     }

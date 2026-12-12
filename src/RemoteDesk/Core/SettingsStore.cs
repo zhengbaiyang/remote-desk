@@ -55,7 +55,9 @@ internal sealed record AppSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SecurityPinHash { get; init; }
 
-    public bool AutoMatchResolution { get; init; } = true;
+    // Older versions persisted true even when the user never chose to change the host.
+    [JsonPropertyName("autoMatchResolutionOptIn")]
+    public bool AutoMatchResolution { get; init; }
 
     public bool AutoSyncClipboard { get; init; } = true;
 }
@@ -108,7 +110,7 @@ internal sealed class SettingsStore(string path)
         public bool SecurityPinRequired { get; init; }
         public string? SecurityPinSalt { get; init; }
         public string? SecurityPinHash { get; init; }
-        public bool AutoMatchResolution { get; init; } = true;
+        public bool AutoMatchResolutionOptIn { get; init; }
         public bool AutoSyncClipboard { get; init; } = true;
 
         [JsonPropertyName("device")]
@@ -182,7 +184,7 @@ internal sealed class SettingsStore(string path)
                 SecurityPinRequired = stored.SecurityPinRequired,
                 SecurityPinSalt = stored.SecurityPinSalt,
                 SecurityPinHash = stored.SecurityPinHash,
-                AutoMatchResolution = stored.AutoMatchResolution,
+                AutoMatchResolution = stored.AutoMatchResolutionOptIn,
                 AutoSyncClipboard = stored.AutoSyncClipboard,
             };
         }

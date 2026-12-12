@@ -268,7 +268,7 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- Left: Target Info & Live Telemetry Pill -->
-                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" ClipToBounds="True">
                     <Ellipse x:Name="ToolbarStatusDot"
                              Width="7"
                              Height="7"
@@ -306,7 +306,8 @@
                 </StackPanel>
 
                 <!-- Right: Mode Toggle, Quality/FPS, Hotkeys, Audio, Fullscreen, Disconnect -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Viewbox Grid.Column="1" StretchDirection="DownOnly" MaxWidth="{Binding ActualWidth, ElementName=WindowedToolbar}">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Background="{StaticResource TrackBg}"
                             BorderBrush="#16FFFFFF"
                             BorderThickness="1"
@@ -361,6 +362,13 @@
                             ToolTip="开关文本/图片双向剪贴板自动同步"
                             Click="ClipboardSyncBtnClicked" />
 
+                    <Button x:Name="RefreshBtn"
+                            Content="刷新"
+                            Style="{StaticResource BarBtn}"
+                            Margin="0,0,5,0"
+                            ToolTip="请求新画面，重置键鼠并同步会话状态"
+                            Click="RefreshClicked" />
+
                     <Button x:Name="PrivacyBtn"
                             Content="防窥"
                             Style="{StaticResource BarBtn}"
@@ -401,6 +409,7 @@
                             ToolTip="断开并关闭远控 (Ctrl+Alt+Shift+Q)"
                             Click="DisconnectBtnClicked" />
                 </StackPanel>
+                </Viewbox>
             </Grid>
         </Border>
 
@@ -556,11 +565,11 @@
                     </Border>
 
                     <CheckBox x:Name="PopupAutoMatchResCheck"
-                              Content="自动匹配远程分辨率并在断开后还原"
+                              Content="允许更改被控端分辨率和刷新率，断开后还原"
                               Foreground="{StaticResource TextPrimary}"
                               FontSize="12"
                               Margin="0,0,0,12"
-                              IsChecked="True"
+                              IsChecked="False"
                               Checked="AutoMatchResCheckChanged"
                               Unchecked="AutoMatchResCheckChanged" />
 

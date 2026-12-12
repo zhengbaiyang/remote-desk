@@ -50,6 +50,7 @@ public partial class RemoteOverlayWindow : Window
     internal event Action<FrameworkElement>? HelpMenuRequested;
     internal event Action? FileUploadRequested;
     internal event Action? ClipboardSyncToggleRequested;
+    internal event Action? RefreshRequested;
     internal event Action? PrivacyToggleRequested;
     internal event Action<string[]>? FilesDropped;
     internal event Action? MuteToggleRequested;
@@ -177,6 +178,12 @@ public partial class RemoteOverlayWindow : Window
     {
         FsClipboardBtn.Content = enabled ? "剪贴板" : "剪贴板关";
         FsClipboardBtn.Tag = enabled ? "Selected" : null;
+    }
+
+    internal void SetSessionActions(bool canRefresh, bool canTogglePrivacy)
+    {
+        FsRefreshBtn.IsEnabled = canRefresh;
+        FsPrivacyBtn.IsEnabled = canTogglePrivacy;
     }
 
     public void SetPrivacyEnabled(bool enabled)
@@ -386,6 +393,7 @@ public partial class RemoteOverlayWindow : Window
     private void HelpClicked(object sender, RoutedEventArgs e) => HelpMenuRequested?.Invoke(FsHelpBtn);
     private void FileUploadClicked(object sender, RoutedEventArgs e) => FileUploadRequested?.Invoke();
     private void ClipboardSyncClicked(object sender, RoutedEventArgs e) => ClipboardSyncToggleRequested?.Invoke();
+    private void RefreshClicked(object sender, RoutedEventArgs e) => RefreshRequested?.Invoke();
     private void PrivacyClicked(object sender, RoutedEventArgs e) => PrivacyToggleRequested?.Invoke();
     private void MuteClicked(object sender, RoutedEventArgs e) => MuteToggleRequested?.Invoke();
     private void ToggleHudClicked(object sender, RoutedEventArgs e) => TelemetryHudToggleRequested?.Invoke();

@@ -25,7 +25,7 @@
                            VerticalAlignment="Center" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock Text="RemoteDesk" FontSize="15" FontWeight="Bold" />
-                        <TextBlock Text="v2.2.1 · Linux" FontSize="11" Classes="muted" />
+                        <TextBlock Text="v2.2.2 · Linux" FontSize="11" Classes="muted" />
                     </StackPanel>
                     <Button Grid.Column="2"
                             x:Name="ThemeButton"
@@ -878,7 +878,7 @@
                                             <TextBlock Text="自动匹配远程分辨率" FontSize="13" FontWeight="SemiBold" />
                                             <TextBlock Text="连接前自动调整被控端分辨率" FontSize="11.5" Classes="muted" />
                                         </StackPanel>
-                                        <ToggleSwitch Grid.Column="1" x:Name="AutoMatchResToggle" OnContent="开启" OffContent="关闭" IsChecked="True" IsCheckedChanged="SessionPrefsToggled" />
+                                        <ToggleSwitch Grid.Column="1" x:Name="AutoMatchResToggle" OnContent="开启" OffContent="关闭" IsChecked="False" IsCheckedChanged="SessionPrefsToggled" />
                                     </Grid>
                                 </Border>
 
@@ -907,7 +907,7 @@
                         <StackPanel Spacing="10">
                             <Grid ColumnDefinitions="*,Auto">
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10">
-                                    <TextBlock x:Name="AppVersionText" Text="RemoteDesk 2.2.1" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="AppVersionText" Text="RemoteDesk 2.2.2" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
                                     <Border x:Name="UpdateModeBadge" Classes="badge" Background="{DynamicResource AccentSoft}" VerticalAlignment="Center">
                                         <TextBlock x:Name="UpdateModeBadgeText" Text="GitHub Release (.deb)" Foreground="{DynamicResource Accent}" FontSize="11" FontWeight="SemiBold" />
                                     </Border>

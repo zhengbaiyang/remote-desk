@@ -1060,7 +1060,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         linkHint: String,
         peerContext: AgentPeerSessionContext? = nil,
         lockContext: RemoteSessionLockContext? = nil,
-        autoMatchResolution: Bool = true,
+        autoMatchResolution: Bool = false,
         autoSyncClipboard: Bool = true,
         onStreamOptionsChanged: ((StreamOptions) -> Void)? = nil,
         onSessionPrefsChanged: ((Bool, Bool) -> Void)? = nil,

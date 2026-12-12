@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://github.com/zhengbaiyang/remote-desk/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.2.1-0ea5e9?labelColor=203445&style=flat-square" alt="Latest Release v2.2.1" />
+    <img src="https://img.shields.io/badge/Release-v2.2.2-0ea5e9?labelColor=203445&style=flat-square" alt="Latest Release v2.2.2" />
   </a>
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0284c7?labelColor=203445&style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal2-38bdf8?labelColor=203445&style=flat-square&logo=apple&logoColor=white" alt="macOS 13+ Universal2" />
@@ -52,11 +52,12 @@
 ## v2.2 重磅更新
 
 > [!IMPORTANT]
-> **RemoteDesk 2.2（最新构建 `v2.2.1`）** 正式迈入桌面 + 移动五端原生时代，完整覆盖 **Windows / macOS / Ubuntu / iOS / Android**，并完成多项底层工程硬化：
+> **RemoteDesk 2.2（最新构建 `v2.2.2`）** 正式迈入桌面 + 移动五端原生时代，完整覆盖 **Windows / macOS / Ubuntu / iOS / Android**，并完成多项底层工程硬化：
 >
 > - **iOS / iPadOS 16+ 原生控制端**：采用 **SwiftUI + iOS 26/27 原生 Liquid Glass 液态玻璃质感**，打通 **零拷贝 NV12 VideoToolbox → Metal（CAS 锐化）** 硬解渲染管线；横屏 **Dynamic Capsule 灵动胶囊** 支持 **触控板 / 直接触控双模式 + 三指平移**；内置 **EasyTier `no_tun` 免 VPN 跨网直连**（不依赖 `NetworkExtension` 权限），分发 **未签名 `.ipa`**（兼容 AltStore / SideStore / Sideloadly / TrollStore）。
 > - **Android 10+ 原生控制端（前瞻测试版）**：基于 **Kotlin + Jetpack Compose（Material 3 自适应手机与平板）**、NDK **`AMediaCodec` 零拷贝硬解** + **`AAudio` / `Opus`** 低延迟音频；内置 **EasyTier `no_tun` 端口转发**不抢占系统 VPN 槽位，**CI 已签名 APK** 下载即装。
 > - **macOS 13+ Universal2 原生版 & Ubuntu 22.04 / 24.04 / 26.04 LTS 自包含 `.deb`**：macOS 原生 `arm64 + x86_64` 双架构（SwiftUI + Metal + VideoToolbox + `launchd` 守护），Ubuntu 无需预装 .NET Runtime，一键部署桌面 GUI 与 `systemd` 守护。
+> - **`v2.2.2` 远控体验更新**。默认保留被控端分辨率和刷新率。Windows 修复防窥遮罩拦截点击，改进键盘焦点、快速拖动和画面解码，新增窗口及全屏「刷新」按钮。建议两端同时更新。
 > - **`v2.2.1` 底层工程硬化**：
 >   - **StreamCore 稳定性**：消除音视频线程退出死锁并保证 `moonlight-common-c` 可靠销毁；
 >   - **三端可靠性加固**：Windows / macOS / Ubuntu 三端持久化分辨率自动还原（Display Restore）、会话超时看门狗与控制态租约自愈；
@@ -109,7 +110,8 @@
 ### 3. 协同办公、分辨率自愈与物理防窥
 - **双向剪贴板**：支持文本（≤ 1 MB）与 PNG 截图（≤ 8 MB，桌面端）双向实时同步，内置 SHA-256 去重与防回环机制。
 - **高速文件快传**：桌面端将文件拖入控屏窗口或点击「传文件」，经账号 HMAC-SHA256 签名通道流式发送至被控端 `Downloads\RemoteDesk`（单文件上限 200 MB，全量 SHA-256 校验与重名自动编号）。
-- **三端持久化分辨率自愈（Display Restore）**：Windows / macOS / Ubuntu 发起连接前自动适配被控端最佳显示器模式，并在断开或异常退出后可靠还原原始桌面设置（搭配会话超时看门狗与控制态租约自愈）。
+- **保留被控端显示设置**。默认只调整串流画质，保留被控端的分辨率和刷新率。升级后如需自动匹配，请在画质设置中重新开启，断开时会尝试恢复原设置。
+- **Windows 会话刷新**。窗口和全屏工具栏的「刷新」会释放卡住的按键和鼠标按钮、请求新画面并同步会话状态。新版 Windows 被控端还会返回实际防窥状态。
 - **物理防窥黑屏与远程电源**：Windows（`WDA_EXCLUDEFROMCAPTURE`）与 macOS（`NSWindow.sharingType = .none`）支持被控端物理屏幕全黑防窥而远控画面完全清晰（被控端本地按 `Ctrl+Alt+End` 紧急退出）；支持远程锁屏、二次确认重启与关机。
 
 ### 4. 零配置云同步与跨网组网
@@ -187,23 +189,23 @@ flowchart LR
 
 ## 快速上手与全平台下载
 
-### 全平台安装包（`v2.2.1`）
+### 全平台安装包（`v2.2.2`）
 
 | 平台 | 最新版本发行文件 | 下载与文档入口 | 说明 |
 | --- | --- | --- | --- |
 | **Windows x64** | `RemoteDesk.Windows-win-Setup.exe` | [直接下载](https://github.com/zhengbaiyang/remote-desk/releases/latest/download/RemoteDesk.Windows-win-Setup.exe) | Velopack 一键安装包，含 `RemoteDeskAgent` 守护与 D3D11VA 硬解内核 |
-| **macOS Universal2** | `RemoteDesk-2.2.1-macos-universal.dmg` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [macOS 指南](docs/macos-support-guide.md) | 原生 `arm64 + x86_64` 通用镜像（含 `.zip` 与 `.sha256`） |
-| **Ubuntu LTS x64** | `remotedesk_2.2.1_ubuntu24.04_amd64.deb`<br />`remotedesk_2.2.1_ubuntu22.04_amd64.deb` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [Ubuntu 指南](docs/ubuntu-support-guide.md) | 自包含 `.deb`（兼容 Ubuntu 22.04 / 24.04 / 26.04 LTS） |
-| **iOS / iPadOS arm64** | `RemoteDesk-2.2.1-ios-arm64-unsigned.ipa` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [iOS 指南](docs/ios-support-guide.md) | 未签名 `.ipa`（支持 AltStore / SideStore / Sideloadly / TrollStore） |
-| **Android arm64**（测试版） | `RemoteDesk-2.2.1-android-arm64-preview.apk` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [Android 指南](docs/android-support-guide.md) | CI 已签名 APK（Android 10+，`arm64-v8a`，支持直接安装或 ADB） |
+| **macOS Universal2** | `RemoteDesk-2.2.2-macos-universal.dmg` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [macOS 指南](docs/macos-support-guide.md) | 原生 `arm64 + x86_64` 通用镜像（含 `.zip` 与 `.sha256`） |
+| **Ubuntu LTS x64** | `remotedesk_2.2.2_ubuntu24.04_amd64.deb`<br />`remotedesk_2.2.2_ubuntu22.04_amd64.deb` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [Ubuntu 指南](docs/ubuntu-support-guide.md) | 自包含 `.deb`（兼容 Ubuntu 22.04 / 24.04 / 26.04 LTS） |
+| **iOS / iPadOS arm64** | `RemoteDesk-2.2.2-ios-arm64-unsigned.ipa` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [iOS 指南](docs/ios-support-guide.md) | 未签名 `.ipa`（支持 AltStore / SideStore / Sideloadly / TrollStore） |
+| **Android arm64**（测试版） | `RemoteDesk-2.2.2-android-arm64-preview.apk` | [Releases 下载](https://github.com/zhengbaiyang/remote-desk/releases/latest) · [Android 指南](docs/android-support-guide.md) | CI 已签名 APK（Android 10+，`arm64-v8a`，支持直接安装或 ADB） |
 
 <details>
 <summary>Ubuntu 22.04 / 24.04 / 26.04 LTS 快速安装命令</summary>
 
 ```bash
 sudo apt-get update
-# Ubuntu 24.04 / 26.04 LTS（Ubuntu 22.04 请替换为 remotedesk_2.2.1_ubuntu22.04_amd64.deb）
-sudo apt-get install -y ./remotedesk_2.2.1_ubuntu24.04_amd64.deb
+# Ubuntu 24.04 / 26.04 LTS（Ubuntu 22.04 请替换为 remotedesk_2.2.2_ubuntu22.04_amd64.deb）
+sudo apt-get install -y ./remotedesk_2.2.2_ubuntu24.04_amd64.deb
 sudo systemctl enable --now remotedesk-agent.service
 ```
 
@@ -216,7 +218,7 @@ sudo systemctl enable --now remotedesk-agent.service
 
 ```bash
 # 方式 1：从已下载的 Universal2 .dmg 一键安装应用、CLI 与 launchd 守护服务
-bash packaging/macos/install-macos.sh --dmg ./RemoteDesk-2.2.1-macos-universal.dmg --enable-service
+bash packaging/macos/install-macos.sh --dmg ./RemoteDesk-2.2.2-macos-universal.dmg --enable-service
 
 # 方式 2：若直接拖拽到 /Applications 安装未公证版本，首次运行请移除隔离属性
 xattr -dr com.apple.quarantine /Applications/RemoteDesk.app
@@ -230,7 +232,7 @@ open /Applications/RemoteDesk.app
 <details>
 <summary>iOS / iPadOS 16+ 未签名 .ipa 自签与安装步骤</summary>
 
-1. 从 [GitHub Releases](https://github.com/zhengbaiyang/remote-desk/releases/latest) 下载 `RemoteDesk-2.2.1-ios-arm64-unsigned.ipa`。
+1. 从 [GitHub Releases](https://github.com/zhengbaiyang/remote-desk/releases/latest) 下载 `RemoteDesk-2.2.2-ios-arm64-unsigned.ipa`。
 2. 选择任意安装工具安装至设备（无需付费 Apple 开发者账号）：
    - **AltStore / SideStore**：导入「文件」App 后在 **My Apps → `+`** 选择 `.ipa`（支持 Wi-Fi 自动续签）。
    - **Sideloadly**：USB 连接设备后拖入 `.ipa` 并输入 Apple ID 点击 **Start**。
@@ -246,11 +248,11 @@ open /Applications/RemoteDesk.app
 
 ```bash
 # 可选：校验文件完整性
-sha256sum -c RemoteDesk-2.2.1-android-arm64-preview.apk.sha256
+sha256sum -c RemoteDesk-2.2.2-android-arm64-preview.apk.sha256
 
 # 方式 1：直接传至手机/平板点击安装（按提示开启「允许安装未知应用」）
 # 方式 2：通过 ADB 覆盖安装
-adb install -r RemoteDesk-2.2.1-android-arm64-preview.apk
+adb install -r RemoteDesk-2.2.2-android-arm64-preview.apk
 ```
 
 详细说明见 [Android 支持与使用指南](docs/android-support-guide.md)。
@@ -335,7 +337,7 @@ dotnet run --project tests/RemoteDesk.Checks/RemoteDesk.Checks.csproj -c Release
 # 运行同步服务端单元测试（需要 Python 3.12+）
 python -m unittest discover -s server/sync -p "test_*.py" -v
 
-# 生成 Windows x64 安装包与 Velopack 更新文件（输出至 artifacts/releases/2.2.1）
+# 生成 Windows x64 安装包与 Velopack 更新文件（输出至 artifacts/releases/2.2.2）
 .\packaging\build.ps1
 ```
 
@@ -369,7 +371,7 @@ bash native/build_streamcore_linux.sh
 # 2. 运行跨平台检查套件
 dotnet run --project tests/RemoteDesk.Checks/RemoteDesk.Checks.csproj -c Release
 
-# 3. 打包 Ubuntu amd64 .deb 安装包（输出至 artifacts/releases/2.2.1/）
+# 3. 打包 Ubuntu amd64 .deb 安装包（输出至 artifacts/releases/2.2.2/）
 bash packaging/linux/build-deb.sh
 ```
 
@@ -435,5 +437,5 @@ bash packaging/android/build_android_apk.sh
 | [`Velopack`](https://github.com/velopack/velopack) | Windows 客户端安装包与增量热更新框架 | MIT |
 
 <p align="center">
-  <sub>RemoteDesk 2.2 (v2.2.1) · Built for high-refresh, zero-config cross-platform remote desktop across Windows, macOS, Ubuntu, iOS, and Android.</sub>
+  <sub>RemoteDesk 2.2 (v2.2.2) · Built for high-refresh, zero-config cross-platform remote desktop across Windows, macOS, Ubuntu, iOS, and Android.</sub>
 </p>

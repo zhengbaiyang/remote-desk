@@ -170,10 +170,11 @@
                 <Border.Effect>
                     <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="4" Opacity="0.38" />
                 </Border.Effect>
+                <Viewbox StretchDirection="DownOnly">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Ellipse x:Name="FsStatusDot" Width="7" Height="7" Fill="{StaticResource ReadyBrush}" Margin="0,0,8,0"
                              ui:MotionBehaviors.EnablePulse="True" />
-                    <TextBlock x:Name="FsDeviceNameText"
+                    <TextBlock x:Name="FsDeviceNameText" MaxWidth="180" TextTrimming="CharacterEllipsis"
                                Text="远程主机"
                                Foreground="{StaticResource TextPrimary}"
                                FontSize="12.5"
@@ -226,6 +227,13 @@
                             Tag="Selected"
                             Margin="0,0,5,0"
                             Click="ClipboardSyncClicked" />
+                    <Button x:Name="FsRefreshBtn"
+                            Content="刷新"
+                            Style="{StaticResource OverlayBtn}"
+                            Margin="0,0,5,0"
+                            ToolTip="请求新画面，重置键鼠并同步会话状态"
+                            Click="RefreshClicked" />
+
                     <Button x:Name="FsPrivacyBtn"
                             Content="防窥"
                             Style="{StaticResource OverlayBtn}"
@@ -265,6 +273,7 @@
                             ToolTip="断开并关闭远控 (Ctrl+Alt+Shift+Q)"
                             Click="DisconnectClicked" />
                 </StackPanel>
+                </Viewbox>
             </Border>
         </Grid>
 

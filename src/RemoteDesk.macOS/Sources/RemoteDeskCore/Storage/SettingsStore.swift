@@ -18,7 +18,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var securityPinRequired: Bool
     public var securityPinSalt: String?
     public var securityPinHash: String?
-    public var autoMatchResolution: Bool
+    // Old settings encoded true by default. Require explicit consent after upgrade.
+    private var autoMatchResolutionOptIn: Bool
+    public var autoMatchResolution: Bool {
+        get { autoMatchResolutionOptIn }
+        set { autoMatchResolutionOptIn = newValue }
+    }
     public var autoSyncClipboard: Bool
 
     public init(
@@ -39,7 +44,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         securityPinRequired: Bool = false,
         securityPinSalt: String? = nil,
         securityPinHash: String? = nil,
-        autoMatchResolution: Bool = true,
+        autoMatchResolution: Bool = false,
         autoSyncClipboard: Bool = true
     ) {
         self.devices = devices
@@ -59,7 +64,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.securityPinRequired = securityPinRequired
         self.securityPinSalt = securityPinSalt
         self.securityPinHash = securityPinHash
-        self.autoMatchResolution = autoMatchResolution
+        self.autoMatchResolutionOptIn = autoMatchResolution
         self.autoSyncClipboard = autoSyncClipboard
     }
 }
@@ -108,7 +113,7 @@ public final class SettingsStore: @unchecked Sendable {
         let securityPinRequired: Bool?
         let securityPinSalt: String?
         let securityPinHash: String?
-        let autoMatchResolution: Bool?
+        let autoMatchResolutionOptIn: Bool?
         let autoSyncClipboard: Bool?
         let device: StoredDeviceEntry?
     }
@@ -204,7 +209,7 @@ public final class SettingsStore: @unchecked Sendable {
             securityPinRequired: stored.securityPinRequired ?? false,
             securityPinSalt: stored.securityPinSalt,
             securityPinHash: stored.securityPinHash,
-            autoMatchResolution: stored.autoMatchResolution ?? true,
+            autoMatchResolution: stored.autoMatchResolutionOptIn ?? false,
             autoSyncClipboard: stored.autoSyncClipboard ?? true
         )
     }

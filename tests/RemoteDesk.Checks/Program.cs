@@ -32,7 +32,7 @@ try
             var initial = store.Load();
             Equal(0, initial.Devices.Count);
             Equal(false, initial.UseDarkTheme);
-            Equal(true, initial.AutoMatchResolution);
+            Equal(false, initial.AutoMatchResolution);
             Equal(true, initial.AutoSyncClipboard);
 
             // Legacy v0.4.1 JSON with only RustDesk ID must load cleanly with RustDesk-only entry dropped.
@@ -45,6 +45,12 @@ try
             }));
             var old = store.Load();
             Equal(0, old.Devices.Count);
+            File.WriteAllText(path, """{"autoMatchResolution":true,"autoSyncClipboard":false}""");
+            var upgraded = store.Load();
+            Equal(false, upgraded.AutoMatchResolution);
+            Equal(false, upgraded.AutoSyncClipboard);
+            store.Save(upgraded with { AutoMatchResolution = true });
+            Equal(true, store.Load().AutoMatchResolution);
 
             var d1 = DeviceProfile.Create("家里的电脑", "192.168.1.50");
             var d2 = DeviceProfile.Create("工位电脑", "10.126.126.3");

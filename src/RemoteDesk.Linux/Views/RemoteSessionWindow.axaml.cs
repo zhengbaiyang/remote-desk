@@ -101,7 +101,7 @@ public partial class RemoteSessionWindow : Window
         string? linkTypeHint,
         Func<StreamOptions, Task>? onStreamOptionsChanged = null,
         AgentPeerSessionContext? peerContext = null,
-        bool autoMatchResolution = true,
+        bool autoMatchResolution = false,
         bool autoSyncClipboard = true,
         Action<bool, bool>? onSessionPrefsChanged = null,
         RemoteSessionLockContext? lockContext = null)
@@ -628,7 +628,7 @@ public partial class RemoteSessionWindow : Window
         if (restoreDisplay &&
             _peerContext is not null &&
             _peerClient is not null &&
-            (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution))
+            (_displayOverrideApplied || _displayApplyAttempted))
         {
             try
             {
@@ -1161,7 +1161,7 @@ public partial class RemoteSessionWindow : Window
     {
         if (_suppressPopupUiSync)
             return;
-        _autoMatchResolution = PopupAutoMatchResCheck.IsChecked ?? true;
+        _autoMatchResolution = PopupAutoMatchResCheck.IsChecked == true;
         _onSessionPrefsChanged?.Invoke(_autoMatchResolution, _clipboardSyncEnabled);
     }
 
@@ -1695,7 +1695,7 @@ public partial class RemoteSessionWindow : Window
 
         var peerClient = _peerClient;
         var peerCtx = _peerContext;
-        var shouldRestoreDisplay = peerCtx is not null && (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution);
+        var shouldRestoreDisplay = peerCtx is not null && (_displayOverrideApplied || _displayApplyAttempted);
         var releasePeerLock = _peerLockAcquired;
         _peerLockAcquired = false;
         _peerClient = null;

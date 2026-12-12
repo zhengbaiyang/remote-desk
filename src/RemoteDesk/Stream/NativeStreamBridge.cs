@@ -186,6 +186,9 @@ internal static class NativeStreamBridge
     internal static extern void rd_stream_stop();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int rd_stream_request_keyframe();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void rd_stream_resize(int width, int height);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -338,6 +341,16 @@ internal sealed class NativeStreamSession : IDisposable
             Marshal.FreeCoTaskMem(appVerPtr);
             Marshal.FreeCoTaskMem(gfeVerPtr);
             Marshal.FreeCoTaskMem(rtspPtr);
+        }
+    }
+
+    public bool RequestKeyframe()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || !_started) return false;
+            try { return NativeStreamBridge.rd_stream_request_keyframe() != 0; }
+            catch (EntryPointNotFoundException) { return false; } // Older bundled core.
         }
     }
 

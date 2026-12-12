@@ -123,6 +123,7 @@ typedef struct _RdStreamCallbacks {
 RD_API uint32_t RD_CALL rd_stream_query_supported_codecs(void);
 RD_API int RD_CALL rd_stream_start(const RdStreamConfig* config, const RdStreamCallbacks* callbacks);
 RD_API void RD_CALL rd_stream_stop(void);
+RD_API int RD_CALL rd_stream_request_keyframe(void);
 RD_API void RD_CALL rd_stream_resize(int width, int height);
 RD_API void RD_CALL rd_stream_set_audio_muted(int muted);
 RD_API void RD_CALL rd_stream_set_sharpening(int sharpening_percent);

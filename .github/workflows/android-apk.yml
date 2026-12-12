@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Override release version (optional, e.g. 2.2.1)'
+        description: 'Override release version (optional, e.g. 2.2.2)'
         required: false
         default: ''
 
@@ -42,7 +42,7 @@ jobs:
           fi
           ver="${ver#v}"
           if [[ -z "$ver" ]]; then
-            ver="2.2.1"
+            ver="2.2.2"
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "Resolved Android build version: $ver"
@@ -125,7 +125,7 @@ jobs:
       - name: Verify APK native libs, signature, and SHA-256 checksums
         run: |
           set -euo pipefail
-          apk="dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk"
+          apk="dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64-preview.apk"
           test -f "$apk"
           apk_listing="$(unzip -l "$apk")"
           grep -q "lib/arm64-v8a/libRemoteDesk.StreamCore.so" <<< "$apk_listing"
@@ -135,7 +135,7 @@ jobs:
           "$apksigner_bin" verify --print-certs "$apk"
           (
             cd dist/android
-            sha256sum -c "RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk.sha256"
+            sha256sum -c "RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64-preview.apk.sha256"
             sha256sum -c SHA256SUMS.txt
           )
 
@@ -144,8 +144,8 @@ jobs:
         with:
           name: remotedesk-android-arm64
           path: |
-            dist/android/RemoteDesk-*-android-arm64.apk
-            dist/android/RemoteDesk-*-android-arm64.apk.sha256
+            dist/android/RemoteDesk-*-android-arm64-preview.apk
+            dist/android/RemoteDesk-*-android-arm64-preview.apk.sha256
             dist/android/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -157,8 +157,8 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           files=(
-            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk"
-            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64.apk.sha256"
+            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64-preview.apk"
+            "dist/android/RemoteDesk-${{ steps.meta.outputs.version }}-android-arm64-preview.apk.sha256"
           )
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber

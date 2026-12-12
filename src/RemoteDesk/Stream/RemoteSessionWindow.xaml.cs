@@ -76,6 +76,10 @@ public partial class RemoteSessionWindow : Window
     private bool _autoMatchResolution;
     private bool _clipboardSyncEnabled;
     private bool _privacyEnabled;
+    private bool _sessionReady;
+    private bool _privacyBusy;
+    private bool _refreshBusy;
+    private int _privacyRevision;
     private bool _displayOverrideApplied;
     private bool _displayApplyAttempted;
     private bool _suppressLocalClipboardEvent;
@@ -100,7 +104,7 @@ public partial class RemoteSessionWindow : Window
         string? linkTypeHint,
         Func<StreamOptions, Task>? onStreamOptionsChanged = null,
         AgentPeerSessionContext? peerContext = null,
-        bool autoMatchResolution = true,
+        bool autoMatchResolution = false,
         bool autoSyncClipboard = true,
         Action<bool, bool>? onSessionPrefsChanged = null,
         RemoteSessionLockContext? lockContext = null)
@@ -182,7 +186,7 @@ public partial class RemoteSessionWindow : Window
         var hasPeer = _peerContext is not null;
         UploadFilesBtn.IsEnabled = hasPeer;
         ClipboardSyncBtn.IsEnabled = hasPeer;
-        PrivacyBtn.IsEnabled = hasPeer;
+        UpdateSessionActions();
         PowerLockBtn.IsEnabled = hasPeer;
         PowerRestartBtn.IsEnabled = hasPeer;
         PowerShutdownBtn.IsEnabled = hasPeer;
@@ -223,6 +227,7 @@ public partial class RemoteSessionWindow : Window
         _overlay.SetPeerToolsAvailable(_peerContext is not null);
         _overlay.SetClipboardSyncEnabled(_clipboardSyncEnabled);
         _overlay.SetPrivacyEnabled(_privacyEnabled);
+        UpdateSessionActions();
         _overlay.PreviewKeyDown += OnWindowPreviewKeyDown;
 
         _overlay.InputModeRequested += mode =>
@@ -246,7 +251,16 @@ public partial class RemoteSessionWindow : Window
             Activate();
             VideoHost.FocusVideoSurface();
         };
-        _overlay.PrivacyToggleRequested += () => _ = TogglePrivacyAsync();
+        _overlay.PrivacyToggleRequested += () =>
+        {
+            Activate();
+            _ = TogglePrivacyAsync();
+        };
+        _overlay.RefreshRequested += () =>
+        {
+            Activate();
+            _ = RefreshSessionAsync();
+        };
         _overlay.FilesDropped += paths => _ = UploadFilesAsync(paths);
         _overlay.MuteToggleRequested += () =>
         {
@@ -412,6 +426,8 @@ public partial class RemoteSessionWindow : Window
 
     private async Task CleanupAfterFailureOrDisconnectAsync(bool cancelRemoteStream)
     {
+        _sessionReady = false;
+        UpdateSessionActions();
         _sessionHeartbeatTimer.Stop();
         CancelWatchdogs();
 
@@ -429,7 +445,7 @@ public partial class RemoteSessionWindow : Window
 
         if (_peerClient is not null && _peerContext is not null)
         {
-            if (_privacyEnabled)
+            if (_privacyEnabled || _privacyBusy)
             {
                 _privacyEnabled = false;
                 UpdatePrivacyUi();
@@ -443,7 +459,7 @@ public partial class RemoteSessionWindow : Window
                 }
             }
 
-            if (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution)
+            if (_displayOverrideApplied || _displayApplyAttempted)
             {
                 _displayOverrideApplied = false;
                 _displayApplyAttempted = false;
@@ -464,6 +480,8 @@ public partial class RemoteSessionWindow : Window
 
     private async Task StartOrReconnectAsync(bool cancelExistingRemoteSession)
     {
+        _sessionReady = false;
+        UpdateSessionActions();
         var gen = Interlocked.Increment(ref _connectionGeneration);
         CancelWatchdogs();
         _firstFrameReceived = false;
@@ -531,6 +549,13 @@ public partial class RemoteSessionWindow : Window
 
             if (ct.IsCancellationRequested || _isClosing || gen != Volatile.Read(ref _connectionGeneration))
                 return;
+
+            // Undo a previous override if the user disabled matching before reconnecting.
+            if (!_autoMatchResolution && _displayApplyAttempted && _peerContext is not null && _peerClient is not null)
+            {
+                await RestoreRemoteDisplayAsync(ct);
+                ct.ThrowIfCancellationRequested();
+            }
 
             // Optional automatic resolution adaptation before Sunshine launches stream
             if (_peerContext is not null && _peerClient is not null && _autoMatchResolution)
@@ -824,6 +849,9 @@ public partial class RemoteSessionWindow : Window
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
                 _hasConnectedOnce = true;
+                _sessionReady = true;
+                UpdateSessionActions();
+                _ = SyncRemoteDisplayAsync();
                 _firstFrameReceived = false;
                 StartWatchdog(
                     generation,
@@ -884,9 +912,10 @@ public partial class RemoteSessionWindow : Window
             });
         };
 
+        uint previousDrops = 0;
         session.StatsUpdated += stats =>
         {
-            Dispatcher.BeginInvoke(() =>
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
             {
                 if (_isClosing || generation != Volatile.Read(ref _connectionGeneration))
                     return;
@@ -897,7 +926,9 @@ public partial class RemoteSessionWindow : Window
                     CancelWatchdogs();
                 }
 
-                var isPoor = stats.RttMs > 120 || stats.DroppedFrames > 20;
+                var drops = stats.DroppedFrames >= previousDrops ? stats.DroppedFrames - previousDrops : stats.DroppedFrames;
+                previousDrops = stats.DroppedFrames;
+                var isPoor = stats.RttMs > 120 || drops > 20;
                 ToolbarStatusDot.Fill = (Brush)FindResource(isPoor ? "WarningBrush" : "ReadyBrush");
                 var mbps = stats.BitrateKbps > 0 ? stats.BitrateKbps / 1000.0 : _currentOptions.BitrateMbps;
                 var chromaTag = stats.ActiveChroma444 != 0 ? "4:4:4" : "4:2:0";
@@ -1171,22 +1202,110 @@ public partial class RemoteSessionWindow : Window
         _overlay?.SetClipboardSyncEnabled(_clipboardSyncEnabled);
     }
 
+    private void UpdateSessionActions()
+    {
+        var ready = _sessionReady && !_isClosing && !_privacyBusy && !_refreshBusy;
+        RefreshBtn.IsEnabled = ready;
+        PrivacyBtn.IsEnabled = ready && _peerContext is not null;
+        _overlay?.SetSessionActions(ready, PrivacyBtn.IsEnabled);
+    }
+
+    private async Task<AgentDisplayStateDto?> SyncRemoteDisplayAsync()
+    {
+        if (_peerContext is null || _peerClient is null || !_sessionReady || _isClosing)
+            return null;
+
+        var session = _activeSession;
+        var revision = ++_privacyRevision;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var (ok, state, _) = await _peerClient.GetDisplayStateAsync(
+            _targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, timeout.Token);
+        if (!ok || state is null || _isClosing || !_sessionReady ||
+            session != _activeSession || revision != _privacyRevision)
+            return null;
+
+        // Older agents omit this field. Never toggle the curtain to discover its state.
+        if (state.PrivacyEnabled is bool enabled && enabled != _privacyEnabled)
+        {
+            _privacyEnabled = enabled;
+            UpdatePrivacyUi();
+            if (!enabled) _overlay?.ShowToast("被控端已解除防窥黑屏");
+        }
+        return state;
+    }
+
     private async Task TogglePrivacyAsync()
     {
-        if (_peerContext is null || _peerClient is null)
+        if (_peerContext is null || _peerClient is null || !PrivacyBtn.IsEnabled)
             return;
 
-        var targetState = !_privacyEnabled;
-        var res = await _peerClient.SetPrivacyScreenAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, targetState);
-        if (res.Ok)
+        var session = _activeSession;
+        _privacyBusy = true;
+        ++_privacyRevision;
+        UpdateSessionActions();
+        VideoHost.FocusVideoSurface();
+        try
         {
-            _privacyEnabled = res.Enabled;
-            UpdatePrivacyUi();
-            _overlay?.ShowToast(res.Message ?? (_privacyEnabled ? "已开启防窥黑屏" : "已关闭防窥黑屏"));
+            var res = await _peerClient.SetPrivacyScreenAsync(
+                _targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, !_privacyEnabled);
+            if (_isClosing || !_sessionReady || session != _activeSession) return;
+            if (res.Ok)
+            {
+                _privacyEnabled = res.Enabled;
+                UpdatePrivacyUi();
+                session?.RequestKeyframe();
+                _overlay?.ShowToast(res.Message ?? (_privacyEnabled ? "已开启防窥黑屏" : "已关闭防窥黑屏"));
+            }
+            else
+            {
+                _overlay?.ShowToast(res.Message ?? "防窥黑屏切换失败");
+                await SyncRemoteDisplayAsync();
+            }
         }
-        else
+        finally
         {
-            _overlay?.ShowToast(res.Message ?? "防窥黑屏切换失败");
+            _privacyBusy = false;
+            UpdateSessionActions();
+        }
+    }
+
+    private async void RefreshClicked(object sender, RoutedEventArgs e) => await RefreshSessionAsync();
+
+    private async Task RefreshSessionAsync()
+    {
+        if (!RefreshBtn.IsEnabled || _activeSession is not { } session) return;
+
+        _refreshBusy = true;
+        UpdateSessionActions();
+        try
+        {
+            VideoHost.ResetInput();
+            var (width, height) = VideoHost.GetCurrentPixelSize();
+            session.Resize(width, height);
+            session.SetAudioMuted(_isMuted);
+            session.SetSharpening(_currentOptions.SharpeningPercent);
+            var requested = session.RequestKeyframe();
+            SyncOverlayBounds();
+            UpdateClipboardUi();
+            OnVideoHostInputModeChanged(VideoHost.InputMode, VideoHost.IsPointerLocked, null);
+            _overlay?.SetTelemetryHudVisible(_isHudVisible);
+            _overlay?.SetMuted(_isMuted);
+            _ = HeartbeatSessionLocksAsync();
+            _ = PollRemoteClipboardAsync();
+            var state = await SyncRemoteDisplayAsync();
+            if (_isClosing || !_sessionReady || session != _activeSession) return;
+
+            var message = requested ? "已重置输入并请求新画面" : "已重置输入，未能请求新画面";
+            if (state is { Current: { } mode, Supported.Count: > 0 })
+                message += $" · 被控端 {mode.Width}×{mode.Height} @ {mode.RefreshRate} Hz";
+            if (_peerContext is not null && state?.PrivacyEnabled is null)
+                message += " · 防窥状态未确认";
+            _overlay?.ShowToast(message);
+        }
+        finally
+        {
+            _refreshBusy = false;
+            UpdateSessionActions();
         }
     }
 
@@ -1480,7 +1599,7 @@ public partial class RemoteSessionWindow : Window
     private void QualityBtnClicked(object sender, RoutedEventArgs e) => OpenQualityPopup(QualityBtn);
     private void UploadFilesBtnClicked(object sender, RoutedEventArgs e) => OpenUploadDialogAndSend();
     private void ClipboardSyncBtnClicked(object sender, RoutedEventArgs e) { ToggleClipboardSync(); VideoHost.FocusVideoSurface(); }
-    private async void PrivacyBtnClicked(object sender, RoutedEventArgs e) { await TogglePrivacyAsync(); VideoHost.FocusVideoSurface(); }
+    private async void PrivacyBtnClicked(object sender, RoutedEventArgs e) => await TogglePrivacyAsync();
     private void HotkeysBtnClicked(object sender, RoutedEventArgs e) => OpenHotkeysPopup(HotkeysBtn);
     private void HelpBtnClicked(object sender, RoutedEventArgs e) => ToggleHelpPopup();
     private void MuteBtnClicked(object sender, RoutedEventArgs e) { ToggleMute(); VideoHost.FocusVideoSurface(); }
@@ -1504,14 +1623,17 @@ public partial class RemoteSessionWindow : Window
         if (ReferenceEquals(sender, HotkeysPopup))
             ResetPowerConfirmButtons();
         if (_activeMenuCount == 0 && !_isClosing)
+        {
+            if (_overlay?.IsActive == true) Activate();
             VideoHost.FocusVideoSurface();
+        }
     }
 
     private void AutoMatchResCheckChanged(object sender, RoutedEventArgs e)
     {
         if (_suppressPopupUiSync)
             return;
-        _autoMatchResolution = PopupAutoMatchResCheck.IsChecked ?? true;
+        _autoMatchResolution = PopupAutoMatchResCheck.IsChecked == true;
         _onSessionPrefsChanged?.Invoke(_autoMatchResolution, _clipboardSyncEnabled);
     }
 
@@ -1521,7 +1643,13 @@ public partial class RemoteSessionWindow : Window
             return;
 
         QualityPopup.IsOpen = false;
-        var res = await _peerClient.RestoreDisplayModeAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey);
+        await RestoreRemoteDisplayAsync(CancellationToken.None);
+    }
+
+    private async Task RestoreRemoteDisplayAsync(CancellationToken ct)
+    {
+        if (_peerContext is null || _peerClient is null) return;
+        var res = await _peerClient.RestoreDisplayModeAsync(_targetHost, _peerContext.AgentPort, _peerContext.AgentAuthKey, ct);
         if (res.Ok)
         {
             _displayOverrideApplied = false;
@@ -1612,6 +1740,7 @@ public partial class RemoteSessionWindow : Window
 
         var nextOptions = StreamOptions.Create(_pendingPreset, w, h, fps, bitrate, codec, hwDecode, fullRange, enable10Bit, enable444, sharpening);
         var onlySharpeningChanged =
+            (_peerContext is null || _autoMatchResolution == _displayApplyAttempted) &&
             (_currentOptions with { Preset = nextOptions.Preset, SharpeningPercent = nextOptions.SharpeningPercent }) == nextOptions;
 
         _currentOptions = nextOptions;
@@ -1754,7 +1883,7 @@ public partial class RemoteSessionWindow : Window
 
         var peerClient = _peerClient;
         var peerCtx = _peerContext;
-        var shouldRestoreDisplay = peerCtx is not null && (_displayOverrideApplied || _displayApplyAttempted || _autoMatchResolution);
+        var shouldRestoreDisplay = peerCtx is not null && (_displayOverrideApplied || _displayApplyAttempted);
         var shouldDisablePrivacy = peerCtx is not null && (_privacyEnabled || _hasConnectedOnce || _peerLockAcquired);
         var releasePeerLock = _peerLockAcquired;
         _displayOverrideApplied = false;
@@ -1948,6 +2077,8 @@ public partial class RemoteSessionWindow : Window
         if (_sessionHeartbeatInFlight || _isClosing)
             return;
 
+        if (_privacyEnabled && !_privacyBusy && !_refreshBusy)
+            _ = SyncRemoteDisplayAsync();
         _sessionHeartbeatInFlight = true;
         try
         {

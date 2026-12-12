@@ -332,7 +332,8 @@ internal sealed record AgentDisplayStateDto(
     DisplayModeInfo Current,
     IReadOnlyList<DisplayModeInfo> Supported,
     bool OverrideActive,
-    DisplayModeInfo? Original = null);
+    DisplayModeInfo? Original = null,
+    bool? PrivacyEnabled = null);
 
 internal sealed record AgentDisplayApplyRequestDto(
     int Width,
